@@ -53,7 +53,7 @@ using namespace daemonqueue;
 
 // --- The folder watcher -------------------------------------------------------------
 
-void DaemonServer::queueWatch(const QString& root) {
+QFileSystemWatcher* DaemonServer::queueWatcher() {
     if (!m_queueWatcher) {
         m_queueWatcher = new QFileSystemWatcher(this);
         auto changed = [this](const QString& path) {
@@ -64,13 +64,26 @@ void DaemonServer::queueWatch(const QString& root) {
                 const bool inQueue = path == qdir || path.startsWith(qdir + QLatin1Char('/'));
                 const bool inGit = path == gdir || path.startsWith(gdir + QLatin1Char('/'));
                 if (!inQueue && !inGit) continue;
+                if (inGit) queueOverviewLook(it.key());  // a branch moved: something may be merged
                 if (it->folderDebounce) it->folderDebounce->start();
+                return;
+            }
+            // Or one only on the list of those with open work.
+            for (auto it = m_overview.cbegin(); it != m_overview.cend(); ++it) {
+                const QString qdir = queue::queueDir(it.key());
+                if (path != qdir && !path.startsWith(qdir + QLatin1Char('/'))) continue;
+                queueOverviewTouch(it.key(), true);
                 return;
             }
         };
         connect(m_queueWatcher, &QFileSystemWatcher::directoryChanged, this, changed);
         connect(m_queueWatcher, &QFileSystemWatcher::fileChanged, this, changed);
     }
+    return m_queueWatcher;
+}
+
+void DaemonServer::queueWatch(const QString& root) {
+    queueWatcher();
     QueueRunner& run = m_queues[root];
     run.root = root;
     // Timeouts of items that run (again, after a restart).
@@ -88,7 +101,8 @@ void DaemonServer::queueWatch(const QString& root) {
     }
     const QString qdir = queue::queueDir(root);
     // The folder is the queue's own: made here so files dropped in later are seen.
-    if (!QFileInfo(qdir).isDir()) QDir().mkpath(qdir);
+    // Not in a repository that was deleted or moved: that would bring its folder back.
+    if (!QFileInfo(qdir).isDir() && QFileInfo(root).isDir()) QDir().mkpath(qdir);
     QStringList want{qdir};
     for (const QFileInfo& f : QDir(qdir).entryInfoList({QStringLiteral("*.md")}, QDir::Files))
         want << f.absoluteFilePath();
@@ -109,6 +123,7 @@ void DaemonServer::queueWatch(const QString& root) {
     queueRestoreRunner(root);
     if (!run.reviewsRecovered) {
         run.reviewsRecovered = true;
+        queueOverviewTouch(root, true);  // read for the first time: on the list if something is open
         queueReadLed(root);
         QTimer::singleShot(0, this, [this, root] {
             queueRecoverReviews(root);
@@ -117,7 +132,7 @@ void DaemonServer::queueWatch(const QString& root) {
             // recovered, ready items go on.
             queueTick(root);
             // PRs opened before this cortlandd, once it has settled.
-            QTimer::singleShot(2000, this, [this, root] { queuePrWatch(root); });
+            QTimer::singleShot(2000, this, [this, root] { queuePrWatchSoon(root); });
         });
     }
     queuePrune(root);
@@ -223,6 +238,7 @@ void DaemonServer::queueRecoverReviews(const QString& root) {
 
 void DaemonServer::queueLoadTaskRoots() {
     if (!m_config || !m_config->queueEnabled()) return;
+    queueOverviewLoad();
     QStringList roots;
     for (const taskboard::Task& t : std::as_const(m_tasks))
         if (const QString root = queueRootOf(t.leadPane); !t.done && !root.isEmpty() && !roots.contains(root)) roots << root;
@@ -234,6 +250,8 @@ void DaemonServer::queueLoadTaskRoots() {
 
 void DaemonServer::queueFolderChanged(const QString& root) {
     if (!m_config || !m_config->queueEnabled()) return;
+    // The repository was deleted or moved.
+    if (!QFileInfo(root).isDir()) return queueChanged(root);
     const QString qdir = queue::queueDir(root);
     QueueRunner& run = m_queues[root];
     // Adopt dropped files: an id, a rename to <id>.md, draft unless they say
@@ -291,6 +309,10 @@ void DaemonServer::queueChanged(const QString& root, const QJsonArray& renamed, 
     QJsonObject ev{{QStringLiteral("kind"), QStringLiteral("queue")}, {QStringLiteral("root"), root}};
     if (!renamed.isEmpty()) ev[QStringLiteral("renamed")] = renamed;
     if (!needs.isEmpty()) ev[QStringLiteral("needs")] = needs;
+    queueOverviewTouch(root);
+    // An open PR's next step goes by its items, its fix and its push too.
+    if (const auto s = m_overview.constFind(root); s != m_overview.cend() && s->entry.contains(QStringLiteral("prs")))
+        queueOverviewLook(root);
     pushStateEvent(ev);
     queueReadLed(root);
     // The public events stream (§4.3): live only, never in a backlog.

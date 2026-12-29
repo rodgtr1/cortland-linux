@@ -60,6 +60,7 @@ class Config : public QObject {
     Q_PROPERTY(bool skillsDelegate READ skillsDelegate NOTIFY changed)
     Q_PROPERTY(bool skillsSecondOpinion READ skillsSecondOpinion NOTIFY changed)
     Q_PROPERTY(bool queueEnabled READ queueEnabled NOTIFY changed)
+    Q_PROPERTY(bool queueAllRepos READ queueAllRepos NOTIFY changed)
     Q_PROPERTY(int queueMaxRunning READ queueMaxRunning NOTIFY changed)
     Q_PROPERTY(int queueRetainDays READ queueRetainDays NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
@@ -134,6 +135,9 @@ public:
     // that Cortland runs as tasks. enabled: off by default; nothing of the
     // queue is reachable without it. max_running: workers at once per repo.
     bool queueEnabled() const { return flag("queue", "enabled", true); }
+    // all_repos: the panel lists every repository with open work, not the
+    // focused pane's queue (the switch in its title row, which writes this).
+    bool queueAllRepos() const { return flag("queue", "all_repos", false); }
     int queueMaxRunning() const { return qBound(1, int(num("queue", "max_running", 2)), 16); }
     // [queue] heavy_checks: the checks (cortland-ctl verify, and the queue's
     // on a report) that run at once per repository, its worktrees together;

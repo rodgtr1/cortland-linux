@@ -137,8 +137,6 @@ public:
     bool counting() const { return m_counting; }
     void setCounting(bool on);
     int attention() const { return m_attention; }
-    // The badge's count from queue::panelView's counts and the proposals.
-    static int attentionOf(const QJsonObject& counts, qsizetype proposals);
     QString root() const { return m_root; }
     QVariantMap doing() const { return QueueEvents::instance()->doing(m_root); }
     QString repoName() const;
@@ -306,4 +304,60 @@ private:
     std::shared_ptr<Refresh> m_heldRefresh;  // the newest that came while held
     QTimer m_debounce;
     QTimer m_clock;  // a running item's elapsed time
+};
+
+// Every repository with open work (queue_overview), for the panel's All list
+// (docs/queue.md, "This repo and All") and, while All is on, the rail's badge.
+// It only reads: what's done to an item goes through a QueueModel on that
+// item's own repository. As that one, it asks again when cortlandd says a
+// queue changed, and nothing polls.
+class QueueOverview : public QObject {
+    Q_OBJECT
+    // Shown or counted: asks only while true.
+    Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
+    // queue::overviewList.
+    Q_PROPERTY(QVariantList repos READ repos NOTIFY reposChanged)
+    Q_PROPERTY(int needsYou READ needsYou NOTIFY changed)
+    // Answered once; what it said stays while a later one can't be had.
+    Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
+    Q_PROPERTY(QString error READ error NOTIFY changed)
+    // As QueueModel's: a pressed row isn't replaced under the press.
+    Q_PROPERTY(bool held READ held WRITE setHeld NOTIFY heldChanged)
+
+public:
+    explicit QueueOverview(QObject* parent = nullptr);
+    ~QueueOverview() override;
+
+    bool active() const { return m_active; }
+    void setActive(bool on);
+    QVariantList repos() const { return m_repos; }
+    int needsYou() const { return m_needsYou; }
+    bool loaded() const { return m_loaded; }
+    QString error() const { return m_error; }
+    bool held() const { return m_held; }
+    void setHeld(bool on);
+
+signals:
+    void activeChanged();
+    void changed();
+    void reposChanged();  // only when what they say did: the rows are made anew
+    void heldChanged();
+
+private:
+    void refresh();
+    void show();
+
+    bool m_active = false;
+    bool m_dirty = true;
+    bool m_asking = false;
+    bool m_answered = false;
+    bool m_loaded = false;  // m_answered, as shown
+    bool m_held = false;
+    int m_needsYou = 0;
+    QJsonObject m_answer;
+    QString m_failed;  // the last request's error
+    QVariantList m_repos;
+    QString m_error;
+    QTimer m_debounce;
+    QTimer m_clock;  // the steps' times
 };

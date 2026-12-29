@@ -15,6 +15,7 @@
 #include "queuecandidate.h"
 #include "queuererun.h"
 #include "queuenext.h"
+#include "queueoverview.h"
 #include "queueoverlap.h"
 #include "queuefollowup.h"
 #include "followupfixture.h"
@@ -8900,6 +8901,219 @@ private slots:
         Tracker odd;
         for (const QJsonObject& o : {QJsonObject(), ev("start"), ev("start", "rm -rf /"), ev("boo", "tests")}) QVERIFY(odd.take(o, 1).isEmpty());
         QVERIFY(odd.doing().isEmpty());
+    }
+
+    // queue_overview: names told apart, and its text for a terminal.
+    void overviewNamesAndText() {
+        const auto l = repoLabels({"/w/a/api", "/w/b/api", "/w/web", "/x/b/api"});
+        QCOMPARE(l["/w/a/api"], QString("a/api"));
+        QCOMPARE(l["/w/b/api"], QString("w/b/api"));
+        QCOMPARE(l["/x/b/api"], QString("x/b/api"));
+        QCOMPARE(l["/w/web"], QString("web"));
+        // One that's the whole end of another.
+        QCOMPARE(repoLabels({"/api", "/w/api"}), (QHash<QString, QString>{{"/api", "/api"}, {"/w/api", "w/api"}}));
+
+        const qint64 now = QDateTime::fromString("2026-12-28T12:00:00Z", Qt::ISODate).toMSecsSinceEpoch();
+        const QJsonObject item{{"id", "qone1"}, {"title", "Sign in"}, {"state", "blocked"},
+                               {"stack", QJsonObject{{"id", "sone1"}, {"title", "Accounts"}}},
+                               {"phase", QJsonObject{{"number", 2}, {"total", 5}}},
+                               {"step", QJsonObject{{"text", "Needs your answer"}, {"since", "2026-12-28T11:50:00Z"},
+                                                    {"began", "2026-12-28T10:55:00Z"}, {"round", 1}}},
+                               {"needs", QJsonObject{{"kind", "question"}, {"text", "Which colour?"}}},
+                               {"pr", QJsonObject{{"number", 37}}}};
+        const QJsonObject repo{{"root", "/w/web"}, {"label", "web"}, {"needs_you", 1},
+                               {"runner", QJsonObject{{"running", true}}}, {"items", QJsonArray{item}}};
+        QCOMPARE(overviewText({{"repos", QJsonArray{repo}}}, now),
+                 QString("web · runner on · 1 needs you\n  /w/web\n  qone1  Sign in · Accounts, phase 2 of 5 · PR #37\n"
+                         "         Needs your answer · 10m (1h 05m in all)\n         Needs you: Which colour?\n"));
+        QCOMPARE(overviewText({}, now), QString("Nothing is open in any repository's queue.\n"));
+    }
+
+    // The panel's All list: a stack is one entry, at what needs you first, and
+    // what isn't moving and no entry stands for is counted.
+    void overviewListHasAnEntryPerPieceOfWork() {
+        const qint64 now = QDateTime::fromString("2026-12-28T12:00:00Z", Qt::ISODate).toMSecsSinceEpoch();
+        auto item = [](const QString& id, const QString& state, QJsonObject more = {}) {
+            more["id"] = id;
+            more["title"] = "T " + id;
+            more["state"] = state;
+            return more;
+        };
+        auto phase = [](int n) {
+            return QJsonObject{{"stack", QJsonObject{{"id", "sone1"}, {"title", "Accounts"}}},
+                               {"phase", QJsonObject{{"number", n}, {"total", 5}}}};
+        };
+        auto with = [](QJsonObject o, const QString& k, const QJsonValue& v) { o[k] = v; return o; };
+        const QJsonObject tests{{"text", "Running tests"}, {"since", "2026-12-28T10:44:00Z"}, {"round", 1}};
+        const QJsonObject third{{"text", "Fixing what the reviewer found"}, {"since", "2026-12-28T11:44:00Z"}, {"round", 3}};
+        const QJsonObject question{{"kind", "question"}, {"text", "Which?"}};
+        QJsonObject repo{{"root", "/w/web"}, {"label", "web"}};
+        auto list = [&](const QJsonArray& items) {
+            repo["items"] = items;
+            return overviewList({{"repos", QJsonArray{repo}}}, now)[0].toObject();
+        };
+        auto ids = [](const QJsonObject& r) {
+            QStringList out;
+            for (const QJsonValue& e : r["entries"].toArray()) out << e["id"].toString();
+            return out;
+        };
+        QJsonObject r = list({item("qrun1", "running", {{"step", tests}}), item("qrun2", "running", {{"step", third}}),
+                              item("qdra1", "draft"), item("qrea1", "ready"), item("qrea2", "ready"), item("qled1", "blocked")});
+        QCOMPARE(ids(r), (QStringList{"qrun1", "qrun2", "qled1"}));
+        QCOMPARE(r["idle"].toString(), QString("2 waiting · 1 draft"));
+        QCOMPARE(r["entries"][0]["status"].toString(), QString("Running tests · 1h 16m"));
+        QCOMPARE(r["entries"][1]["status"].toString(), QString("Fixing what the reviewer found · round 3"));
+        QCOMPARE(r["entries"][2]["status"].toString(), QString("With its lead"));
+        for (const QJsonValue& e : r["entries"].toArray()) QVERIFY(!e.toObject().contains("action"));
+        // A stack: phase 2 runs, a fix of phase 1 asks you.
+        r = list({item("qpha2", "running", with(phase(2), "step", tests)), item("qfix1", "blocked", with(phase(1), "needs", question)),
+                  item("qpha3", "draft", phase(3)), item("qpha4", "ready", phase(4))});
+        QCOMPARE(ids(r), QStringList{"qfix1"});
+        QCOMPARE(r["entries"][0]["count"].toString(), QString("1 of 5"));
+        QCOMPARE(r["entries"][0]["stack"].toString(), QString("Accounts"));
+        QCOMPARE(r["entries"][0]["status"].toString(), QString("Needs your answer"));
+        QCOMPARE(r["entries"][0]["action"].toString(), QString("answer"));
+        QVERIFY(!r.contains("idle"));  // its entry stands for the rest
+        // None of it moves: its phases are counted.
+        r = list({item("qpha3", "draft", phase(3)), item("qpha4", "draft", phase(4))});
+        QVERIFY(ids(r).isEmpty());
+        QCOMPARE(r["idle"].toString(), QString("2 drafts"));
+        // A review, a changed base, accepted work and a plan: Review, each.
+        repo["ready"] = QJsonArray{QJsonObject{{"id", "sdon1"}, {"title", "Done"}, {"text", "x"}}};
+        repo["proposals"] = QJsonArray{QJsonObject{{"id", "p1"}, {"title", "A plan"}}};
+        r = list({item("qrev1", "review", {{"needs", QJsonObject{{"kind", "review"}}}}),
+                  item("qsta1", "stale", {{"needs", QJsonObject{{"kind", "stale"}}}})});
+        QCOMPARE(ids(r), (QStringList{"p1", "sdon1", "qrev1", "qsta1"}));
+        QCOMPARE(r["entries"][0]["action"].toString(), QString("plan"));
+        for (int i : {1, 2, 3}) QCOMPARE(r["entries"][i]["action"].toString(), QString("review"));
+        QVERIFY(overviewList({}, now).isEmpty());
+    }
+
+    // The list of repositories: each cortlandd's own, and the runners it had
+    // the first time only.
+    void rootStoreIsPerCortlandd() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("s/queue-roots.json"), runners = dir.filePath("s/queue-runners.json");
+        QVERIFY(RunnerStore(runners).setStarted("/a", "/d1", true));
+        QVERIFY(RunnerStore(runners).setStarted("/b", "/d2", true));
+        const RootStore store(path);
+        QCOMPARE(store.load("/d1", RunnerStore(runners)).keys(), QStringList{"/a"});
+        QVERIFY(RootStore(path).forget("/a", "/d1"));  // nothing open there after all
+        QVERIFY(store.load("/d1", RunnerStore(runners)).isEmpty());
+        const QJsonObject facts{{"qone1", QJsonObject{{"key", "x"}}}};
+        QVERIFY(RootStore(path).keep("/c/", "/d2", facts));
+        QCOMPARE(store.load("/d2", RunnerStore(runners)), (QHash<QString, QJsonObject>{{"/c", facts}}));
+        QVERIFY(store.load("/d1", RunnerStore(runners)).isEmpty());
+        QCOMPARE(QFile::permissions(path) & (QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther | QFile::WriteOther),
+                 QFile::Permissions());
+    }
+
+    // Accepted work counts by what git and GitHub last said of it as it is.
+    void overviewCountsAcceptedWorkByItsFacts() {
+        QTemporaryDir dir;
+        Item it = make("qrest", State::Done, {}, "queue/one");
+        it.acceptedCommit = QString(40, 'a');
+        QVERIFY(createItem(dir.path(), it));
+        OverviewIn in;
+        in.items = loadItems(dir.path());
+        auto counted = [&] { return overviewRepo(dir.path(), in).json["needs_you"].toInt(); };
+        OverviewUnit u = overviewUnits(dir.path(), in.items).first();
+        QVERIFY(u.ready.ready);
+        QCOMPARE(overviewRepo(dir.path(), in).unknown, QStringList{"qrest"});
+        QCOMPARE(counted(), 0);
+        const QJsonObject open{{"unit", "qrest"}, {"status", "not_published"}, {"next_action", "open_pr"}};
+        in.facts = {{"qrest", overviewFact(u, open, false, false)}};
+        QVERIFY(overviewRepo(dir.path(), in).open);
+        QCOMPARE(counted(), 1);
+        in.facts = {{"qrest", overviewFact(u, open, true, true)}};
+        QVERIFY(!overviewRepo(dir.path(), in).open);
+        QCOMPARE(counted(), 0);
+        const QJsonObject waits{{"status", "waiting"}, {"next_action", "wait"}, {"base", QJsonObject{{"waits", "Waits"}}}};
+        in.facts = {{"qrest", overviewFact(u, waits, false, false)}};
+        QCOMPARE(counted(), 0);
+        // Its PR is open, then closed: yours again.
+        in.items[0].prUrl = "https://github.com/a/b/pull/7";
+        u = overviewUnits(dir.path(), in.items).first();
+        const QJsonObject on{{"status", "published"}, {"next_action", "none"}, {"pr", QJsonObject{{"url", in.items[0].prUrl}, {"number", 7}, {"state", "OPEN"}}}};
+        in.facts = {{"qrest", overviewFact(u, on, false, false)}};
+        QCOMPARE(counted(), 0);
+        in.pr = [](const QString& url) { return QJsonObject{{"url", url}, {"number", 7}, {"state", "CLOSED"}}; };
+        QCOMPARE(counted(), 1);
+        // Accepted again at another commit: what was known isn't about that.
+        in.items[0].acceptedCommit = QString(40, 'b');
+        QCOMPARE(overviewRepo(dir.path(), in).unknown, QStringList{"qrest"});
+    }
+
+    // An open PR in the list of every repository: what its view says, kept
+    // with its age while nobody can say more, and one entry for its stack.
+    void overviewHasAnEntryPerOpenPr() {
+        QTemporaryDir dir;
+        Item it = make("qrest", State::Done, {}, "queue/one");
+        it.acceptedCommit = QString(40, 'a');
+        it.prUrl = "https://github.com/a/b/pull/37";
+        QVERIFY(createItem(dir.path(), it));
+        OverviewIn in;
+        in.items = loadItems(dir.path());
+        in.items[0].title = "Release notes";
+        const OverviewUnit u = overviewUnits(dir.path(), in.items).first();
+        QCOMPARE(overviewRepo(dir.path(), in).unknown, QStringList{"qrest"});  // looked at first
+
+        const qint64 seen = QDateTime::fromString("2026-12-28T10:00:00Z", Qt::ISODate).toMSecsSinceEpoch(), now = seen + 2 * 3600 * 1000 + 5000;
+        auto pr = [&](const QString& state, const QString& ci) {
+            return QJsonObject{{"url", it.prUrl}, {"number", 37}, {"state", state}, {"head", it.acceptedCommit},
+                               {"ci", QJsonObject{{"state", ci}, {"checks", QJsonArray{QJsonObject{{"name", "build"}, {"state", ci}}}}}}};
+        };
+        const QJsonObject failed{{"unit", "qrest"}, {"status", "published"}, {"next_action", "none"}, {"accepted", QJsonObject{{"commit", it.acceptedCommit}}}, {"pr", pr("OPEN", "fail")}};
+        const QJsonObject lost{{"unit", "qrest"}, {"status", "unknown"}, {"next_action", "refresh"}, {"reason", "GitHub can't be asked"},
+                               {"pr", QJsonObject{{"url", it.prUrl}}}, {"evidence", QJsonObject{{"error", "gh: signed out"}}}};
+        auto entries = [&] {
+            const OverviewRepo o = overviewRepo(dir.path(), in);
+            QJsonObject repo = o.json;
+            repo["root"] = "/w/web";
+            repo["label"] = "web";
+            return overviewList({{"repos", QJsonArray{repo}}}, now)[0].toObject()["entries"].toArray();
+        };
+        const QJsonObject one = overviewFact(u, failed, false, false, {}, true, seen);
+        in.facts = {{"qrest", one}};
+        QVERIFY(overviewRepo(dir.path(), in).open);
+        QCOMPARE(entries().size(), 1);
+        QJsonObject e = entries()[0].toObject();
+        QCOMPARE(e["title"].toString(), QString("PR #37 · Release notes"));
+        QCOMPARE(e["action"].toString(), QString("pr"));
+        QCOMPARE(e["url"].toString(), it.prUrl);
+        QCOMPARE(e["status"].toString(), QString("CI failed · build"));
+        QVERIFY(!e.contains("checked"));
+
+        // Nobody can be asked: the same status, its age, and the card's step.
+        const QJsonObject two = overviewFact(u, lost, false, false, one, true, seen);
+        in.facts = {{"qrest", two}};
+        const QJsonObject stale = entries()[0].toObject();
+        QCOMPARE(stale["status"], e["status"]);
+        QCOMPARE(stale["checked"].toString(), QString("Last checked 2h ago"));
+        QCOMPARE(stale["next"]["action"].toString(), QString("refresh"));
+        QVERIFY(stale["tip"].toString().contains("gh: signed out"));
+        // Again and again, and after a restart, when nobody asked yet.
+        const QJsonObject three = overviewFact(u, lost, false, false, two, false, 0);
+        QCOMPARE(three["known"], two["known"]);
+        QCOMPARE(three["next_action"], two["next_action"]);
+        const QJsonObject text = overviewRepo(dir.path(), in).json;
+        const QString said = overviewText({{"repos", QJsonArray{text}}}, now);
+        QVERIFY2(said.contains("PR #37 · Release notes") && said.contains("Last checked 2h ago"), qPrintable(said));
+        // For other work than it was: nothing is known.
+        QJsonObject other = one;
+        other["key"] = "x";
+        QVERIFY(!overviewFact(u, lost, false, false, other, true, seen).contains("known"));
+
+        // Merged, closed, or its card closed: no entry.
+        in.facts = {{"qrest", overviewFact(u, failed, true, true, one, true, seen)}};
+        QVERIFY(!overviewRepo(dir.path(), in).open);
+        QJsonObject closed = failed;
+        closed["pr"] = pr("CLOSED", "fail");
+        in.facts = {{"qrest", overviewFact(u, closed, false, false, one, true, seen)}};
+        QVERIFY(!overviewRepo(dir.path(), in).json.contains("prs"));
+        in.facts = {{"qrest", one}};
+        in.items[0].prDismissed = u.ready.branch;
+        QVERIFY(!overviewRepo(dir.path(), in).json.contains("prs"));
     }
 
     void timeline_firstSentenceIsPlain() {

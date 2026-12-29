@@ -103,6 +103,7 @@ bool integrationLookUp(const QString& root, const IntegrationLookups& what, Inte
             if (fetchPrBranches(root, p, h)) changed = true;
         const QMutexLocker lock(&cache.mutex);
         const queue::RemoteHeads old = cache.heads.value(root);
+        h.okAt = h.ok ? at : old.okAt;
         // The same answer after a stale one is news too: what wasn't called
         // current for it (merge readiness) is again.
         changed = changed || !old.asked || at - old.at > queue::kIntegrationFreshMs || old.ok != h.ok || old.heads != h.heads ||
@@ -140,6 +141,7 @@ bool integrationLookUp(const QString& root, const IntegrationLookups& what, Inte
         const queue::RemotePr old = cache.prs.value(key);
         p.headSince = old.headSince && (!p.ok || old.headRefOid == p.headRefOid) ? old.headSince : at;
         p.failures = p.ok ? 0 : old.failures + 1;
+        p.okAt = p.ok ? at : old.okAt;
         // GitHub may still answer for the commit before the one origin has.
         const QString onOrigin = cache.heads.value(root).heads.value(p.headRefName);
         // Or with a job's old result, just after Re-run CI.
@@ -477,6 +479,7 @@ void DaemonServer::queueViewsRead(const QString& root, const QJsonArray& views) 
     }
     // The watcher saw something: its own event is about to go out.
     const bool coming = run.folderDebounce && run.folderDebounce->isActive();
+    if (newlyMerged) queueOverviewLook(root);
     if (newlyMerged && !coming) queueChanged(root);
 }
 
@@ -507,6 +510,7 @@ void DaemonServer::queueIntegrationLookUp(const QString& root, const Integration
         watcher->deleteLater();
         queuePrWatch(root);  // what it found may have others to ask about, or a merge to record
         if (!changed) return;
+        queueOverviewLook(root);
         queueChanged(root);
         queueTick(root);  // a merge it found may release an after_mode: merged item
     });

@@ -416,6 +416,28 @@ private:
     QString m_path;
 };
 
+// The repositories with open work, for each cortlandd (its socket):
+// $XDG_STATE_HOME/cortland/queue-roots.json (written atomically, 0600), as
+// {socket: {root: what git and GitHub last said of its accepted work}}
+// (queueoverview.h's facts). It's how queue_overview knows them after a
+// restart. Being in it starts nothing: that's RunnerStore's.
+class RootStore {
+public:
+    // Empty: defaultPath().
+    explicit RootStore(const QString& path = {});
+    static QString defaultPath();
+    // root → its facts. The first time this cortlandd asks, it starts with
+    // the repositories whose runner it was running (`runners`).
+    QHash<QString, QJsonObject> load(const QString& daemon, const RunnerStore& runners) const;
+    // Both write only a change.
+    bool keep(const QString& root, const QString& daemon, const QJsonObject& facts, QString* error = nullptr);
+    bool forget(const QString& root, const QString& daemon, QString* error = nullptr);
+
+private:
+    bool save(const QString& daemon, const QJsonObject& before, const QJsonObject& mine, QString* error);
+    QString m_path;
+};
+
 // Ready rule: an item can be marked ready only from draft, and in a repo with
 // no checks only if its done_when is a sentence (not "verify").
 bool canMarkReady(const Item& item, bool repoHasChecks, QString* why = nullptr);
@@ -1012,6 +1034,7 @@ struct RemoteLook {
     bool ok = false;     // and was answered
     QString error;       // else why not
     qint64 at = 0;
+    qint64 okAt = 0;     // when it was last answered, kept while it isn't
 };
 // origin's branches (git ls-remote --heads origin): branch → commit.
 struct RemoteHeads : RemoteLook {
@@ -1199,6 +1222,9 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 // without the PR's number ("PR has everything accepted"), which `where` or `kind` has.
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs,
                       const QString& defaultWorker = {}, bool runnerOn = true, bool gh = true);
+// How many things need the person, from panelView's counts and how many plans
+// wait for their Add: the rail's Queue badge, and queue_overview's needs_you.
+int needsYou(const QJsonObject& counts, qsizetype proposals);
 // "claude --model opus" → "opus"; "codex -m gpt-6" → "gpt-6"; else the program.
 QString shortWorker(const QString& command);
 // "14m", "1h 05m" from an ISO time to `nowMs`.

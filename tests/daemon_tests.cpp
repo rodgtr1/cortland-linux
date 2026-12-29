@@ -866,6 +866,74 @@ static int queueTaskFiles(const QueueTabRig& q) {
     return int(QDir(taskboard::tasksDir(q.root, q.root)).entryList({QStringLiteral("*.md")}, QDir::Files).size());
 }
 
+// A QueueTabRig, whose repository is one of several.
+struct OverviewRig {
+    QueueTabRig q;
+    static void git(const QString& dir, const QStringList& args) {
+        QProcess p;
+        p.setWorkingDirectory(dir);
+        p.start(QStringLiteral("git"), args);
+        p.waitForFinished(10000);
+    }
+    // Another repository, `name` below the rig's folder; its root.
+    QString repo(const QString& name) {
+        const QString path = q.rig.dir.filePath(name);
+        QDir().mkpath(path);
+        git(path, {"init", "-q", "-b", "main"});
+        git(path, {"commit", "-q", "--allow-empty", "-m", "init"});
+        q.rig.write(name + QStringLiteral("/.git/info/exclude"), ".cortland/\n");
+        return QFileInfo(path).canonicalFilePath();
+    }
+    QJsonObject ask(const QString& action, const QString& root, QJsonObject more = {}) {
+        more["action"] = action;
+        more["cwd"] = root;
+        return q.rig.ipc(more);
+    }
+    // Adds an item as you do; its id.
+    QString add(const QString& root, const QString& title, bool ready = false) {
+        return ask("queue_add", root, {{"text", "Do it."}, {"title", title}, {"ready", ready}, {"done_when", "It works."}})
+            .value("result")["id"].toString();
+    }
+    QJsonObject overview() { return q.rig.ipc({{"action", "queue_overview"}})["result"].toObject(); }
+    QJsonObject of(const QString& root) {
+        for (const QJsonValue& v : overview()["repos"].toArray())
+            if (v["root"].toString() == root) return v.toObject();
+        return {};
+    }
+    QStringList roots() {
+        QStringList out;
+        for (const QJsonValue& v : overview()["repos"].toArray()) out << v["root"].toString();
+        out.sort();
+        return out;
+    }
+    int reads(const QString& root) {
+        int n = 0;
+        auto* server = q.rig.daemon->server;
+        QMetaObject::invokeMethod(server, [&] { n = server->queueOverviewReadsForTest(root); }, Qt::BlockingQueuedConnection);
+        return n;
+    }
+    // Until nothing more is read (folders settle, a new queue is taken up).
+    void settle(const QStringList& roots) {
+        QElapsedTimer t;
+        t.start();
+        for (int same = 0, last = -1; same < 8 && t.elapsed() < 15000;) {
+            int n = 0;
+            for (const QString& r : roots) n += reads(r);
+            same = n == last ? same + 1 : 0;
+            last = n;
+            QTest::qWait(150);
+        }
+    }
+    // The rail's badge for that repository, as its window counts it.
+    int badge(const QString& root) {
+        const QJsonObject l = ask("queue_list", root)["result"].toObject();
+        return queue::needsYou(queue::panelView(l["items"].toArray(), l["stacks"].toArray(), 0)["counts"].toObject(),
+                               l["proposals"].toArray().size());
+    }
+    QByteArray kept() { return q.rig.read(QStringLiteral("state/cortland/queue-roots.json")); }
+    QJsonObject keptFor(const QString& sock) { return QJsonDocument::fromJson(kept()).object()[sock].toObject(); }
+};
+
 // The agent review (docs/queue.md, "The reviewer"): a queue whose window
 // runs each pane's command, a fake worker that reports (and again each time
 // the test touches again-<id>), and a fake reviewer that gives the verdict in
@@ -1748,6 +1816,7 @@ struct FakeGitHub {
         m.rig.write("bin/gh", "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/gh.log\"\n"
                               "case \"$1 $2\" in\n"
                               "  'pr view') [ -e \"$d/down\" ] && { echo 'HTTP 502' >&2; exit 1; }\n"
+                              "    [ -e \"$d/out\" ] && { echo 'To get started with GitHub CLI, please run:  gh auth login' >&2; exit 4; }\n"
                               "    f=\"$d/pr$(basename \"$3\").json\"\n"
                               "    [ -e \"$f\" ] || f=$(grep -l \"\\\"$3\\\"\" \"$d\"/pr*.json | head -n1)\n"
                               "    [ -n \"$f\" ] && cat \"$f\" || { echo 'no pull requests found' >&2; exit 1; };;\n"
@@ -23119,6 +23188,549 @@ private slots:
         QTest::qWait(2500);
         QCOMPARE(q.status().value(QStringLiteral("running")), QJsonValue(false));
         QCOMPARE(queue::loadItem(q.qdir, QStringLiteral("qrest"))->state, queue::State::Ready);
+    }
+
+    // --- Every repository with open work (queue_overview; docs/queue.md,
+    // "Every repository") ---
+
+    // Three repositories: each with what's open there. One changes: it alone
+    // is read again, the windows hear of it by the event they had, and no
+    // answer runs git.
+    void queueOverviewReadsOnlyWhatChanged() {
+        OverviewRig o;
+        wire(o.q.rig);
+        QVERIFY(o.q.ready(""));
+        const QString one = o.q.root, two = o.repo(QStringLiteral("two")), three = o.repo(QStringLiteral("three"));
+        QJsonObject none = o.overview();
+        none.remove("gh");  // whether this computer has it
+        QCOMPARE(none, (QJsonObject{{"repos", QJsonArray()}, {"needs_you", 0}}));
+        const QString a = o.add(one, "First"), b = o.add(two, "Second"), c = o.add(three, "Third");
+        QVERIFY(!a.isEmpty() && !b.isEmpty() && !c.isEmpty());
+        // At once, and kept for the next cortlandd, for you only.
+        QStringList all{one, two, three};
+        all.sort();
+        QCOMPARE(o.roots(), all);
+        QStringList kept = o.keptFor(o.q.rig.sock).keys();
+        kept.sort();
+        QCOMPARE(kept, all);
+        QCOMPARE(QFile::permissions(queue::RootStore::defaultPath()) &
+                     (QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther | QFile::WriteOther),
+                 QFile::Permissions());
+
+        // A stack in the second: one phase accepted, one in review.
+        const QString plan = "---\nstack: true\ntitle: Parser\ndone_when: It works.\n---\n## One\nDo.\n## Two\nDo.\n## Three\nDo.\n";
+        const QJsonObject st = o.ask("queue_add", two, {{"text", plan}})["result"].toObject();
+        const QString p2 = st["items"][1].toString();
+        QVERIFY2(!p2.isEmpty(), QJsonDocument(st).toJson());
+        o.settle(all);
+
+        QHash<QString, int> before;
+        for (const QString& r : all) before[r] = o.reads(r);
+        QList<QJsonObject> events;
+        QObject ctx;
+        connect(&o.q.win, &DaemonControlClient::stateEvent, &ctx, [&events](const QJsonObject& e) {
+            if (e["kind"].toString() == QLatin1String("queue")) events << e;
+        });
+        const QString qdir = queue::queueDir(two);
+        queue::Item it = *queue::loadItem(qdir, p2);
+        it.state = queue::State::Review;
+        it.checks = "pass";
+        it.prUrl.clear();
+        QVERIFY(queue::saveItem(qdir, it));
+        auto parser = queue::loadStack(qdir, st["stack"].toString());
+        parser->prUrl = "https://github.com/a/b/pull/37";
+        QVERIFY(queue::saveStack(qdir, *parser));
+        QTRY_VERIFY_WITH_TIMEOUT(!events.isEmpty(), 10000);
+        for (const QJsonObject& e : std::as_const(events)) QCOMPARE(e["root"].toString(), two);
+        o.settle(all);
+        QVERIFY(o.reads(two) > before[two]);
+        QCOMPARE(o.reads(one), before[one]);
+        QCOMPARE(o.reads(three), before[three]);
+
+        const QStringList gits{"rev-parse", "for-each-ref", "merge-base", "rev-list", "diff", "symbolic-ref", "ls-remote",
+                               "config", "log", "status", "show-ref", "fetch"};
+        QList<int> ran;
+        for (const QString& g : gits) ran << cortlandd::DaemonServer::queueGitRunsForTest(g);
+        const QJsonObject r2 = o.of(two);
+        const QJsonObject whole = o.overview();
+        for (int i = 0; i < gits.size(); ++i) QCOMPARE(cortlandd::DaemonServer::queueGitRunsForTest(gits[i]), ran[i]);
+        for (const QString& r : all) QCOMPARE(o.reads(r), r == two ? o.reads(two) : before[r]);
+
+        QCOMPARE(whole["needs_you"].toInt(), 1);
+        QCOMPARE(r2["name"].toString(), QString("two"));
+        QCOMPARE(r2["needs_you"].toInt(), 1);
+        QCOMPARE(r2["needs_you"].toInt(), o.badge(two));
+        QCOMPARE(r2["runner"]["running"], QJsonValue(false));
+        QCOMPARE(r2["items"].toArray().size(), 4);
+        QJsonObject phase;
+        for (const QJsonValue& v : r2["items"].toArray())
+            if (v["id"].toString() == p2) phase = v.toObject();
+        QCOMPARE(phase["title"].toString(), QString("Two"));
+        QCOMPARE(phase["state"].toString(), QString("review"));
+        QCOMPARE(phase["stack"].toObject(), (QJsonObject{{"id", st["stack"]}, {"title", "Parser"}}));
+        QCOMPARE(phase["phase"].toObject(), (QJsonObject{{"number", 2}, {"total", 3}}));
+        QCOMPARE(phase.value("needs")["kind"].toString(), QString("review"));
+        QCOMPARE(phase["pr"].toObject(), (QJsonObject{{"url", "https://github.com/a/b/pull/37"}, {"number", 37}}));
+    }
+
+    // The last item accepted: it still counts while it waits for its PR, as on
+    // the badge, and the repository goes once it's merged. Dropped: at once.
+    void queueOverviewDropsARepoWithNothingOpen() {
+        OverviewRig o;
+        wire(o.q.rig);
+        QVERIFY(o.q.ready(""));
+        const QString one = o.q.root, two = o.repo(QStringLiteral("two"));
+        const QString a = o.add(one, "First"), b = o.add(two, "Second");
+        QCOMPARE(o.roots().size(), 2);
+        QVERIFY(o.ask("queue_drop", two, {{"id", b}})["ok"].toBool());
+        QCOMPARE(o.roots(), QStringList{one});
+        QCOMPARE(o.keptFor(o.q.rig.sock).keys(), QStringList{one});
+
+        o.q.rig.git({"branch", "queue/first"});
+        o.q.rig.git({"checkout", "-q", "queue/first"});
+        o.q.rig.git({"commit", "-q", "--allow-empty", "-m", "work"});
+        const QString commit = QString::fromUtf8(o.q.rig.git({"rev-parse", "HEAD"})).trimmed();
+        o.q.rig.git({"checkout", "-q", "main"});
+        queue::Item it = *queue::loadItem(o.q.qdir, a);
+        it.state = queue::State::Done;
+        it.branch = "queue/first";
+        it.acceptedCommit = commit;
+        QVERIFY(queue::saveItem(o.q.qdir, it));
+        QTRY_COMPARE_WITH_TIMEOUT(o.of(one)["ready"].toArray().size(), 1, 10000);
+        const QJsonObject waits = o.of(one);
+        QCOMPARE(waits["items"].toArray().size(), 0);
+        QCOMPARE(waits["ready"][0]["id"].toString(), a);
+        QCOMPARE(waits["needs_you"].toInt(), 1);
+        QCOMPARE(o.badge(one), 1);
+
+        QList<QJsonObject> events;
+        QObject ctx;
+        connect(&o.q.win, &DaemonControlClient::stateEvent, &ctx, [&events](const QJsonObject& e) {
+            if (e["kind"].toString() == QLatin1String("queue")) events << e;
+        });
+        o.q.rig.git({"merge", "-q", "--no-ff", "-m", "merge", "queue/first"});
+        QTRY_COMPARE_WITH_TIMEOUT(o.roots(), QStringList(), 10000);
+        QTRY_VERIFY(!events.isEmpty());
+        QCOMPARE(o.badge(one), 0);
+        QCOMPARE(o.roots(), QStringList());
+        QCOMPARE(o.keptFor(o.q.rig.sock), QJsonObject());
+    }
+
+    // After a restart the list is as it was, with nobody using those queues;
+    // the first time ever, it's the repositories whose runner was on. Being
+    // listed starts no runner, whatever a runner.json says.
+    void queueOverviewOutlastsARestartAndStartsNothing() {
+        OverviewRig o;
+        wire(o.q.rig);
+        QVERIFY(o.q.ready(""));
+        const QString one = o.q.root, two = o.repo(QStringLiteral("two"));
+        const QString a = o.add(one, "First"), b = o.add(two, "Second", true);
+        QCOMPARE(o.roots().size(), 2);
+        stopDaemon(o.q);
+        QVERIFY(queue::saveRunner(queue::queueDir(two), {true, {}}));  // not started on this cortlandd
+        const QDateTime wrote = QFileInfo(queue::itemPath(queue::queueDir(two), b)).lastModified();
+
+        QVERIFY(o.q.ready(""));
+        QCOMPARE(o.roots().size(), 2);
+        QCOMPARE(o.of(two)["items"][0]["id"].toString(), b);
+        QTest::qWait(2500);  // past the window's attach settling (1s)
+        QCOMPARE(o.of(two).value("runner")["running"], QJsonValue(false));
+        QCOMPARE(queue::loadItem(queue::queueDir(two), b)->state, queue::State::Ready);
+        QCOMPARE(QFileInfo(queue::itemPath(queue::queueDir(two), b)).lastModified(), wrote);
+        QVERIFY(o.q.splits().isEmpty());
+        QVERIFY(queue::RunnerStore().roots(o.q.rig.sock).isEmpty());
+        // A change there is seen, though nothing has used its queue since.
+        queue::Item it = *queue::loadItem(queue::queueDir(two), b);
+        it.state = queue::State::Blocked;
+        it.reason = "Which colour?";
+        QVERIFY(queue::saveItem(queue::queueDir(two), it));
+        QTRY_COMPARE_WITH_TIMEOUT(o.of(two)["needs_you"].toInt(), 1, 10000);
+        QCOMPARE(o.of(two)["items"][0]["needs"]["text"].toString(), QString("Which colour?"));
+
+        // The first time: from queue-runners.json, this cortlandd's only.
+        stopDaemon(o.q);
+        QVERIFY(QFile::remove(queue::RootStore::defaultPath()));
+        QVERIFY(queue::RunnerStore().setStarted(two, o.q.rig.sock, true));
+        QVERIFY(queue::RunnerStore().setStarted(one, QStringLiteral("/elsewhere/cortlandd.sock"), true));
+        QVERIFY(queue::saveRunner(queue::queueDir(two), {false, {}}));
+        QVERIFY(o.q.rig.listen());
+        QCOMPARE(o.roots(), QStringList{two});
+    }
+
+    // A repository deleted, one that can't be read, and two of one name.
+    void queueOverviewWithoutAFolder() {
+        OverviewRig o;
+        wire(o.q.rig);
+        QVERIFY(o.q.ready(""));
+        const QString gone = o.repo(QStringLiteral("gone")), shut = o.repo(QStringLiteral("shut"));
+        const QString work = o.repo(QStringLiteral("work/api")), home = o.repo(QStringLiteral("home/api"));
+        for (const QString& r : {gone, shut, work, home}) QVERIFY(!o.add(r, "Do").isEmpty());
+        QCOMPARE(o.roots().size(), 4);
+        for (const QString& r : {work, home}) QCOMPARE(o.of(r)["name"].toString(), QString("api"));
+        QCOMPARE(o.of(work)["label"].toString(), QString("work/api"));
+        QCOMPARE(o.of(home)["label"].toString(), QString("home/api"));
+        QCOMPARE(o.of(gone)["label"].toString(), QString("gone"));
+        o.settle({gone, shut, work, home});
+
+        // One in use, then one only listed (after a restart).
+        QVERIFY(QDir(gone).removeRecursively());
+        QStringList left{shut, work, home};
+        left.sort();
+        QTRY_COMPARE_WITH_TIMEOUT(o.roots(), left, 10000);
+        QVERIFY(!o.keptFor(o.q.rig.sock).contains(gone));
+        QTest::qWait(600);  // its folder's own event comes later
+        QVERIFY(!QFileInfo::exists(gone));  // and nothing brings it back
+
+        if (::geteuid() != 0) {
+            const auto open = QFile::permissions(shut);
+            QVERIFY(QFile::setPermissions(queue::queueDir(shut), QFile::Permissions()));
+            stopDaemon(o.q);
+            QVERIFY(o.q.rig.listen());
+            QCOMPARE(o.roots(), (QStringList{home, work}));
+            QVERIFY(o.keptFor(o.q.rig.sock).contains(shut));
+            QVERIFY(QFile::setPermissions(queue::queueDir(shut), open));
+            QCOMPARE(o.roots(), left);
+        } else {
+            stopDaemon(o.q);
+            QVERIFY(o.q.rig.listen());
+        }
+        QVERIFY(QDir(home).removeRecursively());
+        left.removeAll(home);
+        QCOMPARE(o.roots(), left);
+        QCOMPARE(o.of(work)["label"].toString(), QString("api"));
+        QVERIFY(!o.keptFor(o.q.rig.sock).contains(home));
+    }
+
+    // A second cortlandd (a development build's) has a list of its own.
+    void queueOverviewIsPerCortlandd() {
+        OverviewRig o;
+        wire(o.q.rig);
+        QVERIFY(o.q.ready(""));
+        const QString one = o.q.root, two = o.repo(QStringLiteral("two"));
+        QVERIFY(!o.add(one, "First").isEmpty());
+        QCOMPARE(o.roots(), QStringList{one});
+        const QString sock = o.q.rig.dir.filePath(QStringLiteral("d2.sock")), ctrl = o.q.rig.dir.filePath(QStringLiteral("c2.sock"));
+        TestDaemon other(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions, ctrl,
+                         o.q.rig.dir.filePath(QStringLiteral("config.toml")));
+        QVERIFY(other.listen());
+        auto ask = [&](const QJsonObject& r) { return sendIpcSync(ctrl, r, 15000); };
+        QCOMPARE(ask({{"action", "queue_overview"}}).value("result")["repos"].toArray(), QJsonArray());
+        QVERIFY(ask({{"action", "queue_add"}, {"cwd", two}, {"text", "Do it."}})["ok"].toBool());
+        QCOMPARE(ask({{"action", "queue_overview"}}).value("result")["repos"][0]["root"].toString(), two);
+        QCOMPARE(o.roots(), QStringList{one});
+        QCOMPARE(o.keptFor(o.q.rig.sock).keys(), QStringList{one});
+        QCOMPARE(o.keptFor(sock).keys(), QStringList{two});
+    }
+
+    // Refused from a sandboxed pane, whichever socket it asks on; the person's
+    // cortland-ctl prints it, as text or JSON.
+    void queueOverviewRefusedFromASandbox() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl isn't built");
+        OverviewRig o;
+        wire(o.q.rig);
+        QVERIFY(o.q.ready(""));
+        QVERIFY(!o.add(o.q.root, "First").isEmpty());
+        const QString two = o.repo(QStringLiteral("two"));
+        QVERIFY(!o.add(two, "Secret plans").isEmpty());
+
+        const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString out = o.q.rig.dir.filePath(QStringLiteral("all.out"));
+        const QString script = QStringLiteral("for s in \"$SANDBOX_SOCK\" \"$SOCK\"; do CORTLAND_SOCKET_PATH=$s \"$CTL\" queue list --all; "
+                                              "echo \"exit $?\"; done >'%1' 2>&1; touch '%1.done'; exec sleep 120").arg(out);
+        DaemonPty sbx;
+        sbx.setSpawnMetadata(QJsonObject{{"paneId", pane}, {"cwd", o.q.root},
+                                         {"argv", QJsonArray{"bash", "-c", script}},
+                                         {"sandbox", true}, {"sandboxRoot", o.q.root}});
+        QVERIFY2(sbx.start(QStringLiteral("/bin/bash"), {QStringLiteral("-c"), script}, o.q.root,
+                           {QStringLiteral("CTL=") + ctl, QStringLiteral("SOCK=") + o.q.rig.ctrl,
+                            QStringLiteral("SANDBOX_SOCK=") + cortlandd::sandboxControlSocketPath(o.q.rig.ctrl),
+                            QStringLiteral("CORTLAND_PANE_ID=") + pane, QStringLiteral("PATH=/usr/bin:/bin")},
+                           80, 24, 0, 0),
+                 qPrintable(sbx.lastError()));
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(out + QStringLiteral(".done")), 15000);
+        const QByteArray said = o.q.rig.read(QStringLiteral("all.out"));
+        QCOMPARE(said.count("A sandboxed pane can only use its own repository's queue"), 2);
+        QVERIFY2(!said.contains("Secret") && !said.contains("exit 0"), said.constData());
+
+        auto run = [&](const QStringList& args) {
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), o.q.rig.ctrl);
+            env.remove(QStringLiteral("CORTLAND_PANE_ID"));
+            p.setProcessEnvironment(env);
+            p.setWorkingDirectory(QDir::tempPath());
+            p.start(ctl, args);
+            p.waitForFinished(15000);
+            return p.exitCode() == 0 ? p.readAllStandardOutput() : QByteArray();
+        };
+        const QByteArray text = run({"queue", "list", "--all"});
+        QVERIFY2(text.contains("Secret plans") && text.contains("two · runner off") && text.contains("Draft"), text.constData());
+        const QJsonObject json = QJsonDocument::fromJson(run({"queue", "list", "--all", "--json"})).object();
+        QCOMPARE(json["repos"].toArray().size(), 2);
+        QVERIFY(run({"queue", "list", "--all", "--state", "ready"}).isEmpty());
+    }
+
+    // --- Their open PRs (docs/queue.md, "Every repository") ---
+
+private:
+    // ssixt's repository, in use, and others that are only on the list, each
+    // with one accepted item and its PR open on GitHub.
+    struct ManyPrs {
+        FixRig r;
+        MergeRig& m = r.m;
+        QHash<QString, QString> heads;  // root → its item's accepted commit
+
+        static QString git(const QString& dir, const QStringList& args) {
+            QProcess p;
+            p.setWorkingDirectory(dir);
+            p.start("git", args);
+            p.waitForFinished(10000);
+            return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+        }
+        static QString unit(int n) { return QString("qpr%1a").arg(n); }
+        QString branch(int n) const { return "queue/" + unit(n); }
+        QString commit(const QString& name, const QString& root, const QByteArray& text, const QString& msg) {
+            m.rig.write(name + "/code.txt", text);
+            git(root, {"commit", "-qam", msg});
+            return git(root, {"rev-parse", "HEAD"});
+        }
+        // The repository `name`, its PR #n not yet said anything of.
+        QString add(const QString& name, int n) {
+            const QString dir = m.rig.dir.filePath(name), origin = dir + ".git";
+            QDir().mkpath(dir);
+            git(dir, {"init", "-q", "-b", "main"});
+            const QString root = QFileInfo(dir).canonicalFilePath();
+            m.rig.write(name + "/.git/info/exclude", ".cortland/\n");
+            m.rig.write(name + "/code.txt", "start\n");
+            git(root, {"add", "-A"});
+            commit(name, root, "start\n", "init");
+            git(root, {"init", "-q", "--bare", origin});
+            git(root, {"remote", "add", "origin", origin});
+            git(root, {"checkout", "-q", "-b", branch(n)});
+            queue::Item it;
+            it.id = unit(n);
+            it.title = "Work in " + name;
+            it.state = queue::State::Done;
+            it.base = "main";
+            it.branch = branch(n);
+            it.acceptedCommit = it.publishedCommit = heads[root] = commit(name, root, "done\n", "Do it");
+            it.acceptedBy = "you";
+            it.prUrl = QString("https://github.com/o/r/pull/%1").arg(n);
+            it.prBranch = branch(n);
+            git(root, {"checkout", "-q", "main"});
+            git(root, {"push", "-q", "origin", "main", branch(n)});
+            QDir().mkpath(queue::queueDir(root));
+            queue::saveItem(queue::queueDir(root), it);
+            queue::RootStore().keep(root, m.rig.sock, {});
+            return root;
+        }
+        void say(const QString& root, int n, const QJsonArray& checks, const QString& state = "OPEN", const QString& merge = {}) {
+            r.gh->say(n, state, branch(n), heads[root], checks, merge);
+        }
+        QJsonObject overview() { return m.rig.ipc({{"action", "queue_overview"}})["result"].toObject(); }
+        QJsonArray entries(const QString& root) {
+            for (const QJsonValue& v : queue::overviewList(overview(), QDateTime::currentMSecsSinceEpoch()))
+                if (v["root"].toString() == root) return v["entries"].toArray();
+            return {};
+        }
+        const QJsonObject entry(const QString& root, const QString& unit) {
+            for (const QJsonValue& v : entries(root))
+                if (v["id"].toString() == unit) return v.toObject();
+            return {};
+        }
+        QString status(const QString& root, const QString& unit) { return entry(root, unit)["status"].toString(); }
+        // Its card's next step in its own repository's queue, which is read for it.
+        const QJsonObject card(const QString& root, const QString& unit) {
+            const QJsonObject l = m.rig.ipc({{"action", "queue_list"}, {"cwd", root}})["result"].toObject();
+            for (const QJsonValue& n : queue::panelView(l["items"].toArray(), l["stacks"].toArray(), 0)["needs"].toArray())
+                if (n["id"].toString() == unit) return n["next"].toObject();
+            return {};
+        }
+        // A new cortlandd, which reads the kept list: the others are on it
+        // and nothing else of them was asked for.
+        bool restart(double pace) {
+            m.rig.daemon.reset();
+            if (!m.rig.listen()) return false;
+            m.rig.daemon->setPrPaceForTest(pace);
+            return true;
+        }
+    };
+
+private slots:
+    // CI failed, CI running, a conflict and one that's ready, in four
+    // repositories, three of them only on the list: each PR is an entry, and
+    // says and offers what its card in its own queue does.
+    void queueOverviewHasEachOpenPr() {
+        ManyPrs p;
+        QVERIFY(p.r.setUp());
+        QVERIFY(p.r.openPr());
+        const QString one = p.m.root, two = p.add("two", 8), three = p.add("three", 9), four = p.add("four", 4);
+        const QJsonArray passed{FakeGitHub::check("build", "SUCCESS")};
+        p.say(two, 8, {FakeGitHub::check("build", "SUCCESS"), FakeGitHub::check("tests", "")});
+        p.say(three, 9, passed);
+        p.say(four, 4, passed);
+        // On origin's main since: the same line, changed otherwise.
+        p.commit("three", three, "theirs\n", "Other work");
+        ManyPrs::git(three, {"push", "-q", "origin", "main"});
+
+        QVERIFY(p.restart(0.005));
+        p.card(one, "ssixt");  // the focused pane's
+        QTRY_COMPARE_WITH_TIMEOUT(p.status(one, "ssixt"), QString("CI failed · build"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(p.status(two, "qpr8a"), QString("CI running"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(p.status(three, "qpr9a"), QString("Conflict with main · 1 file"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(p.status(four, "qpr4a"), QString("All checks passed · Ready to merge"), 15000);
+        // Its phases are all accepted: the stack is that entry alone.
+        QCOMPARE(p.entries(one).size(), 1);
+        const QJsonObject failed = p.entry(one, "ssixt");
+        QCOMPARE(failed["title"].toString(), QString("PR #7 · Unsent mail"));
+        QCOMPARE(failed["url"].toString(), QString("https://github.com/o/r/pull/7"));
+        QCOMPARE(failed["next"]["label"].toString(), QString("Fix with an agent"));
+        QCOMPARE(p.entry(three, "qpr9a")["next"]["label"].toString(), QString("Fix with an agent"));
+        for (const auto& [root, unit] : {std::pair{two, "qpr8a"}, std::pair{four, "qpr4a"}})
+            QCOMPARE(p.entry(root, unit)["next"]["label"].toString(), QString("View PR"));
+        for (const QString& root : {two, three, four}) {
+            QVERIFY(p.m.rig.daemon->prWatchDueForTest(root) > 0);
+            QVERIFY(!p.entry(root, p.entries(root)[0].toObject()["id"].toString()).contains("checked"));
+        }
+        // As its card.
+        for (const auto& [root, unit] : {std::pair{one, "ssixt"}, std::pair{two, "qpr8a"}, std::pair{three, "qpr9a"}, std::pair{four, "qpr4a"}}) {
+            const QJsonObject card = p.card(root, unit), entry = p.entry(root, unit);
+            QCOMPARE(entry["status"], card["headline"]);
+            for (const char* k : {"action", "label", "enabled", "expect_commit", "also", "update", "note", "pane"})
+                QCOMPARE(entry["next"][QLatin1String(k)], card[QLatin1String(k)]);
+        }
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // Merged on GitHub: the entry goes, and its repository with it, as nothing
+    // else is open there. Nobody asks about it again.
+    void queueOverviewDropsAMergedPr() {
+        ManyPrs p;
+        QVERIFY(p.r.setUp());
+        const QString two = p.add("two", 8);
+        const QJsonArray passed{FakeGitHub::check("build", "SUCCESS")};
+        p.say(two, 8, passed);
+        QVERIFY(p.restart(0.005));
+        QTRY_COMPARE_WITH_TIMEOUT(p.status(two, "qpr8a"), QString("All checks passed · Ready to merge"), 15000);
+        // Squashed in: git alone can't tell.
+        const QString squash = p.commit("two", two, "done\n", "Do it (#8)");
+        ManyPrs::git(two, {"push", "-q", "origin", "main"});
+        ManyPrs::git(two, {"update-ref", "refs/heads/main", "HEAD~1"});
+        p.say(two, 8, passed, "MERGED", squash);
+        QTRY_VERIFY_WITH_TIMEOUT(p.entries(two).isEmpty(), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(!queue::RootStore().load(p.m.rig.sock, queue::RunnerStore()).contains(two), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(p.m.rig.daemon->prWatchDueForTest(two), 0, 10000);
+        QCOMPARE(queue::loadItem(queue::queueDir(two), "qpr8a")->prDismissed, p.branch(8));  // as Close records it
+        const int asked = p.r.gh->asked(8);
+        QTest::qWait(1500);
+        QCOMPARE(p.r.gh->asked(8), asked);
+    }
+
+    // gh signed out: what was last known stays, with how old it is, also over
+    // a restart, and the button is the card's Refresh. Signed in, it's as ever.
+    void queueOverviewKeepsWhatAPrLastSaid() {
+        ManyPrs p;
+        QVERIFY(p.r.setUp());
+        const QString two = p.add("two", 8);
+        p.say(two, 8, {FakeGitHub::check("build", "FAILURE")});
+        QVERIFY(p.restart(0.005));
+        QTRY_COMPARE_WITH_TIMEOUT(p.status(two, "qpr8a"), QString("CI failed · build"), 15000);
+        p.m.rig.write("bin/out", "");
+        QTRY_VERIFY_WITH_TIMEOUT(p.entry(two, "qpr8a").contains("checked"), 15000);
+        auto stale = [&] {
+            const QJsonObject e = p.entry(two, "qpr8a");
+            QCOMPARE(e["status"].toString(), QString("CI failed · build"));
+            QCOMPARE(e["checked"].toString(), QString("Last checked less than a minute ago"));
+            QCOMPARE(e["next"]["action"].toString(), QString("refresh"));
+            QVERIFY(e["next"]["enabled"].toBool());
+        };
+        stale();
+        const QString tip = p.entry(two, "qpr8a")["tip"].toString();
+        QVERIFY2(tip.startsWith("Couldn't be checked") && tip.contains("GitHub CLI"), qPrintable(tip));
+        const QJsonObject card = p.card(two, "qpr8a");
+        QCOMPARE(card["action"].toString(), QString("refresh"));
+
+        QVERIFY(p.restart(0.005));
+        QTRY_VERIFY_WITH_TIMEOUT(p.entry(two, "qpr8a").contains("checked"), 15000);
+        stale();
+        p.m.rig.remove("bin/out");
+        QTRY_VERIFY_WITH_TIMEOUT(!p.entry(two, "qpr8a").contains("checked"), 15000);
+        QCOMPARE(p.status(two, "qpr8a"), QString("CI failed · build"));
+        QCOMPARE(p.entry(two, "qpr8a")["next"]["action"].toString(), QString("start_fix"));
+    }
+
+    // Its button, in a repository that isn't the focused one: GitHub is asked
+    // about that PR again first, and only that one's checks are re-run.
+    void queueOverviewButtonActsInItsOwnRepository() {
+        ManyPrs p;
+        QVERIFY(p.r.setUp());
+        QVERIFY(p.r.openPr());
+        const QString two = p.add("two", 8);
+        p.say(two, 8, {FakeGitHub::job("tests", "CANCELLED", 6, 88)});
+        QVERIFY(p.restart(0.05));
+        p.card(p.m.root, "ssixt");
+        QTRY_COMPARE_WITH_TIMEOUT(p.entry(two, "qpr8a")["next"]["action"].toString(), QString("rerun_ci"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(p.status(p.m.root, "ssixt"), QString("CI failed · build"), 15000);
+        const QStringList before = p.r.gh->calls("");
+        const QJsonObject r = p.m.rig.ipc({{"action", "queue_rerun_ci"}, {"id", "qpr8a"}, {"cwd", two}});
+        QVERIFY2(r["ok"].toBool(), qPrintable(r["error"].toString()));
+        const QStringList since = p.r.gh->calls("").mid(before.size() - 1);
+        const qsizetype rerun = since.indexOf(QRegularExpression("^run rerun 6 --failed.*"));
+        QVERIFY2(rerun > 0, qPrintable(since.join('\n')));
+        QVERIFY(since.mid(0, rerun).filter("pull/8 ").size() > 0);
+        QCOMPARE(p.r.gh->calls("run rerun").size(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(p.status(two, "qpr8a"), QString("CI running"), 10000);
+        QCOMPARE(p.status(p.m.root, "ssixt"), QString("CI failed · build"));
+
+        // Passed by now, which the entry doesn't know: nothing is re-run.
+        p.say(two, 8, {FakeGitHub::check("tests", "SUCCESS")});
+        const QJsonObject late = p.m.rig.ipc({{"action", "queue_rerun_ci"}, {"id", "qpr8a"}, {"cwd", two}});
+        QCOMPARE(late["result"]["ci"].toString(), QString("pass"));
+        QCOMPARE(p.r.gh->calls("run rerun").size(), 1);
+    }
+
+    // Many repositories after a restart: one starts at a time. One without a
+    // PR isn't asked about at all.
+    void queueOverviewSpreadsItsPrLookups() {
+        ManyPrs p;
+        QVERIFY(p.r.setUp());
+        p.m.rig.write("bin/gh", "#!/bin/sh\nd=$(dirname \"$0\")\necho \"$(date +%s%3N) $3\" >> \"$d/times\"\n"
+                                "cat \"$d/pr$(basename \"$3\").json\"\n");
+        QStringList roots;
+        for (int n = 2; n <= 6; ++n) {  // an id has no 1
+            roots << p.add(QString("r%1").arg(n), n);
+            p.say(roots.last(), n, {FakeGitHub::check("build", "SUCCESS")});
+        }
+        QVERIFY(p.restart(0.25));  // 2 s: 500 ms; five minutes: over a minute
+        p.overview();
+        auto times = [&] { return QString::fromUtf8(p.m.rig.read("bin/times")).split('\n', Qt::SkipEmptyParts); };
+        QTRY_COMPARE_WITH_TIMEOUT(times().size(), 5, 15000);
+        const QStringList at = times();
+        QSet<QString> urls;
+        for (const QString& t : at) urls << t.section(' ', 1);
+        QCOMPARE(urls.size(), 5);
+        const qint64 took = at.last().section(' ', 0, 0).toLongLong() - at.first().section(' ', 0, 0).toLongLong();
+        QVERIFY2(took >= 1500, qPrintable(at.join('\n')));
+        // Asked for again and again, the list asks GitHub nothing.
+        for (int i = 0; i < 5; ++i) p.overview();
+        QTest::qWait(1000);
+        QCOMPARE(times().size(), 5);
+    }
+
+    // Nor from a queue worker's or reviewer's pane.
+    void queueOverviewRefusedFromWorkers() {
+        ReviewRig r;
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"suggest\"\n"));
+        const QByteArray ask = "d=$(dirname \"$0\")\n\"$CTL\" queue list --all >\"$d/$(basename \"$0\").all\" 2>&1\n";
+        for (const char* f : {"worker.sh", "reviewer.sh"}) r.q.rig.write(QLatin1String(f), ask + r.q.rig.read(QLatin1String(f)));
+        r.verdict("accept", "Fine.");
+        r.add(QStringLiteral("qover"));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        for (const char* f : {"worker.sh.all", "reviewer.sh.all"}) {
+            QTRY_VERIFY2_WITH_TIMEOUT(r.q.rig.read(QLatin1String(f)).contains("Not from a queue worker's or reviewer's pane"), f, 30000);
+        }
     }
 
     // A config change ticks the runner (q6g3c): with two running and one

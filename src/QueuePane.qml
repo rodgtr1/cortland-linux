@@ -1,8 +1,9 @@
 import QtQuick
 
-// The queue full width, as a pane (docs/queue.md, phase 3): the tracks view
-// for one repository, opened from the sidebar's queue or the palette. Like a
-// changes pane it isn't restored with the session.
+// The queue full width, as a pane (docs/queue.md, phase 3): the queue panel
+// with more room, opened from the sidebar's queue or the palette. This repo is
+// the one it was opened for. Like a changes pane it isn't restored with the
+// session.
 FocusScope {
     id: pane
 
@@ -14,15 +15,18 @@ FocusScope {
     readonly property bool isChangesPane: false
     readonly property bool isEditorPane: false
     readonly property bool isTerminal: false
-    readonly property string workingDirectory: queue.model.root || root
+    // In All it stays: what's opened from the list isn't where this pane is.
+    readonly property string workingDirectory: queue.all ? root : queue.here.model.root || root
     readonly property string branch: ""
     readonly property bool inWorktree: false
-    readonly property string paneTitle: queue.model.repoName ? qsTr("Queue panel · %1").arg(queue.model.repoName) : qsTr("Queue panel")
+    readonly property string paneTitle: queue.all && !queue.repo ? qsTr("Queue panel · All")
+                                      : queue.repoLabel ? qsTr("Queue panel · %1").arg(queue.repoLabel) : qsTr("Queue panel")
     function hasRunningProcess() { return false }
     function foregroundProcess() { return "" }
     function openFind() {}
-    // The view (scripts and screenshots reach it here).
-    readonly property alias view: queue
+    // The view in use (scripts and screenshots reach it here).
+    readonly property var view: queue.view
+    readonly property alias panel: queue
 
     signal openFile(string path)
     signal goToPane(string paneId)
@@ -31,11 +35,12 @@ FocusScope {
     signal openAgent(string directory, var argv, string title)
     signal closeRequested()
 
-    QueueView {
+    QueuePanel {
         id: queue
         anchors.fill: parent
         directory: pane.root
         shown: pane.visible
+        hasScope: typeof remoteHelper === "undefined" || !remoteHelper.isRemote
         focus: true
         onOpenFile: (path) => pane.openFile(path)
         onGoToPane: (id) => pane.goToPane(id)

@@ -132,6 +132,99 @@ names the worktree's `.git`). A `.git` file the sandbox rewrote to point at
 another repository, or a `.git` link, gets "No queue for this sandboxed
 pane: …", and the agent tells the person.
 
+### Every repository
+
+`cortlandd` keeps a list of the repositories with open work, so one place can
+show them all: `queue_overview`, and `cortland-ctl queue list --all` (text, or
+`--json`). Each has its name, folder, runner, how many things need you, and its
+open items: stack and phase, state, the current step and its times, what it
+needs from you, and its PR as last known.
+
+- **On the list** once an item is added or proposed there, or its queue is
+  read (a pane in it, the panel) and something is open: an item not accepted
+  or dropped, a proposed plan, accepted work that waits for you (Stack ready,
+  Ready for PR), or an open PR the queue made. It goes when none of that is
+  left. The list is
+  `$XDG_STATE_HOME/cortland/queue-roots.json`, for each `cortlandd` (its
+  socket); a second one has its own. The first time, it starts with the
+  repositories in `queue-runners.json`.
+- **It starts no work.** A runner starts only as "Across restarts" says, and a
+  repository that's only listed gets no reviews or checks: its queue folder is
+  watched, and while it has a PR open, that PR.
+- **Its open PRs** are followed as "While a PR is open" says for any queue, no
+  more often, and only while one is open. Repositories take turns: when several
+  are due at once (a restart, a window coming to the front), one starts every 2
+  seconds. What you click goes at once.
+- **When a PR can't be asked about** (offline, `gh` signed out), its last known
+  status is kept, over a restart too, with when that was so.
+- **Needs you** is the rail's badge's count, from the same function
+  (`queue::needsYou`).
+- **It's cheap.** A repository is read again when something changed in it, that
+  one alone, and the answer comes from what was read: no git, no `gh`. What
+  git and GitHub say of accepted work and PRs is looked at apart, in the
+  background and without the network, when work is accepted, a branch moves in a queue
+  that's in use, or a PR lookup finds something new; it's kept in the list. So
+  work merged by hand in a repository nobody has open counts until its queue
+  is next used.
+- **A folder that's gone** (deleted or moved) is forgotten. One that can't be
+  read is left out until it can, and so doesn't hold up the others.
+- **Same folder name:** `label` has as much of the path as tells them apart
+  ("work/api", "home/api").
+- **Agents:** a sandboxed pane is refused, as it has only its own repository's
+  queue; so are queue workers, reviewers and a fix's agent.
+
+### This repo and All
+
+The switch in the panel's title row, in the sidebar and full width, says which
+queues it shows: **This repo**, the focused pane's as ever, or **All**, every
+repository with open work:
+
+    QUEUE   This repo | All                2 need you
+
+    cortland-linux
+      ● Queue drawer timeline
+        Running tests · 1h 16m
+      ● Sign-in message
+        Fixing what the reviewer found · round 3
+        3 waiting · 1 draft
+
+    orchard-api
+      ? Export as CSV
+        Needs your answer                     Answer…
+
+- **An entry** is a title and one status line, with Answer… (a blocked one) or
+  Review (anything else) only when it needs you: a review, a changed base,
+  accepted work that's ready for its PR, a proposed plan. A stack is one entry,
+  at the phase that needs you, else the one at work, with "2 of 5" after its
+  title. `queue::overviewList` makes them from `queue_overview`.
+- **What isn't moving yet** (drafts, ready and waiting) is one line for each
+  repository, "3 waiting · 1 draft", without the later phases of a stack that
+  has an entry.
+- **An open PR** the queue made is an entry too, "PR #37 · Release notes", with
+  the headline and button its card has in its own repository's queue (both from
+  `queue::nextStep`; "While a PR is open" lists them), and View PR. A stack
+  whose phases are all accepted is that entry only. When the PR can't be asked
+  about, the last known status stays with "Last checked 2h ago", and the button
+  is the card's, Refresh. The button reads that queue again first, and does
+  nothing but say so when the step has changed; an update over someone else's
+  push is confirmed in the drawer, which opens for it.
+- **Clicks:** an entry opens its drawer, Review on a review the review box, and
+  a proposed plan its repository's queue, where its preview is. A repository's
+  name, or its line for what isn't moving, shows its whole queue in the list's
+  place; All goes back to the list and This repo to the focused pane's queue.
+- **Everything goes to the item's own repository.** Each one opened from the
+  list has a view and a `QueueModel` of its own, whose folder never changes
+  (`QueuePanel.qml`), so an answer that comes late can't land in another's.
+  Nothing in All follows the focused pane, so it changing moves, scrolls and
+  closes nothing.
+- **Full width** is the same list with more room.
+- **Nothing open anywhere:** a line that says so, with "Plan work with an
+  agent" and "+ Add item" for the focused pane's repository.
+- **The rail's badge** counts every repository while All is on.
+- **It's kept** as `[queue] all_repos` in config.toml (off by default), so every
+  window has the same. A remote window has no switch: the queues are this
+  machine's.
+
 ## "Add it to my queue"
 
 The usual way in. Something worth doing comes up while talking to an agent,
@@ -2327,6 +2420,7 @@ cortland-ctl queue proposal add <p…> [--mode check|signoff|overnight] [--worke
                                 [--review R] [--after-mode accept|checks|merged] [--unsandboxed]   (yours)
 cortland-ctl queue proposal change <p…> ["<what to change>"] | discard <p…>              (yours)
 cortland-ctl queue list [--state S] [--stack s…] [--refresh] [--json]
+cortland-ctl queue list --all [--json]     # every repository with open work (not from sandboxed panes or queue workers)
 cortland-ctl queue show <id> [--refresh]
 cortland-ctl queue overlap [id] [--json]   # what else touches the same files, and what to do (advice only)
 cortland-ctl queue why <id> [--json]       # why its checks came to what they did, and what's next
@@ -2384,7 +2478,8 @@ sketched below where they differ.
   ready), then review and blocked items as a few large cards with their
   actions (Accept, Send back, Diff / Answer).
 - **The rail's Queue badge** counts what needs you: items in review, blocked
-  or stale, Stack ready and Ready for PR cards, and proposed plans. A card
+  or stale, Stack ready and Ready for PR cards, and proposed plans, in the
+  focused pane's repository or, with All on, in every one. A card
   whose PR is open, or that a draft fix holds, isn't counted.
 - **Ids and PR numbers:** you talk about work by id, so the panel shows it.
   The line under a station's, a fix's or a finished phase's title starts with
@@ -2491,8 +2586,8 @@ sketched below where they differ.
   the other ways in (ask an agent in any pane, drop a .md), and no runner
   control or counts. The
   runner, the counts and the Needs you and Tracks sections appear only once
-  there's something in them. The sidebar's title bar is one row (QUEUE ·
-  repo, and the icon that opens it full width); with items, one row holds
+  there's something in them. The sidebar's title bar is one row (QUEUE, This
+  repo | All, the repo, and the icon that opens it full width); with items, one row holds
   Start/Pause runner and + Add. A repo without checks gets one muted note,
   "No checks set up" (what that means is its tooltip), with "Set up checks →" (opens `.cortland/verify.toml`,
   writing a starter when there's none); the `done_when` rule is explained

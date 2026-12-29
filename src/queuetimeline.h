@@ -8,6 +8,7 @@
 #include <QStringList>
 
 #include "queue.h"
+#include "queuenext.h"
 #include "taskboard.h"
 
 // An item's steps in order, each with how long it took (docs/queue.md, "The
@@ -87,14 +88,8 @@ QJsonObject timeline(const Item& it, const TimelineRecords& records, const Timel
 
 // ---- Its words ----
 
-// "<1m", "50m", "2h 19m".
-QString stepTime(qint64 ms);
 // The first sentence of a text, without its markup, in one line of at most
 // `max` characters.
 QString firstSentence(const QString& text, int max = 180);
-// "Fixing what the reviewer found · round 3 · 2m (1h 16m in all)", from `now`.
-QString stepLine(const QJsonObject& now, qint64 nowMs);
-// "Fixing what the reviewer found · round 3 · 2h 19m so far".
-QString stepHeadline(const QJsonObject& now, qint64 nowMs);
 
 }  // namespace queue
