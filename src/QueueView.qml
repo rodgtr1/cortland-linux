@@ -1912,6 +1912,7 @@ Rectangle {
                         anchors.verticalCenter: headTitle.verticalCenter
                     }
                     Text {
+                        objectName: "queueRepoName"
                         visible: qm.repoName.length > 0
                         anchors.baseline: headTitle.baseline
                         text: qm.repoName + (qm.defaultBranch ? " · " + qm.defaultBranch : "")

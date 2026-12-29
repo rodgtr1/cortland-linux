@@ -175,11 +175,14 @@ needs from you, and its PR as last known.
 
 ### This repo and All
 
-The switch in the panel's title row, in the sidebar and full width, says which
-queues it shows: **This repo**, the focused pane's as ever, or **All**, every
-repository with open work:
+The switch in the panel's header says which queues it shows: **This repo**, the
+focused pane's as ever, or **All**, every repository with open work. In the
+sidebar it has a row of its own under the title, which names the repository
+shown or, over the All list, says how many things need you. Full width it's
+beside "Queue".
 
-    QUEUE   This repo | All                2 need you
+    QUEUE                                  2 need you
+    [       This repo       |          All          ]
 
     cortland-linux
       ● Queue drawer timeline
@@ -211,7 +214,8 @@ repository with open work:
 - **Clicks:** an entry opens its drawer, Review on a review the review box, and
   a proposed plan its repository's queue, where its preview is. A repository's
   name, or its line for what isn't moving, shows its whole queue in the list's
-  place; All goes back to the list and This repo to the focused pane's queue.
+  place, with its name in the title row and All still lit; All goes back to
+  the list and This repo to the focused pane's queue.
 - **Everything goes to the item's own repository.** Each one opened from the
   list has a view and a `QueueModel` of its own, whose folder never changes
   (`QueuePanel.qml`), so an answer that comes late can't land in another's.

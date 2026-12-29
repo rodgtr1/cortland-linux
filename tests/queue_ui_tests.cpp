@@ -2215,7 +2215,7 @@ private slots:
         QVERIFY(!e.find("queueAllEntry:" + e.docs + ":qthr1") && !e.find("queueAllIdle:" + e.docs));
         QCOMPARE(e.panel->property("attention").toInt(), 2);
         if (width >= 620) QCOMPARE(e.text("queueAllNeeds"), QString("2 need you"));
-        else if (width > 300) QCOMPARE(e.text("sidebarQueueRepo"), QString("2 need you"));
+        else QCOMPARE(e.text("sidebarQueueRepo"), QString("2 need you"));
         e.settle();
         e.shot(QString("all-%1").arg(width));
 
@@ -2249,6 +2249,97 @@ private slots:
         QTRY_VERIFY(!e.panel->property("all").toBool());
         QTRY_VERIFY(e.thisRepo());
         QCOMPARE(e.panel->property("attention").toInt(), 0);
+    }
+
+    // The sidebar's switch has a row of its own under the title row, which has
+    // room for the repository's name or how many things need you.
+    void switchHasItsOwnRow_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("240") << 240;
+        QTest::newRow("360") << 360;
+    }
+    void switchHasItsOwnRow() {
+        QFETCH(int, width);
+        Everywhere e;
+        e.threeRepos();
+        e.open(width);
+        auto rect = [&](const QString& name) {
+            QQuickItem* i = e.find(name);
+            return i ? i->mapRectToScene(QRectF(0, 0, i->width(), i->height())) : QRectF();
+        };
+        // Where the panel starts: the header's height.
+        auto headerHeight = [&] { return qobject_cast<QQuickItem*>(e.panel)->mapToScene(QPointF()).y(); };
+        auto laidOut = [&](const QString& says) {
+            QCOMPARE(e.text("sidebarQueueRepo"), says);
+            QVERIFY(!e.find("sidebarQueueRepo")->property("truncated").toBool());
+            QCOMPARE(rect("queueScope"), QRectF(12, 32, width - 24, 24));
+            QVERIFY(rect("sidebarQueueRepo").bottom() <= 32);
+            QVERIFY(rect("sidebarQueueRepo").right() <= rect("sidebarQueueExpand").left());
+            QCOMPARE(rect("queueScopeHere"), QRectF(12, 32, (width - 24) / 2.0, 24));
+            QCOMPARE(rect("queueScopeAll"), QRectF(width / 2.0, 32, (width - 24) / 2.0, 24));
+            QCOMPARE(headerHeight(), 66.0);
+        };
+        laidOut("cortland-linux");
+        e.tap("queueScopeAll");
+        QTRY_VERIFY(e.find("queueAllRepo:" + e.docs));
+        e.settle();
+        laidOut("2 need you");
+        e.tap("queueAllRepo:" + e.docs);
+        QTRY_COMPARE(e.panel->property("repo").toString(), e.docs);
+        e.settle();
+        laidOut("handbook");
+
+        // It grows with the sidebar's text.
+        QVERIFY(e.config->setNumber("sidebar", "font_size", 19.5));
+        e.settle();
+        QCOMPARE(rect("queueScope").height(), 36.0);
+        QCOMPARE(headerHeight(), 48.0 + 36 + 15);
+        QVERIFY(e.config->setNumber("sidebar", "font_size", 13));
+
+        // Other panels' headers are the title row alone, and so is the queue's
+        // in a remote window.
+        for (const char* other : {"agents", "changes", "files", "search"}) {
+            e.host->setProperty("panel", other);
+            e.settle();
+            QVERIFY(!e.find("queueScope"));
+            QCOMPARE(qobject_cast<QQuickItem*>(e.panel)->parentItem()->y(), 32.0);
+        }
+        e.host->setProperty("panel", "queue");
+        e.remote.insert("isRemote", true);
+        e.settle();
+        QVERIFY(!e.find("queueScope"));
+        QCOMPARE(headerHeight(), 32.0);
+    }
+
+    // A repository opened from All: its name in the title row, All still lit.
+    void allStaysLitOverOneRepository_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("sidebar at its default width") << 240;
+        QTest::newRow("sidebar") << 360;
+        QTest::newRow("pane") << 1100;
+    }
+    void allStaysLitOverOneRepository() {
+        QFETCH(int, width);
+        Everywhere e;
+        e.threeRepos();
+        e.open(width);
+        auto lit = [&](const QString& side) { return e.find(side) && e.find(side)->property("on").toBool(); };
+        QVERIFY(lit("queueScopeHere") && !lit("queueScopeAll"));
+        e.tap("queueScopeAll");
+        QTRY_VERIFY(e.find("queueAllRepo:" + e.docs));
+        QVERIFY(!lit("queueScopeHere") && lit("queueScopeAll"));
+        e.tap("queueAllRepo:" + e.docs);
+        QTRY_VERIFY(e.find("queueTracksSection"));
+        QVERIFY(!lit("queueScopeHere") && lit("queueScopeAll"));
+        QTRY_VERIFY(e.text(width < 620 ? "sidebarQueueRepo" : "queueRepoName").startsWith("handbook"));
+        e.tap("queueScopeAll");
+        QTRY_VERIFY(e.find("queueAllList"));
+        QVERIFY(!lit("queueScopeHere") && lit("queueScopeAll"));
+        e.tap("queueAllRepo:" + e.docs);
+        QTRY_VERIFY(e.find("queueTracksSection"));
+        e.tap("queueScopeHere");
+        QTRY_VERIFY(e.thisRepo());
+        QVERIFY(lit("queueScopeHere") && !lit("queueScopeAll"));
     }
 
     // An answer and an accept in a repository that isn't the focused pane's,
