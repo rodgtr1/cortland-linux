@@ -5188,6 +5188,15 @@ private slots:
                                    "  ⎿  Not logged\n     in · Please\n     run /login",
                                    "  ⎿  Not log\nged in · Plea\nse run /lo\ngin",
                                    "■ Your access token could not be refreshed. Please log out and sign in again.",
+                                   "  ⎿  Login expired · Please run /login",
+                                   "Login expired · Run /login to sign in again",
+                                   "Login reached its time limit · Please run /login",
+                                   "OAuth token revoked · Please run /login",
+                                   "Session expired. Please run /login to sign in again.",
+                                   "Your session has expired. Please run /login to sign in again.",
+                                   "  ⎿  Login exp\nired · Plea\nse run /login to\n sign in again",
+                                   "■ Not logged in. Run `codex login` or set CODEX_API_KEY.",
+                                   "■ Your authentication session could not be refreshed automatically. Please log out and sign in again.",
                                    "not signed in; run 'agy login' to sign in",
                                    "Error: authentication required. Run 'agy' to log in, then retry."})
             QVERIFY2(!loginLine(QString::fromUtf8(screen) + box).isEmpty(), screen);
@@ -5198,6 +5207,10 @@ private slots:
                                    "  42 +    print(\"Not logged in · Please run /login\")",
                                    "+ Not logged in · Please run /login",
                                    "Not logged in to the registry, so I skipped the push.",
+                                   "I handle \"Login expired · Please run /login\" now.",
+                                   "+ Session expired. Please run /login to sign in again.",
+                                   "Session expired. I signed in to the site again.",
+                                   "Login expired after an hour in the test, as it should.",
                                    "Not logged in\nto the registry, so I skipped the push.", "Please run /login\nbefore you push."})
             QCOMPARE(loginLine(QString::fromUtf8(screen) + box), QString());
         QCOMPARE(loginLine(QString()), QString());

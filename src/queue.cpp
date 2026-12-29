@@ -5327,8 +5327,10 @@ QString loginLine(const QString& screen) {
     // Claude Code's, then Codex's and agy's, as their binaries have them,
     // without the spaces.
     static const QRegularExpression whole(
-        QStringLiteral("^(notloggedin[·∙•](please)?run/login|pleaserun/login[·∙•]"
-                       "|youraccesstokencouldnotberefreshed|notsignedin;run.{1,40}login.?tosignin"
+        QStringLiteral("^((notloggedin|loginexpired|loginreacheditstimelimit|oauthtokenrevoked)[·∙•](please)?run/login"
+                       "|pleaserun/login[·∙•]|(session|yoursessionhas)expired\\.pleaserun/logintosigninagain"
+                       "|notloggedin\\.run`codexlogin`|your(accesstoken|authenticationsession)couldnotberefreshed"
+                       "|notsignedin;run.{1,40}login.?tosignin"
                        "|(error:)?authenticationrequired\\.run.{1,40}tologin)"),
         QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression either(QStringLiteral("^(notloggedin|pleaserun/login)\\.?$"),
