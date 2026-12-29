@@ -32177,11 +32177,21 @@ private slots:
         const QString tarName = QStringLiteral("cortlandd-0.1.0-linux-%1.tar.gz").arg(arch);
         const QString tarPath = bundleDir + QLatin1Char('/') + tarName;
         QProcess tar;
+        // The real binaries are large: gzip's default level can take over 10s on a loaded runner.
         tar.start(QStringLiteral("tar"),
-                  {QStringLiteral("-czf"), tarPath, QStringLiteral("-C"), stageDir, QStringLiteral("cortlandd"),
+                  {QStringLiteral("-I"), QStringLiteral("gzip -1"), QStringLiteral("-cf"), tarPath,
+                   QStringLiteral("-C"), stageDir, QStringLiteral("cortlandd"),
                    QStringLiteral("cortland-agent-status"), QStringLiteral("cortland-ctl"),
                    QStringLiteral("cortland-telemetry"), QStringLiteral("cortland-sandbox-net")});
-        QVERIFY(tar.waitForFinished(10000) && tar.exitCode() == 0);
+        const auto tarFailure = [&tar](const QString& what) {
+            return QStringLiteral("tar %1; stderr: %2")
+                .arg(what, QString::fromLocal8Bit(tar.readAllStandardError()))
+                .toLocal8Bit();
+        };
+        QVERIFY2(tar.waitForStarted(), tarFailure(QStringLiteral("failed to start: ") + tar.errorString()).constData());
+        QVERIFY2(tar.waitForFinished(60000), tarFailure(QStringLiteral("timed out")).constData());
+        QVERIFY2(tar.exitStatus() == QProcess::NormalExit && tar.exitCode() == 0,
+                 tarFailure(QStringLiteral("exited with code %1").arg(tar.exitCode())).constData());
 
         QFile tf(tarPath);
         QVERIFY(tf.open(QIODevice::ReadOnly));
