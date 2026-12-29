@@ -14292,6 +14292,17 @@ private slots:
             if (c.value(QStringLiteral("checks_explain")).toObject() != e) return QStringLiteral("card's explanation differs");
             if (!c.value(QStringLiteral("meta")).toString().startsWith(e.value(QStringLiteral("headline")).toString()))
                 return QStringLiteral("card's meta: ") + c.value(QStringLiteral("meta")).toString();
+            // How it was verified: whole in queue_show, a closed card's in queue_list.
+            const QJsonObject whole = r.show(id)[QStringLiteral("verification")].toObject();
+            QJsonObject listed;
+            for (const QJsonValue& i : r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), r.q.root}})
+                                           .value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray())
+                if (i[QStringLiteral("id")].toString() == id) listed = i[QStringLiteral("verification")].toObject();
+            if (listed.keys() != QStringList{QStringLiteral("exceptions"), QStringLiteral("summary")}) return QStringLiteral("queue_list's verification: ") + listed.keys().join(QLatin1Char(' '));
+            if (listed[QStringLiteral("exceptions")] != whole[QStringLiteral("exceptions")]) return QStringLiteral("queue_list's exceptions differ from queue_show's");
+            if (whole[QStringLiteral("exceptions")][0].toString() != e.value(QStringLiteral("headline")).toString())
+                return QStringLiteral("not its first exception: ") + whole[QStringLiteral("exceptions")][0].toString();
+            if (whole[QStringLiteral("groups")][0][QStringLiteral("by")].toString() != QLatin1String("cortland")) return QStringLiteral("no group for the checks");
             return QString();
         };
 
@@ -15397,7 +15408,8 @@ private slots:
         QCOMPARE((QStringList{it.acceptedCommit, it.acceptedBy, it.reviewedCommit}), (QStringList{tip, "you", m.a}));
         QCOMPARE(queue::loadStack(m.qdir, "ssixt")->publishedCommit, tip);
         const QJsonObject shown = r.ask("queue_show", "qsixt")["result"]["item"].toObject();
-        QCOMPARE(shown["reviewed_commit"].toString(), m.a);  // the drawer's "Not reviewed" line
+        QCOMPARE(shown["reviewed_commit"].toString(), m.a);
+        QVERIFY(shown["verification"]["exceptions"].toArray().contains(QString("Commits since %1 are from a fix, not reviewed").arg(m.a.left(7))));
         const QJsonObject entry = r.reviews().last().toObject();
         QCOMPARE(entry["action"].toString(), QString("fix_accepted"));
         QCOMPARE(entry["by"].toString(), QString("you"));

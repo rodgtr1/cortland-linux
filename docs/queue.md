@@ -522,16 +522,19 @@ Needs you:
   item's branch in the stack's order, which holds every phase before it,
   with the base it goes onto (the first phase's), "behind main by N" and
   "+N −M" for the whole stack;
-- **each phase's sign-off:** the agent review's verdict and its sign-off
-  text, who accepted it (agent, lead or you; recorded as `accepted_by` on the
-  item), and how many evidence files it has;
+- **a line for each phase:** the agent review's verdict, who accepted it
+  (agent, lead or you; recorded as `accepted_by` on the item), and how many
+  evidence files it has, with the phase's exceptions under it (see "How it
+  was verified"; one every phase has, such as no checks in the repo, is said
+  once for the stack). Its sign-off and report are in its drawer;
 - **the fix items** added to the stack (by the reviewer's follow-ups, a
   worker, or you) with their state;
 - **anything left uncommitted:** a phase or fix accepted while its
   worktree still had uncommitted or untracked changes keeps its worktree
   (its drawer's Worktree line says why), and that work isn't on the branch.
-  The card lists each in the warning colour, "Phase 2 · parser: uncommitted
-  changes" (a fix: "Fix · <title>: …"), with where they are on hover; click it to open that item's drawer. The card's summary in
+  It's one of that phase's exceptions (a fix has its own line, "Fix ·
+  <title>: uncommitted changes"), in the warning colour, with where they are
+  on hover; click it to open that item's drawer. The card's summary in
   Needs you adds "1 with uncommitted changes". A worktree left for another
   reason (git couldn't remove it) doesn't warn: its work is committed.
 
@@ -797,7 +800,7 @@ Only you can start a fix or accept its commits: the fix's own pane counts as
 an agent's, whatever runs in it. Nobody reviewed those commits, and the
 record says so: the item keeps the commit accepted before them
 (`reviewed_commit:`), its history gets "1 commit from a fix you accepted, not
-reviewed: <from> to <to>.", its details have a "Not reviewed" line, and the
+reviewed: <from> to <to>.", its details say "Commits since <from> are from a fix, not reviewed", and the
 PR's description says which commits they are (set when the PR is opened;
 Update PR doesn't rewrite it). An item that would start from the branch waits
 until the fix's commits are accepted.
@@ -1363,7 +1366,7 @@ any ──drop──▶ dropped
   scratch, then report again with cortland-ctl report." (logged to the task
   as `uncommitted`). At most 2 such rounds a run (`commit_rounds`, reset by
   retry); after that the checks run anyway, and the leftover files are kept
-  on the item (`uncommitted`): the drawer shows them as Leftover and the
+  on the item (`uncommitted`): the drawer says so ("Uncommitted, so not on the branch: …") and the
   reviewer's brief names them. A report whose worktree is gone or isn't a
   git checkout goes on to the checks as before, with "couldn't check for
   uncommitted changes: <git's error>" on the item (`commit_note`), which the
@@ -1529,7 +1532,7 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
 - **Why checks failed, and what's next:** one explanation per item
   (`checks_explain`, src/queueexplain.h), worked out by cortlandd from the
   item, its last kept attempt and what git says now, and said the same way
-  by the panel (the drawer's and review box's Checks, the Needs you card)
+  by the panel (the drawer, the review box, the Needs you card)
   and `cortland-ctl queue why <id>`, so they always agree. It has a
   headline and why; the time waited for the heavy-check permit apart from
   the time waited for a lock (`build/.lock`) and the time the checks ran;
@@ -1637,15 +1640,14 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   main checkout than that and the task folder); the reviewer's gets it
   read-only, and its brief points at it for interface changes. A retry keeps
   what's there: the new run adds to it. `queue show` lists the files
-  (`evidence`), the drawer shows them under Evidence (pictures as thumbnails,
-  other files as links; a tap opens one in the editor). A sandboxed agent
+  (`evidence`), the drawer shows them (pictures as thumbnails, other files as
+  links; a tap opens one in the editor; see "How it was verified"). A sandboxed agent
   wrote them, so they never open in the system's apps, where a `.desktop` or
   a script would run outside the sandbox; only a video does (its kind and its
   extension both say so: mp4, webm, mkv, mov, avi), and only once it's
   checked again as you open it: a regular file, not a link, inside the
   evidence folder (itself not a link), whose content (not its name) is a
-  video. Anything else opens in the editor. The review box links to them ("3
-  screenshots", which opens the drawer at Evidence).
+  video. Anything else opens in the editor.
 - **Reviewing from a remote client:** `queue_item_diff` gives an item's own
   changes (its files and the patch, or one file's) and `queue_evidence_read`
   one picture or text file from its evidence folder, both over the control
@@ -2012,16 +2014,40 @@ stays yours.
   happens next, so it reads the same whether the item comes to you or not:
   "approved", "approved with follow-ups", "send it back" or "needs you"
   ("accepted" is only ever an accept). The review card, the review box and
-  the drawer's Agent review show it as a strip in its colour with a mark:
-  green ✓ "Agent approved it", red ✕ "Agent says send it back", "Agent left
-  the call to you"; under it the reviewer's model, the round and the checks,
-  then its sign-off or feedback. The button it recommends is the filled one
-  (Send back for a send back, Accept for an approval, neither for needs you).
-  The card's line says "Checks passed · reviewed by agent
-  (gemini-4-neon-medium): approved"; the drawer lists every verdict
-  ("Review 1 (opus) · approved · left for you"; and says "agent (opus)
-  reviewing…" while it runs); the Stack ready card's phases say "review
-  (opus): approved".
+  the drawer show it as a strip in its colour with a mark: green ✓ "Agent
+  approved it", red ✕ "Agent says send it back", "Agent left the call to
+  you"; under it, whole, the feedback of a send back or what a needs you leaves
+  you to decide, since you act on them (in the drawer a send back's feedback
+  fills the feedback box under it instead). An approval's
+  sign-off is behind the reviewer's line in How this was verified, with
+  every other verdict ("Review 1 (opus) · approved · left for you"). The
+  button it recommends is the filled one (Send back for a send back, Accept
+  for an approval, neither for needs you). The Stack ready card's phases say
+  "review (opus): approved".
+- **How it was verified:** what Cortland ran, who reviewed it and what the
+  worker reported are one summary (`verification`, src/queueverification.h),
+  worked out by cortlandd so every client says the same. Closed it's a line,
+  "5 checks passed · reviewed by Neon · 2 files", on the review card, in the
+  review box and in the drawer. In the box and the drawer it opens to who
+  did what:
+
+      How this was verified
+      Cortland ran
+        ✓ 5 checks passed                                   Output
+      Reviewer
+        ✓ gemini-4-neon-medium approved 5fb73d5             Read review
+      Worker reported
+        • 2 files, and its report              Files · Read report
+
+  In the drawer each link opens what it names under its line, and hides it
+  again; in the review box Output lists the checks there and the rest open
+  the drawer at it. What you should know before you accept is an
+  **exception**, in the warning colour and in view when it's closed too:
+  checks that failed or don't clear the work (with why and the next step),
+  no checks in the repo, no agent review when one was due, weakened tests,
+  uncommitted changes left behind, and commits accepted after the review.
+  Each is said once on a surface: a card whose line starts with "Checks
+  failed" doesn't list it again. Older items say only what was kept of them.
 
 ## The lead
 
@@ -2553,8 +2579,9 @@ sketched below where they differ.
   a review's verdict with the feedback box and Accept and Send back, warnings,
   its PR's next step); then the timeline (The timeline). Under it the long
   text, each a closed row that opens on a click: Original request (the spec),
-  Done when, Report, Evidence, Agent review and Checks. A link to one (the
-  review box's "3 screenshots", Check output) opens it. Last its fixes, its
+  Done when, and How this was verified, with the checks, the reviews, the
+  evidence and the report inside (see "How it was verified"). A link to one
+  (the review box's Files, Read review) opens it. Last its fixes, its
   lead's answers, its worker, branch, base and after, and the other actions
   for its state. **Risk warnings**
   lists what the risky change alarm has for the item's worker, as the Agents
@@ -2596,8 +2623,9 @@ sketched below where they differ.
 - **The sidebar's cards are short:** title, a status line, the buttons. Why a
   PR stands where it does and what remains are the headline's tooltip (shown,
   in two lines, where there's no button to say what's next), as is why a draft
-  holds its stack; each phase's sign-off and the done fixes are counted, not
-  listed. A preview's result, conflicting files and failing checks always
+  holds its stack; the phases and the done fixes are counted, not listed,
+  except a phase's exceptions ("Phase 2: Uncommitted changes left in its
+  worktree"). A preview's result, conflicting files and failing checks always
   show. The drawer and the pane have all of it.
 - Where the sidebar is too narrow
   for a line (its default 240 px, less with larger text), the line grows

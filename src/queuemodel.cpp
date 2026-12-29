@@ -2,6 +2,7 @@
 #include "queuenext.h"
 
 #include "queue.h"
+#include "queueverification.h"
 #include "verify.h"
 
 #include <QDateTime>
@@ -473,8 +474,17 @@ void QueueModel::call(const QJsonObject& request, const QJSValue& callback) {
     const QString action = request.value(QStringLiteral("action")).toString();
     const bool reads = action == QLatin1String("queue_show") || action == QLatin1String("queue_lead_panes") ||
                        action == QLatin1String("queue_audit") || action == QLatin1String("queue_merge_output");
-    send(request, this, [self, callback, reads](const QJsonObject& r) {
+    send(request, this, [self, callback, reads, action](QJsonObject r) {
         if (!self) return;
+        // An older cortlandd doesn't say how it was verified: from what it did say.
+        if (QJsonObject res = r.value(QStringLiteral("result")).toObject(), item = res.value(QStringLiteral("item")).toObject();
+            action == QLatin1String("queue_show") && !item.isEmpty() && !item.contains(QStringLiteral("verification"))) {
+            item[QStringLiteral("verification")] =
+                queue::verification(item, item.value(QStringLiteral("check_attempts")).toArray().last().toObject(),
+                                    item.value(QStringLiteral("review")).toString(), true);
+            res[QStringLiteral("item")] = item;
+            r[QStringLiteral("result")] = res;
+        }
         const bool ok = r.value(QStringLiteral("ok")).toBool();
         const int before = self->m_generation;
         if (QJSEngine* engine = callback.isCallable() ? qjsEngine(self) : nullptr) {

@@ -2,6 +2,7 @@
 #include "queuenext.h"
 #include "queueoverlap.h"
 #include "queuetimeline.h"
+#include "queueverification.h"
 
 #include "taskboard.h"
 
@@ -2532,6 +2533,7 @@ QJsonObject toJson(const Item& it, bool body) {
     put("pr_repair", it.prRepair);
     put("fix_started", it.fixStarted);
     put("reviewed_commit", it.reviewedCommit);
+    put("review_head", it.reviewHead);
     if (!it.fixOf.isEmpty()) put("fix_summary", fixSummary(it.body));
     if (const QString kind = blockedKind(it); !kind.isEmpty()) o[QStringLiteral("blocked_kind")] = kind;
     put("review_by", it.reviewBy);
@@ -3287,7 +3289,7 @@ int prNumber(const QString& url) {
     return m.hasMatch() ? m.captured(1).toInt() : 0;
 }
 
-QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
+QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items, const QString& reviewMode) {
     QHash<QString, const Item*> byId;
     for (const Item& it : items) byId.insert(it.id, &it);
     QJsonArray phases, fixes, uncommitted;
@@ -3311,6 +3313,10 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
         put("accepted_by", it->acceptedBy);
         put("accepted_commit", it->acceptedCommit);
         put("finished", it->finished);
+        if (const QJsonArray but = verification(toJson(*it), {}, it->review.isEmpty() ? reviewMode : it->review, false)
+                                       .value(QStringLiteral("exceptions")).toArray();
+            !but.isEmpty())
+            o[QStringLiteral("exceptions")] = but;
         phases << o;
         if (it->worktreeNote == QLatin1String(kUncommittedNote))
             uncommitted << QJsonObject{{QStringLiteral("id"), id},
@@ -3343,6 +3349,23 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
         if (!it->acceptedCommit.isEmpty()) f[QStringLiteral("accepted_commit")] = it->acceptedCommit;
         fixes << f;
     }
+    // What's true of every phase ("No checks in this repo") is said once, of the stack.
+    QJsonArray shared;
+    if (phases.size() > 1) {
+        for (const QJsonValue& e : phases.first().toObject().value(QStringLiteral("exceptions")).toArray())
+            if (std::all_of(phases.begin(), phases.end(), [&](const QJsonValue& p) {
+                    return p.toObject().value(QStringLiteral("exceptions")).toArray().contains(e);
+                }))
+                shared << e;
+        for (QJsonValueRef p : phases) {
+            QJsonObject o = p.toObject();
+            QJsonArray own;
+            for (const QJsonValue& e : o.take(QStringLiteral("exceptions")).toArray())
+                if (!shared.contains(e)) own << e;
+            if (!own.isEmpty()) o[QStringLiteral("exceptions")] = own;
+            p = o;
+        }
+    }
     QJsonObject out{{QStringLiteral("branch"), r.branch},
                     {QStringLiteral("base"), r.base},
                     {QStringLiteral("dismissed"), r.dismissed},
@@ -3351,6 +3374,7 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
                     {QStringLiteral("phases"), phases},
                     {QStringLiteral("fixes"), fixes},
                     {QStringLiteral("uncommitted"), uncommitted}};
+    if (!shared.isEmpty()) out[QStringLiteral("exceptions")] = shared;
     // The PR Open PR opened: its URL and number, and whether it has the
     // branch as it is now (false once a fix is accepted after it).
     // The commit a PR gets: the accepted commit of the item whose branch
@@ -4488,6 +4512,9 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             if (const QString t = timingOf(id); !t.isEmpty()) s[QStringLiteral("timing")] = t;
         }
         s[QStringLiteral("label")] = label;
+        // cortlandd's; from an older one, what the item says of it.
+        if (!s.contains(QStringLiteral("verification")))
+            s[QStringLiteral("verification")] = verification(s, {}, str(s, "review"), false);
         return s;
     };
 
@@ -4565,36 +4592,28 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         QString meta;
         if (r == QLatin1String("review")) {
             QStringList parts;
-            const QString checks = str(o, "checks");
-            // Failing, or a pass that isn't cleared (it was for an earlier
-            // commit): why, in the words the drawer and cortland-ctl queue why
-            // use (checks_explain), and the one thing to do next.
-            const QJsonObject explain = o.value(QStringLiteral("checks_explain")).toObject();
-            const bool explained = (checks == QLatin1String("fail") || checks == QLatin1String("pass")) &&
-                                   !explain.isEmpty() && !explain.value(QStringLiteral("cleared")).toBool() &&
-                                   !explain.value(QStringLiteral("headline")).toString().isEmpty();
-            parts << (explained                         ? explain.value(QStringLiteral("headline")).toString()
-                      : checks == QLatin1String("pass") ? QStringLiteral("Checks pass")
-                      : checks == QLatin1String("fail") ? QStringLiteral("Checks failing")
-                      : checks == QLatin1String("none") ? QStringLiteral("No checks")
-                                                         : str(o, "reason"));
-            if (explained) card[QStringLiteral("checks_explain")] = explain;
-            // "Checks passed · reviewed by agent (opus): approved"; the
-            // sign-off or feedback is the card's `signoff`.
-            const QString verdict = verdictLabel(str(o, "verdict"));
-            if (!verdict.isEmpty()) {
-                if (checks == QLatin1String("pass") && !explained) parts.first() = QStringLiteral("Checks passed");
-                const QString model = str(o, "review_model");
-                parts << (model.isEmpty() ? QStringLiteral("reviewed by agent: %1").arg(verdict)
-                                          : QStringLiteral("reviewed by agent (%1): %2").arg(model, verdict));
-                card[QStringLiteral("signoff")] = str(o, "verdict_text");
+            // How it was verified, in a line (queueverification.h). What's
+            // wrong with its checks starts it, with why and the one thing to
+            // do next (checks_explain) under it; the rest that needs a look
+            // has lines of its own.
+            const QJsonObject how = card.value(QStringLiteral("verification")).toObject();
+            const QString unclear = checksException(o);
+            QJsonArray exceptions = how.value(QStringLiteral("exceptions")).toArray();
+            if (!unclear.isEmpty() && exceptions.first() == unclear) exceptions.removeFirst();
+            if (!exceptions.isEmpty()) card[QStringLiteral("exceptions")] = exceptions;
+            parts << (str(o, "checks").isEmpty() ? str(o, "reason") : unclear) << str(how, "summary");
+            // A pass, or no checks at all: nothing more to explain.
+            if (str(o, "checks") == QLatin1String("none") || (str(o, "checks") == QLatin1String("pass") && unclear.isEmpty()))
+                card.remove(QStringLiteral("checks_explain"));
+            if (!verdictLabel(str(o, "verdict")).isEmpty()) {
                 card[QStringLiteral("verdict")] = str(o, "verdict");
+                // Feedback and a call left to you are acted on; an approval's
+                // sign-off is in the item's drawer.
+                if (str(o, "verdict") == QLatin1String("send_back") || str(o, "verdict") == QLatin1String("needs_you"))
+                    card[QStringLiteral("signoff")] = str(o, "verdict_text");
                 // What its lead said of it, or why the lead didn't decide it.
                 if (!str(o, "lead_note").isEmpty()) card[QStringLiteral("lead_note")] = str(o, "lead_note");
             }
-            // On its own line: a held accept's text has it too, but the card
-            // shows only that text's start.
-            if (const QString weakened = str(o, "weakened_text"); !weakened.isEmpty()) card[QStringLiteral("weakened")] = weakened;
             if (!str(o, "diff").isEmpty()) parts << str(o, "diff");
             parts << workerOf(o);
             parts.removeAll(QString());

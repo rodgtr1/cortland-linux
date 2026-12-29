@@ -140,6 +140,7 @@ SOURCES += \
     ../src/queuecandidate.cpp \
     ../src/queuererun.cpp \
     ../src/queueexplain.cpp \
+    ../src/queueverification.cpp \
     ../src/textdiff.cpp \
     ../src/turncoordinator.cpp \
     ../src/turnsnapshots.cpp \
