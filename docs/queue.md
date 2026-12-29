@@ -1421,7 +1421,10 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   ends them ("checks couldn't run"), yours to recheck. Dropping, retrying or a stale
   item leaves the line; checks already running finish and their result is
   dropped. Items left checking when `cortlandd` stopped have their checks
-  run again when it starts, in the order they reported. The wait is kept on
+  run again when it starts, in the order they reported. An upgrade does the
+  same: a newer `cortlandd` taking over stops the checks (and a comparison
+  with the base), the item stays checking, and they run again there, with no
+  automatic round spent. The wait is kept on
   the item (`checks_wait_ms`); `queue status` has the line, each wait and
   the peak (`heavy_checks`).
 - **Narrowed checks:** a `narrow` entry in the repository's `verify.toml`

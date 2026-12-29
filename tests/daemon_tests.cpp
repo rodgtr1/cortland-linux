@@ -12904,6 +12904,18 @@ private slots:
                "n=0\nwhile true; do\n  n=$((n+1))\n  \"$CTL\" report \"round $n\" >/dev/null 2>&1\n"
                "  while [ ! -e \"$d/again-$id\" ]; do sleep 0.1; done\n  rm -f \"$d/again-$id\"\ndone\n";
     }
+    // committingWorker, for several items: each in its own item's worktree,
+    // on go-<id>, until bye-<id>.
+    static QByteArray committingWorkers() {
+        return "d=$(dirname \"$0\")\nbrief=${!#}\nid=$(grep -o 'Do queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+               "f=\"$d/repo/.cortland/queue/$id.md\"\n"
+               "for i in $(seq 300); do grep -q '^state: *running' \"$f\" && break; sleep 0.1; done\n"
+               "wt=$(sed -n 's/^worktree: *//p' \"$f\")\nbr=$(sed -n 's/^branch: *//p' \"$f\")\n"
+               "git -C \"$d/repo\" worktree add -q \"$wt\" \"$br\" 2>/dev/null || git -C \"$d/repo\" worktree add -q -b \"$br\" \"$wt\" main\n"
+               "cd \"$wt\" || exit 1\nwhile [ ! -e \"$d/go-$id\" ]; do sleep 0.1; done\n"
+               "echo work > work.txt && git add work.txt && git -c user.name=t -c user.email=t@t commit -qm work\n"
+               "\"$CTL\" report done >/dev/null 2>&1\nwhile [ ! -e \"$d/bye-$id\" ]; do sleep 0.1; done\n";
+    }
     static QJsonObject failingApp(const QStringList& tests, const QString& tail = {}) {
         return {{QStringLiteral("name"), QStringLiteral("app")},
                 {QStringLiteral("command"), QStringLiteral("bin/test app")},
@@ -13185,16 +13197,7 @@ private slots:
         wire(r.q.rig);
         r.q.olderWindow = false;
         QVERIFY(r.ready("max_running = 2\n" + queueCheckConfig(r.q.rig)));
-        // committingWorker, each in its own item's worktree, until told to end.
-        r.q.rig.write(QStringLiteral("worker.sh"),
-                      "d=$(dirname \"$0\")\nbrief=${!#}\nid=$(grep -o 'Do queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
-                      "f=\"$d/repo/.cortland/queue/$id.md\"\n"
-                      "for i in $(seq 300); do grep -q '^state: *running' \"$f\" && break; sleep 0.1; done\n"
-                      "wt=$(sed -n 's/^worktree: *//p' \"$f\")\nbr=$(sed -n 's/^branch: *//p' \"$f\")\n"
-                      "git -C \"$d/repo\" worktree add -q \"$wt\" \"$br\" 2>/dev/null || git -C \"$d/repo\" worktree add -q -b \"$br\" \"$wt\" main\n"
-                      "cd \"$wt\" || exit 1\nwhile [ ! -e \"$d/go-$id\" ]; do sleep 0.1; done\n"
-                      "echo work > work.txt && git add work.txt && git -c user.name=t -c user.email=t@t commit -qm work\n"
-                      "\"$CTL\" report done >/dev/null 2>&1\nwhile [ ! -e \"$d/bye-$id\" ]; do sleep 0.1; done\n");
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorkers());
         r.q.rig.write(QStringLiteral("slow"), "");
         const QString first = QStringLiteral("qline"), id = QStringLiteral("qnwin");
         r.add(first);
@@ -13242,6 +13245,172 @@ private slots:
         QTest::qWait(2000);
         QCOMPARE(r.checksRun(), 1);
         QCOMPARE(r.item(id)->state, queue::State::Review);
+    }
+
+    // ---- A newer cortlandd takes over while an item is checking (docs/queue.md, "Heavy checks") ----
+
+    // Taken over: the window (if any) goes too, so the new cortlandd runs the
+    // checks itself, and the queue is looked at.
+    static void upgradeQueue(ReviewRig& r) {
+        QVERIFY(takeOver(r.q.rig));
+        closeWindow(r);
+        r.q.status();
+    }
+    // `id` is as it was before the takeover: checking, with nothing settled.
+    static void stillChecking(ReviewRig& r, const QString& id) {
+        QTest::qWait(500);
+        const queue::Item it = *r.item(id);
+        QCOMPARE(it.state, queue::State::Checking);
+        QVERIFY2(!it.reason.contains(QStringLiteral("upgrading")), qPrintable(it.reason));
+        QCOMPARE(it.autoRounds, 0);
+        QVERIFY(it.checks.isEmpty());
+        QVERIFY(queue::loadAttempts(r.q.qdir, id).isEmpty());
+        QVERIFY(!r.taskFile(id).contains(QStringLiteral("upgrading")));
+    }
+
+    // Its checks, full or narrowed, run in cortlandd or in an older window:
+    // the new cortlandd runs them again, and the item settles on that result.
+    void queueChecksRunAgainAfterATakeover_data() {
+        QTest::addColumn<bool>("window");
+        QTest::addColumn<bool>("narrow");
+        QTest::newRow("full") << false << false;
+        QTest::newRow("narrowed") << false << true;
+        QTest::newRow("full, in a window") << true << false;
+        QTest::newRow("narrowed, in a window") << true << true;
+    }
+    void queueChecksRunAgainAfterATakeover() {
+        QFETCH(bool, window);
+        QFETCH(bool, narrow);
+        NarrowRig n;
+        ReviewRig& r = n.r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = window;
+        QVERIFY(n.ready(changingWorker(narrow ? "echo good 2 > examples/demo/page.txt"
+                                              : "echo good 2 > examples/demo/page.txt && echo mixed >> code.txt")));
+        // Both the full and the narrowed checks wait while `slow` is there.
+        r.q.rig.write(QStringLiteral("slowly.sh"), "d=$(dirname \"$0\")\necho run >> \"$d/runs\"\n"
+                                                   "while [ -e \"$d/slow\" ]; do sleep 0.05; done\n");
+        const QByteArray slowly = "sh " + r.q.rig.dir.filePath(QStringLiteral("slowly.sh")).toUtf8();
+        r.q.rig.write(QStringLiteral("repo/examples/demo/check"), "#!/bin/sh\n" + slowly + "\n");
+        r.q.rig.git({QStringLiteral("commit"), QStringLiteral("-qam"), QStringLiteral("slow check")});
+        r.q.rig.write(QStringLiteral("repo/.cortland/verify.toml"),
+                      "commands = [\"" + slowly + "\"]\nnarrow = [{ paths = [\"examples/demo\"], check = \"examples/demo/check\" }]\n");
+        r.q.rig.write(QStringLiteral("slow"), "");
+        r.q.window->holdVerify = true;
+        r.q.window->narrowAnswer = [](const QJsonObject&, std::function<void(const QJsonObject&)>) {};  // never
+        QVERIFY(n.start());
+        n.go();
+        if (window) QTRY_COMPARE_WITH_TIMEOUT(n.asked(narrow ? "verify_narrow" : "verify_run"), 1, 30000);
+        else QTRY_COMPARE_WITH_TIMEOUT(r.q.rig.runs(), 1, 30000);
+        QCOMPARE(r.item(n.id)->state, queue::State::Checking);
+
+        upgradeQueue(r);
+        if (QTest::currentTestFailed()) return;
+        const int runs = window ? 1 : 2;
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.rig.runs(), runs, 10000);
+        stillChecking(r, n.id);
+        if (QTest::currentTestFailed()) return;
+
+        r.q.rig.remove(QStringLiteral("slow"));
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(n.id)->state, queue::State::Review, 20000);
+        QCOMPARE(r.item(n.id)->checks, QStringLiteral("pass"));
+        QCOMPARE(r.item(n.id)->autoRounds, 0);
+        QCOMPARE(r.q.rig.runs(), runs);
+        QCOMPARE(queue::loadAttempts(r.q.qdir, n.id).size(), 1);
+        // From a window, the new cortlandd may not know the pane's repository
+        // yet, and then runs them all: never less than was asked.
+        if (!window) QCOMPARE(n.attempt().value(QStringLiteral("evidence")).toObject().contains(QStringLiteral("narrow")), narrow);
+    }
+
+    // One item checking and one in line behind it: the old cortlandd, letting
+    // go of the first, doesn't start the second. The new one runs both, in turn.
+    void queueChecksInLineWaitAgainAfterATakeover() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = false;
+        QVERIFY(r.ready("max_running = 2\n" + queueCheckConfig(r.q.rig)));
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorkers());
+        r.q.rig.write(QStringLiteral("slow"), "");
+        const QString first = QStringLiteral("qtkoa"), second = QStringLiteral("qtkob");
+        r.add(first);
+        r.add(second);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        r.q.rig.write(QStringLiteral("go-") + first, "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.rig.runs(), 1, 30000);
+        r.q.rig.write(QStringLiteral("go-") + second, "");
+        QTRY_COMPARE_WITH_TIMEOUT(gateStats(r.q.rig, r.q.rig.repo).waiting, 1, 30000);
+
+        upgradeQueue(r);
+        if (QTest::currentTestFailed()) return;
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.rig.runs(), 2, 10000);
+        for (const QString& id : {first, second}) {
+            stillChecking(r, id);
+            if (QTest::currentTestFailed()) return;
+        }
+        QCOMPARE(r.q.rig.runs(), 2);
+        QCOMPARE(gateStats(r.q.rig, r.q.rig.repo).waiting, 1);
+        r.q.rig.remove(QStringLiteral("slow"));
+        for (const QString& id : {first, second}) {
+            QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->state, queue::State::Review, 20000);
+            QCOMPARE(r.item(id)->checks, QStringLiteral("pass"));
+        }
+        QCOMPARE(r.q.rig.runs(), 3);
+    }
+
+    // Its checks failed and are being compared with its base: the new
+    // cortlandd runs both again, and what's new goes back to the worker.
+    void queueBaseComparisonRunsAgainAfterATakeover_data() {
+        QTest::addColumn<bool>("window");
+        QTest::newRow("in cortlandd") << false;
+        QTest::newRow("in a window") << true;
+    }
+    void queueBaseComparisonRunsAgainAfterATakeover() {
+        QFETCH(bool, window);
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = window;
+        QVERIFY(r.ready(queueCheckConfig(r.q.rig)));
+        r.q.rig.write(QStringLiteral("worker.sh"), committingWorker());
+        // Fails on the item's work at once; on the base it passes, once `slow` is gone.
+        r.q.rig.write(QStringLiteral("qcheck.sh"), "d=$(dirname \"$0\")\necho run >> \"$d/runs\"\n"
+                                                   "[ -e work.txt ] && { echo broken; exit 1; }\n"
+                                                   "while [ -e \"$d/slow\" ]; do sleep 0.05; done\n");
+        r.q.rig.write(QStringLiteral("slow"), "");
+        r.q.window->verifyAnswer = [](const QJsonObject&) {
+            return checksAnswer({failingApp({QStringLiteral("AppTests::fresh")})}, itemEvidence());
+        };
+        r.q.window->holdBaseline = true;
+        const QString id = QStringLiteral("qtkbs");
+        r.add(id);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state == queue::State::Running, 30000);
+        r.q.rig.write(QStringLiteral("go"), "");
+        if (window) QTRY_COMPARE_WITH_TIMEOUT(r.q.window->requests(QStringLiteral("verify_baseline")).size(), 1, 30000);
+        else QTRY_COMPARE_WITH_TIMEOUT(r.q.rig.runs(), 2, 30000);
+        QCOMPARE(r.item(id)->state, queue::State::Checking);
+        auto bases = [&] { return QDir(queue::baselineRunsDir(r.q.qdir)).entryList(QDir::Dirs | QDir::NoDotAndDotDot); };
+        const QStringList old = bases();
+        QCOMPARE(old.size(), 1);
+
+        upgradeQueue(r);
+        if (QTest::currentTestFailed()) return;
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.rig.runs(), window ? 2 : 4, 15000);
+        stillChecking(r, id);
+        if (QTest::currentTestFailed()) return;
+        QTRY_VERIFY_WITH_TIMEOUT(bases().size() == 1 && bases() != old, 10000);  // what the old one left is gone
+
+        r.q.rig.remove(QStringLiteral("slow"));
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->autoRounds, 1, 20000);
+        QCOMPARE(r.item(id)->state, queue::State::Running);
+        const QList<QJsonObject> attempts = queue::loadAttempts(r.q.qdir, id);
+        QCOMPARE(attempts.size(), 1);
+        QCOMPARE(attempts[0].value(QStringLiteral("outcome")).toString(), QStringLiteral("fail"));
+        QCOMPARE(attempts[0].value(QStringLiteral("baseline")).toObject().value(QStringLiteral("state")).toString(),
+                 QStringLiteral("compared"));
+        QTRY_VERIFY_WITH_TIMEOUT(bases().isEmpty(), 10000);
     }
 
     // ---- A review with no window to show its reviewer (docs/queue.md, "With no window open") ----
@@ -15824,6 +15993,31 @@ private slots:
         m.rig.daemon.reset();
         QVERIFY(m.rig.listen());
         QCOMPARE(m.state(), QStringLiteral("ready"));
+    }
+
+    // A newer cortlandd takes over with a merge check going: it's stopped, says
+    // nothing about the commits, and its checkout goes.
+    void queueMergeCheckKeepsNoResultAfterATakeover() {
+        MergeRig m;
+        wire(m.rig);
+        const QByteArray d = m.rig.dir.path().toUtf8();
+        QVERIFY(m.setUp(false, "echo $$ > " + d + "/pid; while [ -e " + d + "/slow ]; do sleep 0.05; done"));
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(m.rig.sock); });
+        m.rig.write(QStringLiteral("slow"), "");
+        const QByteArray before = m.refsAndTrees();
+        QVERIFY(m.check().value(QStringLiteral("result")).toObject().value(QStringLiteral("started")).toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(m.rig.read(QStringLiteral("pid")).trimmed().toInt() > 0, 10000);
+        const pid_t pid = m.rig.read(QStringLiteral("pid")).trimmed().toInt();
+        QVERIFY(takeOver(m.rig));
+        QTRY_VERIFY_WITH_TIMEOUT(processEnded(pid), 10000);
+        m.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_status")}, {QStringLiteral("cwd"), m.root}});
+        QVERIFY2(m.cleanedUp(before), m.refsAndTrees().constData());
+        const QJsonObject c = m.merge();
+        QCOMPARE(str(c, "state"), QStringLiteral("unchecked"));
+        // One kept as "couldn't finish" is "unchecked" too, but with its time.
+        QVERIFY2(!c.contains(QStringLiteral("checked_at")), qPrintable(str(c, "reason")));
+        m.rig.remove(QStringLiteral("slow"));
+        QCOMPARE(str(m.checked(), "outcome"), QStringLiteral("passed"));
     }
 
     // What a merge check's running command prints: its last line in the

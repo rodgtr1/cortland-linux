@@ -1812,6 +1812,7 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
 
     // Point of no return: stop accepting new connections and unlink sockets first
     // so the new daemon can immediately bind them upon receiving HandoffAck.
+    m_handedOver = true;  // before anything below is answered
     m_idleTimer.stop();
     m_exitedPruneTimer.stop();
     m_proofDirTimer.stop();
