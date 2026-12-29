@@ -2,7 +2,7 @@
 // each repository's open Queue PRs by itself until they merge, in one round
 // per repository at a time: under a minute apart while a check is pending,
 // about 5 minutes otherwise, and not at all with no PR open. No agent is
-// involved. What it finds is what the integration view goes by; a PR that
+// involved. Many repositories take turns (queuePrWatchSoon). What it finds is what the integration view goes by; a PR that
 // merged takes its card with it. It never pushes, merges or starts a repair.
 
 #include "daemonserver.h"
@@ -28,6 +28,8 @@ namespace {
 constexpr qint64 kActivatedOlderThanMs = 15 * 1000;
 // PRs due this soon are asked about along with one that's due now.
 constexpr qint64 kTogetherMs = 10 * 1000;
+// From one repository's round to the next one's, when many are to be asked.
+constexpr qint64 kSpreadMs = 2000;
 
 struct Watched {
     QString unit, url;
@@ -164,7 +166,7 @@ void DaemonServer::queuePrWatch(const QString& root, qint64 olderThanMs) {
         const QMutexLocker lock(&cache->mutex);
         if (cache->prPace <= 0) return;
     }
-    QueueRunner::PrWatch& w = m_queues[root].prWatch;
+    PrWatch& w = m_prWatch[root];
     if (w.working) {
         w.again = true;
         if (olderThanMs >= 0) w.againOlderThan = w.againOlderThan < 0 ? olderThanMs : qMin(olderThanMs, w.againOlderThan);
@@ -175,14 +177,17 @@ void DaemonServer::queuePrWatch(const QString& root, qint64 olderThanMs) {
     connect(watcher, &QFutureWatcher<PrRound>::finished, this, [this, watcher, root] {
         const PrRound round = watcher->result();
         watcher->deleteLater();
-        QueueRunner::PrWatch& w = m_queues[root].prWatch;
+        PrWatch& w = m_prWatch[root];
         w.working = false;
         w.nextMs = round.nextMs;
         for (auto m = round.merged.cbegin(); m != round.merged.cend(); ++m) queuePrMerged(root, round.def, m.key(), m.value());
+        queueOverviewSeen(root);
         if (round.changed || !round.merged.isEmpty()) {
             queueOverviewLook(root);
             queueChanged(root);
-            queueTick(root);  // a merge may release an after_mode: merged item
+            // A merge may release an after_mode: merged item. A repository
+            // that's only on the list has no runner, and isn't given one.
+            if (m_queues.contains(root)) queueTick(root);
         }
         if (w.again) {
             w.again = false;
@@ -195,23 +200,55 @@ void DaemonServer::queuePrWatch(const QString& root, qint64 olderThanMs) {
     }));
 }
 
+void DaemonServer::queuePrWatchSoon(const QString& root, qint64 olderThanMs) {
+    PrWatch& w = m_prWatch[root];
+    if (w.working) return queuePrWatch(root, olderThanMs);  // once it's done
+    if (olderThanMs >= 0) w.lineOlderThan = w.lineOlderThan < 0 ? olderThanMs : qMin(olderThanMs, w.lineOlderThan);
+    if (!w.inLine) m_prLine << root;
+    w.inLine = true;
+    queuePrWatchNext();
+}
+
+void DaemonServer::queuePrWatchNext() {
+    if (!m_prLineTimer) {
+        m_prLineTimer = new QTimer(this);
+        m_prLineTimer->setSingleShot(true);
+        connect(m_prLineTimer, &QTimer::timeout, this, &DaemonServer::queuePrWatchNext);
+    }
+    if (m_prLineTimer->isActive() || m_prLine.isEmpty()) return;
+    double pace = 1;
+    {
+        const std::shared_ptr<IntegrationCache> cache = queueIntegrationCache();
+        const QMutexLocker lock(&cache->mutex);
+        pace = cache->prPace;
+    }
+    m_prLineTimer->start(int(double(kSpreadMs) * pace));
+    const QString root = m_prLine.takeFirst();
+    PrWatch& w = m_prWatch[root];
+    w.inLine = false;
+    queuePrWatch(root, std::exchange(w.lineOlderThan, -1));
+}
+
 void DaemonServer::queuePrWatchAll() {
-    const QStringList roots = m_queues.keys();
-    for (const QString& root : roots) queuePrWatch(root, kActivatedOlderThanMs);
+    // Those in use first, then those only on the list with a PR open.
+    QStringList roots = m_queues.keys();
+    for (auto w = m_prWatch.cbegin(); w != m_prWatch.cend(); ++w)
+        if (w->nextMs && !m_queues.contains(w.key())) roots << w.key();
+    for (const QString& root : std::as_const(roots)) queuePrWatchSoon(root, kActivatedOlderThanMs);
 }
 
 void DaemonServer::queuePrSchedule() {
     qint64 next = 0;
-    for (const QueueRunner& q : std::as_const(m_queues))
-        if (!q.prWatch.working && q.prWatch.nextMs && (!next || q.prWatch.nextMs < next)) next = q.prWatch.nextMs;
+    for (const PrWatch& w : std::as_const(m_prWatch))
+        if (!w.working && !w.inLine && w.nextMs && (!next || w.nextMs < next)) next = w.nextMs;
     if (!m_prClock) {
         m_prClock = new QTimer(this);
         m_prClock->setSingleShot(true);
         connect(m_prClock, &QTimer::timeout, this, [this] {
             const qint64 now = QDateTime::currentMSecsSinceEpoch();
-            const QStringList roots = m_queues.keys();
+            const QStringList roots = m_prWatch.keys();
             for (const QString& root : roots)
-                if (const qint64 at = m_queues[root].prWatch.nextMs; at && at <= now) queuePrWatch(root);
+                if (const PrWatch w = m_prWatch.value(root); !w.working && !w.inLine && w.nextMs && w.nextMs <= now) queuePrWatchSoon(root);
             queuePrSchedule();
         });
     }
@@ -239,7 +276,7 @@ void DaemonServer::queuePrMerged(const QString& root, const QString& def, const 
         it->prDismissedCommit = rd.commit;
         queue::saveItem(qdir, *it, &error);
     }
-    queueWatchFixes(root);
+    if (m_queues.contains(root)) queueWatchFixes(root);
     if (error.isEmpty()) qInfo("queue %s: %s's PR was merged: its card is done", qPrintable(root), qPrintable(unit));
     else qWarning("queue %s: %s's merged PR wasn't recorded: %s", qPrintable(root), qPrintable(unit), qPrintable(error));
 }

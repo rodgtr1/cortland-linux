@@ -89,11 +89,15 @@ QString overviewText(const QJsonObject& overview, qint64 nowMs);
 
 // queue_overview's answer as the queue panel's All list (docs/queue.md, "This
 // repo and All"): [{root, label, entries, idle?}], in its order. An entry is
-// {id, title, status, role (needs | blocked | running), action? ("answer" |
-// "review" | "plan"), count? ("2 of 5"), stack?: its title}; a stack is one, at
-// the phase that needs the person, else the one at work. `id` is the item's,
-// or the unit's of accepted work, or the plan's. `idle`: "3 waiting · 1 draft",
-// the items no entry stands for.
+// {id, title, status, role (needs | blocked | running | done | sub), action?
+// ("answer" | "review" | "plan" | "pr"), count? ("2 of 5"), stack?: its title};
+// a stack is one, at the phase that needs the person, else the one at work.
+// `id` is the item's, or the unit's of accepted work, or the plan's. `idle`:
+// "3 waiting · 1 draft", the items no entry stands for.
+// An open PR's (action "pr") is "PR #37 · Release notes" with nextStep's
+// headline, and `next`, that step; `url`, the PR's; `tip?`, more about it. When
+// it can't be asked about now, the headline is the last known one, `checked`
+// says how old that is, and `next` is what the PR's card offers: Refresh.
 QJsonArray overviewList(const QJsonObject& overview, qint64 nowMs);
 
 }  // namespace queue

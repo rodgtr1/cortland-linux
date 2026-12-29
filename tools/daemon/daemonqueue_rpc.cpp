@@ -936,7 +936,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 queueViewsRead(root, shown.isEmpty() ? res.value(QStringLiteral("integration")).toArray() : QJsonArray{shown});
                 // Asked to look: what else that calls for (a target to fetch, a
                 // merge to record). Or a PR nobody watches yet.
-                const QueueRunner::PrWatch& watch = m_queues[root].prWatch;
+                const PrWatch watch = m_prWatch.value(root);
                 const QJsonArray units = res.value(QStringLiteral("integration")).toArray();
                 if (refresh || (!watch.working && !watch.nextMs &&
                                 std::any_of(units.cbegin(), units.cend(), [](const QJsonValue& v) {

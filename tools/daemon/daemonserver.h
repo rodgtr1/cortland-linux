@@ -359,7 +359,7 @@ public:
     // nobody follows them, so only what a test asks for happens.
     void setPrPaceForTest(double pace);
     // When `root`'s open PRs are asked about next (0: never, as none is open).
-    qint64 prWatchDueForTest(const QString& root) const { return m_queues.value(root).prWatch.nextMs; }
+    qint64 prWatchDueForTest(const QString& root) const { return m_prWatch.value(root).nextMs; }
     // How many times queue_overview's part for `root` was read from its files.
     int queueOverviewReadsForTest(const QString& root) const;
     // How long each gh run may take (0: as usual).
@@ -726,15 +726,6 @@ private:
             QString error;
         };
         QHash<QString, Publish> publishes;
-        // Watching its open PRs (queuePrWatch): one round at a time, and one
-        // more after it for what was asked meanwhile.
-        struct PrWatch {
-            bool working = false;
-            bool again = false;
-            qint64 againOlderThan = -1;
-            qint64 nextMs = 0;  // when the next round is due (0: no PR is open)
-        };
-        PrWatch prWatch;
         // The leads of its items, each as last told (lead_pane),
         // by lead and conversation (queueWatchLeads).
         struct LeadSeen {
@@ -831,9 +822,28 @@ private:
     // answer is older than olderThanMs, records the units they merged, and
     // sets m_prClock for the next that's due. With no PR open it's off.
     void queuePrWatch(const QString& root, qint64 olderThanMs = -1);
+    // The same in its turn: one repository starts at a time, the next a
+    // moment later, so many of them are no burst of calls. For what the clock,
+    // a window or a restart asks; what the person asks goes at once.
+    void queuePrWatchSoon(const QString& root, qint64 olderThanMs = -1);
+    void queuePrWatchNext();
     // Every repository's, as a window comes to the front or attaches.
     void queuePrWatchAll();
     void queuePrSchedule();
+    // Watching a repository's open PRs: one round at a time, and one more
+    // after it for what was asked meanwhile. Apart from m_queues: one that's
+    // only on the list of those with open work has its PRs watched too.
+    struct PrWatch {
+        bool working = false;
+        bool again = false;
+        qint64 againOlderThan = -1;
+        qint64 nextMs = 0;  // when the next round is due (0: no PR is open)
+        bool inLine = false;  // in m_prLine, for lineOlderThan
+        qint64 lineOlderThan = -1;
+    };
+    QHash<QString, PrWatch> m_prWatch;
+    QStringList m_prLine;
+    QTimer* m_prLineTimer = nullptr;
     // A unit's work is all merged: its card goes, as Close has it go.
     void queuePrMerged(const QString& root, const QString& def, const QString& unit, const QString& commit);
     // Fix with an agent (daemonqueue_fix.cpp; docs/queue.md): finds
@@ -1139,6 +1149,9 @@ private:
     // Accepted work, or what git or GitHub knows of it, may have moved: looks
     // again in the background, from here (no network).
     void queueOverviewLook(const QString& root);
+    // After a round of asking about its PRs: their answers' times are kept,
+    // so a status nobody can check later says how old it really is.
+    void queueOverviewSeen(const QString& root);
     // queue_overview: answers once every change so far is read.
     void queueOverview(IpcConnection* conn);
     void queueOverviewAnswer();

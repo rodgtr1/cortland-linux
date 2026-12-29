@@ -71,7 +71,9 @@ Rectangle {
         id: qm
         directory: view.directory
         paneId: view.paneId
-        active: view.shown && config.queueEnabled && view.visible
+        // Also while something it asked for isn't done, with another
+        // repository's drawer opened over it in All.
+        active: view.shown && config.queueEnabled && (view.visible || view.working)
         counting: view.counting && config.queueEnabled
     }
 
@@ -336,7 +338,10 @@ Rectangle {
     // the All list had it in opens as it is.
     function openNow(want, current) {
         const card = needs.find(n => n.id === want.id && (n.role === "stack_ready" || n.role === "stack_held"))
-        const item = itemById(want.id)
+        // A stack with its PR open and no card, as a phase or fix is still at
+        // work: what its track's line opens.
+        const track = card ? null : tracks.find(t => t.stack === want.id)
+        const item = track ? trackPick(track) : itemById(want.id)
         if (!card && !item) return false
         if (!current && !card && ((want.how === "answer" && item.state !== "blocked") || (want.how === "review" && item.state !== "review")))
             return false
@@ -344,14 +349,56 @@ Rectangle {
         if (card) openCard(card)
         else if (want.how === "answer" && item.state === "blocked") answerCard(want.id, null, null)
         else if (want.how === "review" && item.state === "review") openReview(want.id, false)
-        else select(want.id)
+        else select(item.id)
         return true
+    }
+    // A PR's next step from the All list, `shown` as its entry had it. This
+    // queue is read first, so it's the card's own step that runs, and only
+    // when that's still the one shown. (cortlandd asks origin and GitHub once
+    // more before it changes anything.) An update that must be confirmed is, in
+    // the drawer.
+    function runFor(unit, shown) {
+        if (prBusy(unit)) return
+        if (prPhase(unit) === "unsure") { runNext(unit, shown); return }
+        setPrWork(unit, "checking")
+        setPrProblem(unit, "")
+        say("", false)
+        const run = now => {
+            setPrWork(unit, "")
+            if (!now) say(qsTr("That isn't open any more."), true)
+            else if (now.action !== shown.action || !now.enabled || (now.expect_commit || "") !== (shown.expect_commit || "")
+                     || (now.expect_base || "") !== (shown.expect_base || ""))
+                say(qsTr("Nothing was done, as it changed meanwhile: %1").arg(now.headline), true)
+            else {
+                if (now.action === "preview_push") openNow({ id: unit, how: "" }, true)
+                runNext(unit, now)
+            }
+        }
+        qm.whenCurrent(ok => {
+            if (!ok) {
+                setPrWork(unit, "")
+                say(qm.error || qsTr("Couldn't read this queue."), true)
+                return
+            }
+            const card = needs.find(n => n.id === unit && n.role === "stack_ready" && n.next)
+            const track = tracks.find(t => t.stack === unit)
+            const item = track ? trackPick(track) : itemById(unit)
+            if (card || !item) { run(card ? card.next : null); return }
+            // No card, as a phase or fix is still open: its drawer's step.
+            act("queue_show", item.id, {}, (res) => {
+                const i = ((res || {}).item || {}).integration
+                run(i && i.unit === unit ? qm.nextStep(i) : null)
+            }, (err) => {
+                setPrWork(unit, "")
+                say(err || qsTr("That didn't work."), true)
+            })
+        })
     }
     // A review card opens the review box; ready/held cards open the drawer on
     // their latest phase (or loose item); the rest open the drawer directly.
     function openCard(n) {
         if (n.role === "stack_ready" || n.role === "stack_held") {
-            const phases = (n.ready && n.ready.phases) || []
+            const phases = (n.ready || n.held || {}).phases || []
             const targetId = phases.length > 0 ? phases[phases.length - 1].id : (n.loose ? n.id : "")
             if (targetId) select(targetId)
         } else if (n.role === "review" && n.kind !== "Unsent") openReview(n.id)

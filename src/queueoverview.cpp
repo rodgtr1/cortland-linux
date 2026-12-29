@@ -1,5 +1,6 @@
 #include "queueoverview.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QJsonArray>
 #include <QSet>
@@ -8,10 +9,16 @@ namespace queue {
 
 namespace {
 QString str(const QJsonObject& o, const char* k) { return o.value(QLatin1String(k)).toString(); }
+bool openState(const QJsonObject& pr) {
+    const QString state = str(pr, "state");
+    return !pr.isEmpty() && (state.isEmpty() || state == QLatin1String("OPEN"));
+}
+bool asksAgain(const QJsonObject& view) { return str(view, "next_action") == QLatin1String("refresh"); }
 }  // namespace
 
 QString OverviewUnit::key() const {
-    return QStringList{ready.branch, ready.commit, prUrl, ready.publishedCommit}.join(QLatin1Char('\n'));
+    return QStringList{ready.branch, ready.commit, prUrl, ready.publishedCommit,
+                       ready.ready ? QStringLiteral("ready") : QString()}.join(QLatin1Char('\n'));
 }
 
 QList<OverviewUnit> overviewUnits(const QString& dir, const QList<Item>& items) {
@@ -35,7 +42,8 @@ QList<OverviewUnit> overviewUnits(const QString& dir, const QList<Item>& items) 
     return out;
 }
 
-QJsonObject overviewFact(const OverviewUnit& unit, const QJsonObject& view, bool merged, bool settled) {
+QJsonObject overviewFact(const OverviewUnit& unit, const QJsonObject& view, bool merged, bool settled,
+                         const QJsonObject& was, bool asked, qint64 seenMs) {
     QJsonObject f{{QStringLiteral("key"), unit.key()}};
     if (settled) f[QStringLiteral("gone")] = true;
     if (merged) f[QStringLiteral("merged")] = true;
@@ -52,6 +60,36 @@ QJsonObject overviewFact(const OverviewUnit& unit, const QJsonObject& view, bool
             p[QStringLiteral("checks")] = ci;
         f[QStringLiteral("pr")] = p;
     }
+    if (unit.prUrl.isEmpty() || settled || merged) return f;
+    // What it was, while nobody can say what it is.
+    const QJsonObject before = str(was, "key") == unit.key() ? was : QJsonObject();
+    if (str(pr, "state").isEmpty() && str(before.value(QStringLiteral("pr")).toObject(), "url") == unit.prUrl)
+        f[QStringLiteral("pr")] = before.value(QStringLiteral("pr"));
+    if (str(view, "status") == QLatin1String("merged") || !openState(f.value(QStringLiteral("pr")).toObject())) return f;
+    QJsonObject v = view;
+    // Not what changes with each look, nor what a next step doesn't go by.
+    for (const char* k : {"items", "evidence"}) v.remove(QLatin1String(k));
+    f[QStringLiteral("view")] = v;
+    // ISO times: the later is the greater.
+    const QString seen = seenMs > 0 ? QDateTime::fromMSecsSinceEpoch(seenMs).toUTC().toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss'Z'"))
+                                    : QString();
+    if (!asksAgain(view)) {
+        if (const QString at = qMax(seen, str(before, "at")); !at.isEmpty()) f[QStringLiteral("at")] = at;
+        return f;
+    }
+    if (const QString e = str(view.value(QStringLiteral("evidence")).toObject(), "error"); !e.isEmpty()) f[QStringLiteral("error")] = e;
+    const QJsonObject last = before.value(QStringLiteral("view")).toObject();
+    QJsonObject known = before.value(QStringLiteral("known")).toObject();
+    if (!last.isEmpty() && !asksAgain(last)) known = {{QStringLiteral("view"), last}, {QStringLiteral("at"), str(before, "at")}};
+    if (!known.isEmpty()) {
+        if (const QString at = qMax(seen, str(known, "at")); !at.isEmpty()) known[QStringLiteral("at")] = at;
+        else known.remove(QStringLiteral("at"));
+        f[QStringLiteral("known")] = known;
+    }
+    // Not asked yet, as after a restart: that alone needs nobody.
+    if (!asked)
+        for (const char* k : {"status", "next_action"})
+            if (before.contains(QLatin1String(k))) f[QLatin1String(k)] = before.value(QLatin1String(k));
     return f;
 }
 
@@ -71,10 +109,6 @@ OverviewRepo overviewRepo(const QString& dir, const OverviewIn& in) {
         if (pr.value(QStringLiteral("number")).toInt() == 0)
             if (const int n = prNumber(u.prUrl)) pr[QStringLiteral("number")] = n;
         return pr;
-    };
-    auto isOpen = [](const QJsonObject& pr) {
-        const QString state = str(pr, "state");
-        return !pr.isEmpty() && (state.isEmpty() || state == QLatin1String("OPEN"));
     };
 
     QJsonArray items;
@@ -110,6 +144,26 @@ OverviewRepo overviewRepo(const QString& dir, const OverviewIn& in) {
         if (!u.loose || st.contains(QStringLiteral("ready"))) stacks << st;
     }
 
+    // Each open PR, with the view its next step comes from. Not one whose
+    // card you closed: nobody follows it any more.
+    QJsonArray prs;
+    for (const OverviewUnit& u : units) {
+        if (u.prUrl.isEmpty() || (u.ready.ready && u.ready.dismissed)) continue;
+        const QJsonObject fact = in.facts.value(u.id).toObject(), pr = prOf(u);
+        if (str(fact, "key") != u.key()) {
+            if (!out.unknown.contains(u.id)) out.unknown << u.id;
+            continue;
+        }
+        if (!fact.contains(QStringLiteral("view")) || !openState(pr)) continue;
+        QJsonObject o{{QStringLiteral("id"), u.id}, {QStringLiteral("title"), u.title}, {QStringLiteral("loose"), u.loose},
+                      {QStringLiteral("pr"), pr}, {QStringLiteral("integration"), fact.value(QStringLiteral("view"))}};
+        if (const QJsonObject known = fact.value(QStringLiteral("known")).toObject(); !known.isEmpty())
+            o[QStringLiteral("known")] = QJsonObject{{QStringLiteral("integration"), known.value(QStringLiteral("view"))},
+                                                     {QStringLiteral("at"), known.value(QStringLiteral("at"))}};
+        if (fact.contains(QStringLiteral("error"))) o[QStringLiteral("error")] = fact.value(QStringLiteral("error"));
+        prs << o;
+    }
+
     const QJsonObject view = panelView(items, stacks, in.nowMs);
     QJsonArray proposals;
     for (const Proposal& p : loadProposals(dir))
@@ -128,7 +182,7 @@ OverviewRepo overviewRepo(const QString& dir, const OverviewIn& in) {
                           {QStringLiteral("loose"), card.value(QStringLiteral("loose")).toBool()},
                           {QStringLiteral("text"), str(card, "meta")}};
             if (const OverviewUnit* u = unitById.value(id))
-                if (const QJsonObject pr = prOf(*u); isOpen(pr)) r[QStringLiteral("pr")] = pr;
+                if (const QJsonObject pr = prOf(*u); openState(pr)) r[QStringLiteral("pr")] = pr;
             ready << r;
         } else if (role != QLatin1String("stack_held") && str(card, "kind") != QLatin1String("Unsent")) {
             QString kind = role;
@@ -166,14 +220,15 @@ OverviewRepo overviewRepo(const QString& dir, const OverviewIn& in) {
         if (needs.contains(it->id)) o[QStringLiteral("needs")] = needs.value(it->id);
         if (!it->unsent.isEmpty()) o[QStringLiteral("unsent")] = it->unsentNote;
         if (unit)
-            if (const QJsonObject pr = prOf(*unit); isOpen(pr)) o[QStringLiteral("pr")] = pr;
+            if (const QJsonObject pr = prOf(*unit); openState(pr)) o[QStringLiteral("pr")] = pr;
         open << o;
     }
 
     const int count = needsYou(view.value(QStringLiteral("counts")).toObject(), proposals.size());
-    out.open = !open.isEmpty() || count > 0;
+    out.open = !open.isEmpty() || !prs.isEmpty() || count > 0;
     out.json = {{QStringLiteral("needs_you"), count}, {QStringLiteral("items"), open}};
     if (!ready.isEmpty()) out.json[QStringLiteral("ready")] = ready;
+    if (!prs.isEmpty()) out.json[QStringLiteral("prs")] = prs;
     if (!proposals.isEmpty()) out.json[QStringLiteral("proposals")] = proposals;
     if (!in.errors.isEmpty()) out.json[QStringLiteral("errors")] = QJsonArray::fromStringList(in.errors);
     return out;

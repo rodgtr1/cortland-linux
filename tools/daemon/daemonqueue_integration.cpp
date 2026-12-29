@@ -103,6 +103,7 @@ bool integrationLookUp(const QString& root, const IntegrationLookups& what, Inte
             if (fetchPrBranches(root, p, h)) changed = true;
         const QMutexLocker lock(&cache.mutex);
         const queue::RemoteHeads old = cache.heads.value(root);
+        h.okAt = h.ok ? at : old.okAt;
         // The same answer after a stale one is news too: what wasn't called
         // current for it (merge readiness) is again.
         changed = changed || !old.asked || at - old.at > queue::kIntegrationFreshMs || old.ok != h.ok || old.heads != h.heads ||
@@ -140,6 +141,7 @@ bool integrationLookUp(const QString& root, const IntegrationLookups& what, Inte
         const queue::RemotePr old = cache.prs.value(key);
         p.headSince = old.headSince && (!p.ok || old.headRefOid == p.headRefOid) ? old.headSince : at;
         p.failures = p.ok ? 0 : old.failures + 1;
+        p.okAt = p.ok ? at : old.okAt;
         // GitHub may still answer for the commit before the one origin has.
         const QString onOrigin = cache.heads.value(root).heads.value(p.headRefName);
         // Or with a job's old result, just after Re-run CI.

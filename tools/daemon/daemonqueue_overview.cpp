@@ -6,7 +6,8 @@
 // request answers from that, so it runs no git and asks nobody. What git and
 // GitHub know of accepted work is looked at here only when it may have changed
 // (queueOverviewLook), from this repository and the answers already had.
-// Being on the list starts nothing: no runner, review, checks or PR lookup.
+// Being on the list starts no runner, review or checks. While one has a PR
+// open, that's watched as any queue's is (daemonqueue_pr.cpp).
 
 #include "daemonserver.h"
 #include "daemonqueue_p.h"
@@ -25,6 +26,7 @@
 #include <QFileSystemWatcher>
 #include <QMutexLocker>
 #include <QPointer>
+#include <QStandardPaths>
 #include <QTimer>
 
 #include <algorithm>
@@ -61,8 +63,26 @@ struct Read {
     QStringList watch;  // the queue folder and its item files
 };
 
-// What git and GitHub know now of a repository's accepted work.
-QJsonObject lookAt(const QString& root, IntegrationCache& cache) {
+// When origin and GitHub last both answered about a PR, and whether what they
+// said still holds; what's kept is read, nobody is asked.
+struct Seen {
+    bool asked = false, fresh = false;
+    qint64 at = 0;
+};
+Seen seenOf(const QString& root, const QString& url, IntegrationCache& cache) {
+    const QMutexLocker lock(&cache.mutex);
+    const queue::RemotePr pr = cache.prs.value(prKey(root, url));
+    const queue::RemoteHeads heads = cache.heads.value(root);
+    Seen s;
+    s.asked = pr.asked;
+    s.at = qMin(pr.okAt, heads.okAt);
+    s.fresh = pr.ok && heads.ok && QDateTime::currentMSecsSinceEpoch() - s.at <= queue::kPrFreshMs;
+    return s;
+}
+
+// What git and GitHub know now of a repository's accepted work. `was`: what
+// they did before, which is kept of a PR nobody can ask about.
+QJsonObject lookAt(const QString& root, const QJsonObject& was, IntegrationCache& cache) {
     const QString qdir = queue::queueDir(root);
     const QList<queue::Item> items = queue::loadItems(qdir);
     QList<queue::OverviewUnit> units = queue::overviewUnits(qdir, items);
@@ -80,7 +100,8 @@ QJsonObject lookAt(const QString& root, IntegrationCache& cache) {
         // As queue_list: a loose item whose branch is merged or deleted has
         // no card. Not when git couldn't list the branches at all.
         const bool settled = u.loose && u.ready.ready && !refs.names.isEmpty() && (!here || in);
-        facts.insert(u.id, queue::overviewFact(u, views.value(u.id), in, settled));
+        const Seen seen = u.prUrl.isEmpty() ? Seen{} : seenOf(root, u.prUrl, cache);
+        facts.insert(u.id, queue::overviewFact(u, views.value(u.id), in, settled, was.value(u.id).toObject(), seen.asked, seen.at));
     }
     return facts;
 }
@@ -199,6 +220,9 @@ void DaemonServer::queueOverviewRead(const QString& root) {
             }
             const bool changed = s->entry != was || s->listed != wasListed;
             if (!r.repo.unknown.isEmpty()) queueOverviewLook(root);
+            // An open PR nobody watches yet.
+            if (const PrWatch w = m_prWatch.value(root); s->entry.contains(QStringLiteral("prs")) && !w.working && !w.nextMs)
+                queuePrWatchSoon(root);
             // A queue in use has its own watcher (queueWatch).
             if (!m_queues.contains(root)) {
                 QFileSystemWatcher* w = queueWatcher();
@@ -233,7 +257,7 @@ void DaemonServer::queueOverviewLook(const QString& root) {
     }
     s->looking = true;
     inBackground(
-        this, [root, cache = queueIntegrationCache()] { return lookAt(root, *cache); },
+        this, [root, was = s->facts, cache = queueIntegrationCache()] { return lookAt(root, was, *cache); },
         [this, root](const QJsonObject& facts) {
             const auto s = m_overview.find(root);
             if (s == m_overview.end()) return;
@@ -247,8 +271,39 @@ void DaemonServer::queueOverviewLook(const QString& root) {
         });
 }
 
+void DaemonServer::queueOverviewSeen(const QString& root) {
+    const auto s = m_overview.find(root);
+    if (s == m_overview.end() || !s->listed) return;
+    const std::shared_ptr<IntegrationCache> cache = queueIntegrationCache();
+    bool moved = false;
+    for (const QString& unit : s->facts.keys()) {
+        QJsonObject f = s->facts.value(unit).toObject();
+        const Seen seen = seenOf(root, f.value(QStringLiteral("pr")).toObject().value(QStringLiteral("url")).toString(), *cache);
+        if (!f.contains(QStringLiteral("at")) || !seen.fresh) continue;
+        f[QStringLiteral("at")] = QDateTime::fromMSecsSinceEpoch(seen.at).toUTC().toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss'Z'"));
+        s->facts[unit] = f;
+        moved = true;
+    }
+    QString error;
+    if (moved && !queue::RootStore().keep(root, m_socketPath, s->facts, &error))
+        qWarning("queue %s: not kept among the queues with open work: %s", qPrintable(root), qPrintable(error));
+}
+
 void DaemonServer::queueOverview(IpcConnection* conn) {
     queueOverviewLoad();
+    // What was said of a PR too long ago (this computer slept, or cortlandd
+    // was just started) doesn't hold any more, as on its card.
+    for (const QString& root : m_overview.keys()) {
+        const QJsonObject facts = m_overview.value(root).facts;
+        const bool over = std::any_of(facts.begin(), facts.end(), [&](const QJsonValue& v) {
+            const QJsonObject f = v.toObject(), view = f.value(QStringLiteral("view")).toObject();
+            const QString status = view.value(QStringLiteral("status")).toString();
+            return !view.isEmpty() && status != QLatin1String("in_progress") &&
+                   view.value(QStringLiteral("next_action")).toString() != QLatin1String("refresh") &&
+                   !seenOf(root, f.value(QStringLiteral("pr")).toObject().value(QStringLiteral("url")).toString(), *queueIntegrationCache()).fresh;
+        });
+        if (over && m_overview.value(root).listed) queueOverviewLook(root);
+    }
     // Nothing says so when a folder goes, or can be read again.
     QStringList roots;
     for (auto it = m_overview.cbegin(); it != m_overview.cend(); ++it)
@@ -315,9 +370,20 @@ QJsonObject DaemonServer::queueOverviewNow() const {
         if (q != m_queues.cend() && !q->why.isEmpty()) runner[QStringLiteral("why")] = q->why;
         if (const QString p = q != m_queues.cend() ? q->paused : s.paused; !p.isEmpty()) runner[QStringLiteral("paused_why")] = p;
         o[QStringLiteral("runner")] = runner;
+        // Its push at work, and a fix's open pane, as queue_list has them.
+        if (const QJsonArray was = o.value(QStringLiteral("prs")).toArray(); !was.isEmpty()) {
+            QJsonArray prs;
+            for (const QJsonValue& v : was) {
+                QJsonObject p = v.toObject();
+                p[QStringLiteral("integration")] = withPublish(root, p.value(QStringLiteral("integration")).toObject());
+                prs << p;
+            }
+            o[QStringLiteral("prs")] = prs;
+        }
         repos << o;
     }
-    return {{QStringLiteral("repos"), repos}, {QStringLiteral("needs_you"), needs}};
+    return {{QStringLiteral("repos"), repos}, {QStringLiteral("needs_you"), needs},
+            {QStringLiteral("gh"), !QStandardPaths::findExecutable(QStringLiteral("gh")).isEmpty()}};
 }
 
 int DaemonServer::queueOverviewReadsForTest(const QString& root) const { return m_overview.value(root).reads; }

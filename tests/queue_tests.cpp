@@ -9000,6 +9000,78 @@ private slots:
         QCOMPARE(overviewRepo(dir.path(), in).unknown, QStringList{"qrest"});
     }
 
+    // An open PR in the list of every repository: what its view says, kept
+    // with its age while nobody can say more, and one entry for its stack.
+    void overviewHasAnEntryPerOpenPr() {
+        QTemporaryDir dir;
+        Item it = make("qrest", State::Done, {}, "queue/one");
+        it.acceptedCommit = QString(40, 'a');
+        it.prUrl = "https://github.com/a/b/pull/37";
+        QVERIFY(createItem(dir.path(), it));
+        OverviewIn in;
+        in.items = loadItems(dir.path());
+        in.items[0].title = "Release notes";
+        const OverviewUnit u = overviewUnits(dir.path(), in.items).first();
+        QCOMPARE(overviewRepo(dir.path(), in).unknown, QStringList{"qrest"});  // looked at first
+
+        const qint64 seen = QDateTime::fromString("2026-12-28T10:00:00Z", Qt::ISODate).toMSecsSinceEpoch(), now = seen + 2 * 3600 * 1000 + 5000;
+        auto pr = [&](const QString& state, const QString& ci) {
+            return QJsonObject{{"url", it.prUrl}, {"number", 37}, {"state", state}, {"head", it.acceptedCommit},
+                               {"ci", QJsonObject{{"state", ci}, {"checks", QJsonArray{QJsonObject{{"name", "build"}, {"state", ci}}}}}}};
+        };
+        const QJsonObject failed{{"unit", "qrest"}, {"status", "published"}, {"next_action", "none"}, {"accepted", QJsonObject{{"commit", it.acceptedCommit}}}, {"pr", pr("OPEN", "fail")}};
+        const QJsonObject lost{{"unit", "qrest"}, {"status", "unknown"}, {"next_action", "refresh"}, {"reason", "GitHub can't be asked"},
+                               {"pr", QJsonObject{{"url", it.prUrl}}}, {"evidence", QJsonObject{{"error", "gh: signed out"}}}};
+        auto entries = [&] {
+            const OverviewRepo o = overviewRepo(dir.path(), in);
+            QJsonObject repo = o.json;
+            repo["root"] = "/w/web";
+            repo["label"] = "web";
+            return overviewList({{"repos", QJsonArray{repo}}}, now)[0].toObject()["entries"].toArray();
+        };
+        const QJsonObject one = overviewFact(u, failed, false, false, {}, true, seen);
+        in.facts = {{"qrest", one}};
+        QVERIFY(overviewRepo(dir.path(), in).open);
+        QCOMPARE(entries().size(), 1);
+        QJsonObject e = entries()[0].toObject();
+        QCOMPARE(e["title"].toString(), QString("PR #37 · Release notes"));
+        QCOMPARE(e["action"].toString(), QString("pr"));
+        QCOMPARE(e["url"].toString(), it.prUrl);
+        QCOMPARE(e["status"].toString(), QString("CI failed · build"));
+        QVERIFY(!e.contains("checked"));
+
+        // Nobody can be asked: the same status, its age, and the card's step.
+        const QJsonObject two = overviewFact(u, lost, false, false, one, true, seen);
+        in.facts = {{"qrest", two}};
+        const QJsonObject stale = entries()[0].toObject();
+        QCOMPARE(stale["status"], e["status"]);
+        QCOMPARE(stale["checked"].toString(), QString("Last checked 2h ago"));
+        QCOMPARE(stale["next"]["action"].toString(), QString("refresh"));
+        QVERIFY(stale["tip"].toString().contains("gh: signed out"));
+        // Again and again, and after a restart, when nobody asked yet.
+        const QJsonObject three = overviewFact(u, lost, false, false, two, false, 0);
+        QCOMPARE(three["known"], two["known"]);
+        QCOMPARE(three["next_action"], two["next_action"]);
+        const QJsonObject text = overviewRepo(dir.path(), in).json;
+        const QString said = overviewText({{"repos", QJsonArray{text}}}, now);
+        QVERIFY2(said.contains("PR #37 · Release notes") && said.contains("Last checked 2h ago"), qPrintable(said));
+        // For other work than it was: nothing is known.
+        QJsonObject other = one;
+        other["key"] = "x";
+        QVERIFY(!overviewFact(u, lost, false, false, other, true, seen).contains("known"));
+
+        // Merged, closed, or its card closed: no entry.
+        in.facts = {{"qrest", overviewFact(u, failed, true, true, one, true, seen)}};
+        QVERIFY(!overviewRepo(dir.path(), in).open);
+        QJsonObject closed = failed;
+        closed["pr"] = pr("CLOSED", "fail");
+        in.facts = {{"qrest", overviewFact(u, closed, false, false, one, true, seen)}};
+        QVERIFY(!overviewRepo(dir.path(), in).json.contains("prs"));
+        in.facts = {{"qrest", one}};
+        in.items[0].prDismissed = u.ready.branch;
+        QVERIFY(!overviewRepo(dir.path(), in).json.contains("prs"));
+    }
+
     void timeline_firstSentenceIsPlain() {
         QCOMPARE(firstSentence("## Why\n\n- **Enter** is `lost` when you type. It's in\na.cpp"), QString("Enter is lost when you type."));
         QCOMPARE(firstSentence("In src/a.cpp:12 a value, e.g. this one, goes\nmissing. Then more."),

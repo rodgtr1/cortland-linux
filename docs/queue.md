@@ -142,20 +142,27 @@ needs from you, and its PR as last known.
 
 - **On the list** once an item is added or proposed there, or its queue is
   read (a pane in it, the panel) and something is open: an item not accepted
-  or dropped, a proposed plan, or accepted work that waits for you (Stack
-  ready, Ready for PR). It goes when none of that is left. The list is
+  or dropped, a proposed plan, accepted work that waits for you (Stack ready,
+  Ready for PR), or an open PR the queue made. It goes when none of that is
+  left. The list is
   `$XDG_STATE_HOME/cortland/queue-roots.json`, for each `cortlandd` (its
   socket); a second one has its own. The first time, it starts with the
   repositories in `queue-runners.json`.
-- **It starts nothing.** A runner starts only as "Across restarts" says, and a
-  repository that's only listed gets no reviews, checks or PR lookups: its
-  queue folder is watched, no more.
+- **It starts no work.** A runner starts only as "Across restarts" says, and a
+  repository that's only listed gets no reviews or checks: its queue folder is
+  watched, and while it has a PR open, that PR.
+- **Its open PRs** are followed as "While a PR is open" says for any queue, no
+  more often, and only while one is open. Repositories take turns: when several
+  are due at once (a restart, a window coming to the front), one starts every 2
+  seconds. What you click goes at once.
+- **When a PR can't be asked about** (offline, `gh` signed out), its last known
+  status is kept, over a restart too, with when that was so.
 - **Needs you** is the rail's badge's count, from the same function
   (`queue::needsYou`).
 - **It's cheap.** A repository is read again when something changed in it, that
   one alone, and the answer comes from what was read: no git, no `gh`. What
-  git and GitHub say of accepted work is looked at apart, in the background
-  and without the network, when work is accepted, a branch moves in a queue
+  git and GitHub say of accepted work and PRs is looked at apart, in the
+  background and without the network, when work is accepted, a branch moves in a queue
   that's in use, or a PR lookup finds something new; it's kept in the list. So
   work merged by hand in a repository nobody has open counts until its queue
   is next used.
@@ -193,6 +200,14 @@ repository with open work:
 - **What isn't moving yet** (drafts, ready and waiting) is one line for each
   repository, "3 waiting · 1 draft", without the later phases of a stack that
   has an entry.
+- **An open PR** the queue made is an entry too, "PR #37 · Release notes", with
+  the headline and button its card has in its own repository's queue (both from
+  `queue::nextStep`; "While a PR is open" lists them), and View PR. A stack
+  whose phases are all accepted is that entry only. When the PR can't be asked
+  about, the last known status stays with "Last checked 2h ago", and the button
+  is the card's, Refresh. The button reads that queue again first, and does
+  nothing but say so when the step has changed; an update over someone else's
+  push is confirmed in the drawer, which opens for it.
 - **Clicks:** an entry opens its drawer, Review on a review the review box, and
   a proposed plan its repository's queue, where its preview is. A repository's
   name, or its line for what isn't moving, shows its whole queue in the list's

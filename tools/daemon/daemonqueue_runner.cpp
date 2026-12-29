@@ -132,7 +132,7 @@ void DaemonServer::queueWatch(const QString& root) {
             // recovered, ready items go on.
             queueTick(root);
             // PRs opened before this cortlandd, once it has settled.
-            QTimer::singleShot(2000, this, [this, root] { queuePrWatch(root); });
+            QTimer::singleShot(2000, this, [this, root] { queuePrWatchSoon(root); });
         });
     }
     queuePrune(root);
@@ -310,6 +310,9 @@ void DaemonServer::queueChanged(const QString& root, const QJsonArray& renamed, 
     if (!renamed.isEmpty()) ev[QStringLiteral("renamed")] = renamed;
     if (!needs.isEmpty()) ev[QStringLiteral("needs")] = needs;
     queueOverviewTouch(root);
+    // An open PR's next step goes by its items, its fix and its push too.
+    if (const auto s = m_overview.constFind(root); s != m_overview.cend() && s->entry.contains(QStringLiteral("prs")))
+        queueOverviewLook(root);
     pushStateEvent(ev);
     queueReadLed(root);
     // The public events stream (§4.3): live only, never in a backlog.

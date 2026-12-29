@@ -3,7 +3,8 @@ import QtQuick.Controls
 
 // Every repository with open work (docs/queue.md, "This repo and All"): under
 // each one's name its entries, a title and one status line each, with Answer…
-// or Review where it needs you, then what isn't moving yet in one line. Wide
+// or Review where it needs you, then what isn't moving yet in one line. An
+// open PR is an entry too, with its card's next step and View PR. Wide
 // (a pane) it's the same list with more room.
 Rectangle {
     id: all
@@ -13,7 +14,10 @@ Rectangle {
     readonly property var overview: host.overview
     readonly property bool narrow: host.narrow
     function px(n) { return qv.px(n) }
-    function toneOf(role) { return role === "needs" ? qv.cNeeds : role === "blocked" ? qv.cBlocked : qv.cRunning }
+    function toneOf(role) {
+        return role === "needs" ? qv.cNeeds : role === "blocked" ? qv.cBlocked : role === "done" ? qv.cDone
+             : role === "sub" ? qv.cSub : qv.cRunning
+    }
     color: narrow ? appTheme.mantle : appTheme.background
     clip: true
 
@@ -117,10 +121,20 @@ Rectangle {
                             readonly property color tone: all.toneOf(e.role)
                             readonly property string key: repo.root + ":" + e.id
                             readonly property real textX: all.px(24)
-                            // The button is beside the status where that leaves it
+                            // An open PR's: its next step, and what its own
+                            // repository's queue is doing about it, as its card says.
+                            readonly property var next: e.action === "pr" ? e.next : null
+                            readonly property var v: next ? all.host.openedView(repo.root) : null
+                            readonly property string problem: !next ? "" : v ? v.prProblem(e.id, next)
+                                : [next.problem, (next.also || {}).problem, (next.update || {}).problem].filter(x => x).join("\n")
+                            // The buttons are beside the status where that leaves it
                             // enough room, else under it.
-                            readonly property real beside: width - textX - button.width - all.px(14)
-                            readonly property bool stacked: button.visible && beside < Math.min(status.implicitWidth, all.px(90))
+                            readonly property bool acts: next ? !!next.label : !!e.action
+                            readonly property bool views: !!next && !!e.url && next.action !== "view_pr"
+                            readonly property real buttonsWidth: (acts ? button.width : 0) + (views ? viewPr.width : 0)
+                                                                 + (acts && views ? buttons.spacing : 0)
+                            readonly property real beside: width - textX - buttonsWidth - all.px(14)
+                            readonly property bool stacked: (acts || views) && beside < Math.min(status.implicitWidth, all.px(90))
                             function open(how) {
                                 // A plan's preview is in its repository's queue.
                                 if (e.action === "plan") all.host.showRepo(repo.root)
@@ -157,9 +171,10 @@ Rectangle {
                                 x: entry.textX
                                 y: all.px(5)
                                 width: parent.width - x - all.px(6)
-                                height: entry.stacked ? button.y + button.height
-                                                      : lowY + Math.max(status.height, button.visible ? button.height : 0)
+                                height: problemText.visible ? problemText.y + problemText.height : actionsEnd
                                 readonly property real lowY: titleText.height + all.px(2)
+                                readonly property real actionsEnd: entry.stacked ? buttons.y + buttons.height
+                                    : lowY + Math.max(lines.height, buttons.visible ? buttons.height : 0)
                                 Text {
                                     id: titleText
                                     objectName: "queueAllTitle:" + entry.key
@@ -186,34 +201,83 @@ Rectangle {
                                     color: all.qv.cSub
                                     font.pixelSize: all.px(11)
                                 }
-                                Text {
-                                    id: status
-                                    objectName: "queueAllStatus:" + entry.key
-                                    y: body.lowY + (button.visible && !entry.stacked ? (button.height - height) / 2 : 0)
-                                    width: button.visible && !entry.stacked ? entry.beside : parent.width
-                                    text: entry.e.status
-                                    textFormat: Text.PlainText
-                                    elide: Text.ElideRight
-                                    color: entry.e.action ? entry.tone : all.qv.cSub
-                                    font.pixelSize: all.px(all.narrow ? 11 : 12)
-                                    HoverHandler { id: statusHover }
-                                    ToolTip.visible: statusHover.hovered && truncated
-                                    ToolTip.delay: 600
-                                    ToolTip.text: text
+                                Column {
+                                    id: lines
+                                    y: body.lowY + (buttons.visible && !entry.stacked ? Math.max(0, (buttons.height - height) / 2) : 0)
+                                    width: buttons.visible && !entry.stacked ? entry.beside : parent.width
+                                    Text {
+                                        id: status
+                                        objectName: "queueAllStatus:" + entry.key
+                                        width: parent.width
+                                        text: entry.e.status
+                                        textFormat: Text.PlainText
+                                        // Whole, for a PR: "All checks passed" alone
+                                        // isn't "GitHub blocks the merge".
+                                        wrapMode: entry.next ? Text.Wrap : Text.NoWrap
+                                        maximumLineCount: entry.next ? 2 : 1
+                                        elide: Text.ElideRight
+                                        color: entry.e.action ? entry.tone : all.qv.cSub
+                                        font.pixelSize: all.px(all.narrow ? 11 : 12)
+                                        HoverHandler { id: statusHover }
+                                        ToolTip.visible: statusHover.hovered && (truncated || !!entry.e.tip)
+                                        ToolTip.delay: 600
+                                        ToolTip.text: [text, entry.e.tip || ""].filter(x => x).join("\n")
+                                    }
+                                    Text {  // a PR nobody can ask about now: how old that is
+                                        objectName: "queueAllChecked:" + entry.key
+                                        visible: text.length > 0
+                                        width: parent.width
+                                        text: entry.e.checked || ""
+                                        elide: Text.ElideRight
+                                        color: all.qv.cSub
+                                        font.pixelSize: all.px(11)
+                                    }
                                 }
-                                QueueButton {
-                                    id: button
-                                    objectName: "queueAllAction:" + entry.key
-                                    qv: all.qv
-                                    size: 26
-                                    maxWidth: parent.width
-                                    visible: !!entry.e.action
+                                Flow {
+                                    id: buttons
+                                    visible: entry.acts || entry.views
                                     x: entry.stacked ? 0 : parent.width - width
-                                    y: body.lowY + (entry.stacked ? status.height + all.px(4) : 0)
-                                    primary: true
-                                    fill: entry.tone
-                                    text: entry.e.action === "answer" ? qsTr("Answer…") : qsTr("Review")
-                                    onClicked: entry.open(entry.e.action)
+                                    y: body.lowY + (entry.stacked ? lines.height + all.px(4) : 0)
+                                    width: entry.stacked ? parent.width : entry.buttonsWidth
+                                    spacing: all.px(6)
+                                    QueueButton {
+                                        id: button
+                                        objectName: "queueAllAction:" + entry.key
+                                        qv: all.qv
+                                        size: 26
+                                        maxWidth: body.width
+                                        visible: entry.acts
+                                        readonly property bool unsure: !!entry.v && entry.v.prPhase(entry.e.id) === "unsure"
+                                        enabled: !entry.next || (!(entry.v && entry.v.prBusy(entry.e.id)) && (unsure || !!entry.next.enabled))
+                                        // Filled for what there is to do: looking isn't.
+                                        primary: !entry.next || entry.next.action !== "view_pr"
+                                        fill: entry.next ? all.qv.cNeeds : entry.tone
+                                        text: entry.next ? (entry.v ? entry.v.prLabel(entry.e.id, entry.next.label, entry.next.action) : entry.next.label || "")
+                                            : entry.e.action === "answer" ? qsTr("Answer…") : qsTr("Review")
+                                        onClicked: entry.next ? all.host.runPr(repo.root, entry.e.id, entry.next) : entry.open(entry.e.action)
+                                    }
+                                    QueueButton {
+                                        id: viewPr
+                                        objectName: "queueAllViewPr:" + entry.key
+                                        qv: all.qv
+                                        size: 26
+                                        maxWidth: body.width
+                                        visible: entry.views
+                                        text: qsTr("View PR")
+                                        onClicked: Qt.openUrlExternally(entry.e.url)
+                                    }
+                                }
+                                Text {  // why its button did nothing
+                                    id: problemText
+                                    objectName: "queueAllProblem:" + entry.key
+                                    visible: text.length > 0
+                                    y: body.actionsEnd + all.px(4)
+                                    width: parent.width
+                                    text: entry.problem
+                                    textFormat: Text.PlainText
+                                    wrapMode: Text.Wrap
+                                    color: all.qv.cDanger
+                                    font.pixelSize: all.px(11)
                                 }
                             }
                         }

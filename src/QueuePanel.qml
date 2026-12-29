@@ -85,6 +85,21 @@ FocusScope {
         }
         repoView.openFor(id, how || "")
     }
+    // A PR's next step, in its own repository's queue, over the list.
+    function runPr(root, unit, next) {
+        if (next.action === "view_pr") { Qt.openUrlExternally(next.view_url); return }
+        use(root)
+        over = root
+        repoView.runFor(unit, next)
+    }
+    // Its QueueView once something of it was opened: what a button there is at.
+    function openedView(root) {
+        for (let i = 0; i < views.count; ++i) {
+            const v = views.itemAt(i)
+            if (v && v.root === root) return v
+        }
+        return null
+    }
     function use(root) {
         const v = viewOf(root)
         if (repoView && repoView !== v) repoView.closeDrawer()

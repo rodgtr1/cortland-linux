@@ -1034,6 +1034,7 @@ struct RemoteLook {
     bool ok = false;     // and was answered
     QString error;       // else why not
     qint64 at = 0;
+    qint64 okAt = 0;     // when it was last answered, kept while it isn't
 };
 // origin's branches (git ls-remote --heads origin): branch → commit.
 struct RemoteHeads : RemoteLook {

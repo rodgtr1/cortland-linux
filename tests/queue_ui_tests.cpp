@@ -352,7 +352,45 @@ public:
         changed(root);
     }
     void changed(const QString& root) { QueueEvents::instance()->notify(root); }
+    // A loose item that's accepted, with its PR #n, and what its view says.
+    void addPr(const QString& root, const QString& id, const QString& title, int n, const QJsonObject& says) {
+        items[root] << item(id, title, "done");
+        QJsonArray a = stacks[root];
+        a << QJsonObject{{"id", id}, {"title", title}, {"items", QJsonArray{id}}, {"loose", true},
+                         {"integration", QJsonObject{{"unit", id}, {"kind", "loose"}, {"title", title}, {"status", "published"}, {"next_action", "none"},
+                                                     {"accepted", QJsonObject{{"commit", "f00dfeed"}}}, {"base", QJsonObject{{"onto", "main"}}},
+                                                     {"pr", pr(n)}}},
+                         {"ready", QJsonObject{{"branch", "queue/" + id}, {"base", "main"}, {"exists", true},
+                                               {"phases", QJsonArray{QJsonObject{{"id", id}, {"label", title}, {"accepted_by", "you"}}}}}}};
+        stacks[root] = a;
+        say(root, id, says);
+    }
+    static QJsonObject pr(int n, const QString& check = {}, const QString& conclusion = {}) {
+        QJsonObject o{{"url", QString("https://example.invalid/pull/%1").arg(n)}, {"number", n}, {"state", "OPEN"}, {"base", "main"},
+                      {"head", "f00dfeed"}, {"branch", "queue/x"}, {"merge_state", "CLEAN"}, {"mergeable", "MERGEABLE"}};
+        if (check.isEmpty()) return o;
+        QString state;
+        const QJsonArray checks = queue::prChecksFrom({QJsonObject{{"__typename", "CheckRun"}, {"name", check}, {"conclusion", conclusion},
+                                                                   {"status", conclusion.isEmpty() ? "IN_PROGRESS" : "COMPLETED"}}}, &state);
+        o["ci"] = QJsonObject{{"state", state}, {"checks", checks}};
+        return o;
+    }
+    // Its view says this too, here and in the list of all.
+    void say(const QString& root, const QString& unit, const QJsonObject& says) {
+        QJsonArray a = stacks[root];
+        for (int i = 0; i < a.size(); ++i) {
+            QJsonObject st = a[i].toObject(), v = st["integration"].toObject();
+            if (st["id"].toString() != unit) continue;
+            for (auto k = says.begin(); k != says.end(); ++k) v[k.key()] = k.value();
+            st["integration"] = v;
+            a[i] = st;
+        }
+        stacks[root] = a;
+        changed(root);
+    }
 
+    QHash<QString, QJsonObject> known;  // unit → what the list of all knew before
+    bool quiet = false;                 // the list of all isn't told of a change
     QStringList roots;
     QHash<QString, QJsonArray> items, stacks;
     int overviews = 0;
@@ -388,12 +426,21 @@ private:
                 }
                 open << o;
             }
-            if (open.isEmpty()) continue;
+            QJsonArray prs;
+            for (const QJsonValue& s : stacks[root]) {
+                const QJsonObject v = s["integration"].toObject();
+                if (v["pr"].toObject().isEmpty()) continue;
+                QJsonObject p{{"id", s["id"]}, {"title", s["title"]}, {"loose", s["loose"]}, {"pr", v["pr"]}, {"integration", v}};
+                if (known.contains(s["id"].toString())) p["known"] = known[s["id"].toString()];
+                prs << p;
+            }
+            if (open.isEmpty() && prs.isEmpty()) continue;
             all += needs;
             repos << QJsonObject{{"root", root}, {"name", QFileInfo(root).fileName()}, {"label", QFileInfo(root).fileName()},
-                                 {"needs_you", needs}, {"items", open}, {"runner", QJsonObject{{"running", true}}}};
+                                 {"needs_you", needs}, {"items", open}, {"prs", prs},
+                                 {"runner", QJsonObject{{"running", true}}}};
         }
-        return {{"repos", repos}, {"needs_you", all}};
+        return {{"repos", repos}, {"needs_you", all}, {"gh", true}};
     }
     void onRequest(IpcConnection* c, const QByteArray& line) {
         const QJsonObject r = QJsonDocument::fromJson(line).object();
@@ -401,7 +448,8 @@ private:
         auto say = [&](const QJsonObject& result) { c->reply({{"ok", true}, {"result", result}}); };
         if (action == "queue_overview") {
             ++overviews;
-            return say(overview());
+            if (!quiet) m_overview = overview();
+            return say(m_overview);
         }
         if (action == "queue_list") {
             lists << cwd;
@@ -411,7 +459,12 @@ private:
         if (action == "queue_status") return say({{"running", true}, {"gh", true}, {"has_checks", true}, {"default_worker", "claude"}});
         if (action == "queue_show") {
             for (const QJsonValue& v : items[cwd])
-                if (v["id"] == r["id"]) return say({{"item", v}});
+                if (v["id"] == r["id"]) {
+                    QJsonObject o = v.toObject();
+                    for (const QJsonValue& s : stacks[cwd])
+                        if (s["items"].toArray().contains(v["id"]) && s.toObject().contains("integration")) o["integration"] = s["integration"];
+                    return say({{"item", o}});
+                }
             return c->reply({{"ok", false}, {"error", "No such item in " + cwd}});
         }
         asked << r;
@@ -419,6 +472,7 @@ private:
     }
 
     QString m_dir;
+    QJsonObject m_overview;
     IpcServer m_server;
 };
 
@@ -435,6 +489,7 @@ struct Everywhere {
     std::unique_ptr<Config> config;
     QQmlPropertyMap remote, stub;
     WindowAsks asks;
+    UrlCatcher urls;
     std::unique_ptr<QQuickView> window;
     QQuickItem* host = nullptr;   // the Sidebar, or the QueuePane
     QObject* panel = nullptr;     // the QueuePanel
@@ -446,12 +501,14 @@ struct Everywhere {
             static const QRegularExpression others("^qrc:/(?!Queue)|^qrc:/QueueLeadLine");
             if (!others.match(msg).hasMatch()) s_previous(t, ctx, msg);
         });
+        QDesktopServices::setUrlHandler("https", &urls, "open");
         remote.insert("isRemote", false);
         remote.insert("fsSupported", true);
         config = std::make_unique<Config>(dir.filePath("config.toml"));
     }
     ~Everywhere() {
         window.reset();
+        QDesktopServices::unsetUrlHandler("https");
         QueueModel::setSocketPath({});
         qInstallMessageHandler(s_previous);
     }
@@ -2331,6 +2388,129 @@ private slots:
         QTRY_VERIFY(!e.find("queueAllRepo:" + e.api));
         QTRY_VERIFY(!e.drawer());
         QVERIFY(e.find("queueAllRepo:" + e.web));
+    }
+
+    // Each open PR is an entry with its card's headline and button, View PR
+    // beside it; one that can't be asked about says what it last did, and when.
+    void allHasEachOpenPr_data() { allListsEveryRepository_data(); }
+    void allHasEachOpenPr() {
+        QFETCH(int, width);
+        using M = ManyRepos;
+        Everywhere e;
+        e.threeRepos();
+        e.daemon.addPr(e.web, "qrel1", "Release notes", 37, {{"pr", M::pr(37, "app-tests", "FAILURE")}});
+        e.daemon.addPr(e.web, "qkey1", "Shortcuts", 38, {{"pr", M::pr(38, "app-tests", "")}});
+        e.daemon.addPr(e.api, "qlog1", "Request log", 12, {{"pr", M::pr(12, "build", "SUCCESS")}});
+        QJsonObject clash = M::pr(13, "build", "SUCCESS");
+        clash["merge_state"] = "DIRTY";
+        clash["mergeable"] = "CONFLICTING";
+        e.daemon.addPr(e.api, "qkeys", "API keys", 13, {{"pr", clash}});
+        e.daemon.addPr(e.docs, "qidx1", "New index", 5, {{"status", "unknown"}, {"next_action", "refresh"}, {"reason", "GitHub can't be asked"}});
+        e.daemon.known["qidx1"] = QJsonObject{
+            {"at", QDateTime::currentDateTimeUtc().addSecs(-2 * 3600 - 60).toString(Qt::ISODate)},
+            {"integration", QJsonObject{{"status", "published"}, {"next_action", "none"}, {"accepted", QJsonObject{{"commit", "f00dfeed"}}},
+                                        {"base", QJsonObject{{"onto", "main"}}}, {"pr", M::pr(5, "spelling", "FAILURE")}}}};
+        e.config->setBool("queue", "all_repos", true);
+        e.open(width, 1000);
+        const QString rel = e.web + ":qrel1", key = e.web + ":qkey1", log = e.api + ":qlog1", keys = e.api + ":qkeys", idx = e.docs + ":qidx1";
+        QTRY_COMPARE(e.text("queueAllTitle:" + rel), QString("PR #37 · Release notes"));
+        const QList<QStringList> want{{rel, "CI failed · app-tests", "Fix with an agent"}, {key, "CI running", "View PR"},
+                                      {log, "All checks passed · Ready to merge", "View PR"}, {keys, "Conflict with main", "Fix with an agent"},
+                                      {idx, "CI failed · spelling", "Refresh"}};
+        for (const QStringList& w : want) {
+            QCOMPARE(e.text("queueAllStatus:" + w[0]), w[1]);
+            QCOMPARE(e.text("queueAllAction:" + w[0]), w[2]);
+            // View PR is there once, whichever button it is.
+            QCOMPARE(!!e.find("queueAllViewPr:" + w[0]), w[2] != "View PR");
+            // Its buttons are inside the list.
+            for (const char* b : {"queueAllAction:", "queueAllViewPr:"})
+                if (QQuickItem* i = e.find(b + w[0])) QVERIFY(i->mapToItem(e.host, QPointF(i->width(), 0)).x() <= width);
+        }
+        QCOMPARE(e.text("queueAllChecked:" + idx), QString("Last checked 2h ago"));
+        QVERIFY(!e.find("queueAllChecked:" + rel));
+        e.settle();
+        e.shot(QString("all-prs-%1").arg(width));
+
+        e.tap("queueAllViewPr:" + rel);
+        QTRY_COMPARE(e.urls.urls, QStringList{"https://example.invalid/pull/37"});
+        e.tap("queueAllAction:" + log);
+        QTRY_COMPARE(e.urls.urls.size(), 2);
+        QCOMPARE(e.urls.urls.last(), QString("https://example.invalid/pull/12"));
+        QVERIFY(e.daemon.asked.isEmpty());
+        // A click opens what its card opens.
+        e.tap("queueAllTitle:" + keys);
+        QTRY_VERIFY(e.drawer());
+        QCOMPARE(e.view()->property("selected").toString(), QString("qkeys"));
+        QCOMPARE(e.daemon.lists.last(), e.api);
+        e.settle();
+        e.shot(QString("all-pr-drawer-%1").arg(width));
+        // Merged: the entry goes.
+        e.tap("queueDrawerClose");
+        e.daemon.stacks[e.docs] = QJsonArray{e.daemon.stacks[e.docs][0]};
+        e.daemon.changed(e.docs);
+        QTRY_VERIFY(!e.find("queueAllEntry:" + idx));
+    }
+
+    // Its button, in a repository that isn't the focused one: that queue is
+    // read again first, the action goes there, and only when it's still the
+    // one shown. An update over someone else's push is confirmed in the drawer.
+    void allRunsAPrsNextStepInItsOwnRepository_data() { allActsInTheItemsOwnRepository_data(); }
+    void allRunsAPrsNextStepInItsOwnRepository() {
+        QFETCH(int, width);
+        using M = ManyRepos;
+        Everywhere e;
+        e.threeRepos();
+        e.daemon.addPr(e.api, "qlog1", "Request log", 12, {{"pr", M::pr(12, "build", "CANCELLED")}});
+        e.config->setBool("queue", "all_repos", true);
+        e.open(width);
+        const QString log = e.api + ":qlog1", button = "queueAllAction:" + log;
+        QTRY_COMPARE(e.text(button), QString("Re-run CI"));
+        e.daemon.lists.clear();
+        e.tap(button);
+        QTRY_COMPARE(e.daemon.asked.size(), 1);
+        QVERIFY(e.daemon.lists.contains(e.api));
+        QCOMPARE(e.daemon.asked[0]["action"].toString(), QString("queue_rerun_ci"));
+        QCOMPARE(e.daemon.asked[0]["id"].toString(), QString("qlog1"));
+        QCOMPARE(e.daemon.asked[0]["cwd"].toString(), e.api);
+        QTRY_VERIFY(e.text(button).startsWith("Re-running CI") && !e.find(button)->isEnabled());
+        e.shot(QString("all-pr-rerunning-%1").arg(width));
+        if (e.daemon.waiting[0]) e.daemon.waiting[0]->reply({{"ok", false}, {"error", "GitHub refused: too old to re-run"}});
+        QTRY_COMPARE(e.text("queueAllProblem:" + log), QString("GitHub refused: too old to re-run"));
+        QTRY_COMPARE(e.text(button), QString("Re-run CI"));
+        e.settle();
+        e.shot(QString("all-pr-refused-%1").arg(width));
+
+        // It conflicts by now, which the list hasn't heard: nothing is done.
+        e.daemon.quiet = true;
+        QJsonObject clash = M::pr(12, "build", "SUCCESS");
+        clash["mergeable"] = "CONFLICTING";
+        e.daemon.say(e.api, "qlog1", {{"pr", clash}});
+        e.settle();
+        e.tap(button);
+        QTRY_VERIFY2(e.view()->property("notice").toString().contains("Conflict with main"), qPrintable(e.view()->property("notice").toString()));
+        QCOMPARE(e.daemon.asked.size(), 1);
+        e.daemon.quiet = false;
+
+        // Someone else pushed: the preview, then Update PR in the drawer.
+        e.daemon.say(e.api, "qlog1", {{"status", "outstanding"}, {"next_action", "push_to_pr"}, {"external_push", true}, {"pr", M::pr(12)}});
+        QTRY_COMPARE(e.text(button), QString("Preview update"));
+        e.settle();
+        e.tap(button);
+        QTRY_COMPARE(e.daemon.asked.size(), 2);
+        QCOMPARE(e.daemon.asked[1]["action"].toString(), QString("queue_stack_pr"));
+        QVERIFY(e.daemon.asked[1]["preview"].toBool());
+        QCOMPARE(e.daemon.asked[1]["cwd"].toString(), e.api);
+        QTRY_VERIFY(e.drawer());
+        e.daemon.ok(1, {{"remote_head", "beefcafe"}, {"commit", "f00dfeed"}, {"pr_branch", "queue/qlog1"}});
+        QTRY_VERIFY(e.find("queueDrawerPushAnyway"));
+        e.settle();
+        e.shot(QString("all-pr-confirm-%1").arg(width));
+        QCOMPARE(e.daemon.asked.size(), 2);
+        e.tap("queueDrawerPushAnyway");
+        QTRY_COMPARE(e.daemon.asked.size(), 3);
+        QVERIFY(!e.daemon.asked[2]["preview"].toBool());
+        QCOMPARE(e.daemon.asked[2]["expect_remote"].toString(), QString("beefcafe"));
+        QCOMPARE(e.daemon.asked[2]["cwd"].toString(), e.api);
     }
 
     // Nothing open anywhere: a line, and the ways to add work, which go to
