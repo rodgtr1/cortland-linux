@@ -54,7 +54,7 @@ the full planning interview below. Three steps:
    one to three of these, and none if nothing is open:
    - Start from main, or on top of unfinished q7k2m, which this needs?
    - Check each step yourself, have an agent sign off, or run it overnight?
-   - Workers and reviewer: <your suggestion>, OK?
+   - Worker: <your suggestion>, OK? (The reviewer is their default: don't suggest one.)
 
    Ask in plain text: no forms or tool pop-ups, so it reads the same in any agent.
    Nothing open: skip straight to step 3 and say what you assumed in a line.
@@ -104,11 +104,12 @@ proposed answer, so the person can reply "yes" or change only one:
      you review the whole stack once at the end.
    - *Overnight*: every phase is ready as soon as it's added, and each starts once the
      one before passes its checks. Start the runner and come back to it all.
-5. **Which models.** Recommend one for the work and one for the review, with the
-   trade-off: "Opus works and Neon reviews: a strong model for the work and a
-   different one reviewing catches more than a model reviewing itself. Sonnet is
-   cheaper and faster for small, mechanical phases." `cortland-ctl queue status`
-   shows the default worker.
+5. **Which model does the work.** Recommend one, with the trade-off: "Opus: a strong
+   model for this. Sonnet is cheaper and faster for small, mechanical phases."
+   `cortland-ctl queue status` shows the default worker. Leave the reviewer to their
+   default (another model than the worker): don't suggest one or write `review_by`
+   unless the person names one, as it replaces their default and can spend a plan's
+   credits they didn't mean to use.
 
 **A small request** (one clear change, nothing open) gets no interview: read the code,
 write one item, show it in a few lines and ask "Add it?". Ask about hands-off or models
@@ -163,7 +164,7 @@ cortland-ctl queue propose - <<'SPEC'
 ---
 title: Sort search results by updated_at
 worker: claude --model opus          # your suggestion; the person picks
-review_by: codex                     # likewise
+review_by: agy --model gemini-4-neon-medium -i  # Neon; leave out for their default
 ---
 When no sort is given, search results are sorted newest first by updated_at.
 Touch src/search/ only. Don't change the API's response shape.
@@ -178,7 +179,7 @@ Front matter a plan can carry:
 ---
 title: Sort search results by updated_at
 worker: claude --model sonnet   # who does it (suggested; the person picks in the preview)
-review_by: claude --model opus  # who reviews it once checks pass (suggested; default: another model)
+review_by: agy --model gemini-4-neon-medium -i  # only when the person named a reviewer: leave it out and they get their default
 after: [q7k2m]       # start on top of this unfinished item instead of main
 after_mode: checks   # start once what it's after passes its checks (default: once accepted)
                      # or merged: once the default branch has its accepted commit, starting from there

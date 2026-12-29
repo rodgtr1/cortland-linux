@@ -2719,7 +2719,11 @@ QString reviewerPart(const Item& it, const QString& checks, const QString& evide
                        "worker. A worker did it on branch %2, started from %3; this worktree is that branch.\n"
                        "Read the change itself: git diff %3...%2 (and git log %3..%2), and the code around it. "
                        "Judge it against the spec above and what it's done when. Don't go by the worker's report "
-                       "or its commit messages: check the work, with fresh eyes.\n")
+                       "or its commit messages: check the work, with fresh eyes.\n"
+                       "Ask what happens right after the changed step, and when it's quick with what's built, try the "
+                       "situation the person described, through to the end, not only the part that changed (leave no files "
+                       "or processes behind, and never touch the person's running Cortland). Say in your sign-off what "
+                       "you tried, or that you only read it: trying nothing is no reason for send_back or needs_you.\n")
                        .arg(it.id, branch, base);
     part += QStringLiteral("Checks: %1\n").arg(checks.trimmed().isEmpty() ? QStringLiteral("none ran") : checks.trimmed());
     if (!evidence.isEmpty())
@@ -4316,8 +4320,12 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             const QString checks = str(o, "checks");
             // The agent review, once checks passed: running, or its verdict.
             // Not yours yet: no decision until its verdict lands.
-            if (str(o, "agent_review") == QLatin1String("reviewing"))
-                return step.isEmpty() ? QStringLiteral("Agent reviewing\u2026") : step;
+            if (str(o, "agent_review") == QLatin1String("reviewing")) {
+                if (!step.isEmpty()) return step;  // a wait for a window too
+                if (!o.value(QStringLiteral("waits_for_window")).toBool()) return QStringLiteral("Agent reviewing\u2026");
+                return (checks == QLatin1String("none") ? QStringLiteral("No checks") : QStringLiteral("Checks passed")) +
+                       QStringLiteral(" · review waits for a window");
+            }
             // Its send back is the lead's to decide first (leadHas).
             if (!str(o, "lead_asked").isEmpty()) return step.isEmpty() ? QStringLiteral("With its lead") : step;
             // Paused at its time limit: Resume carries it on.

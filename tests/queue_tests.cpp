@@ -3539,6 +3539,15 @@ private slots:
         QVERIFY(part.startsWith(QStringLiteral("Review queue item q7k2m")));  // the fake reviewer reads the id from here
         QVERIFY(part.contains(QStringLiteral("git diff main...queue/q7k2m-x")));
         QVERIFY(part.contains(QStringLiteral("Don't go by the worker's report")));
+        // Beside judging it: try the situation, not only the change, and say so.
+        const qsizetype tries = part.indexOf(QStringLiteral("try the situation the person described, through to the end, not only the part that changed"));
+        QVERIFY(tries > part.indexOf(QStringLiteral("Judge it against the spec")));
+        QVERIFY(tries < part.indexOf(QStringLiteral("Checks: ")));
+        QVERIFY(part.contains(QStringLiteral("what happens right after the changed step")));
+        QVERIFY(part.contains(QStringLiteral("when it's quick with what's built")));
+        QVERIFY(part.contains(QStringLiteral("leave no files or processes behind, and never touch the person's running Cortland")));
+        QVERIFY(part.contains(QStringLiteral("Say in your sign-off what you tried, or that you only read it")));
+        QVERIFY(part.contains(QStringLiteral("trying nothing is no reason for send_back or needs_you")));
         QVERIFY(part.contains(QStringLiteral("checks passed (build, tests)")));
         QVERIFY(part.contains(QStringLiteral("Don't change anything")));
         for (const char* v : {"- accept:", "- follow_ups:", "- send_back:", "- needs_you:"}) QVERIFY2(part.contains(QLatin1String(v)), v);
@@ -4054,6 +4063,15 @@ private slots:
         QCOMPARE(view(item)["counts"].toObject()["reviewing"].toInt(), 1);
         QCOMPARE(status(item), QStringLiteral("Agent reviewing…"));
         QCOMPARE(station(item)["dot"].toString(), QStringLiteral("filled"));
+        // Its review waits for a window: said so, and still not yours.
+        {
+            QJsonObject waits = item;
+            waits["waits_for_window"] = true;
+            QCOMPARE(status(waits), QStringLiteral("Checks passed · review waits for a window"));
+            QVERIFY(view(waits)["needs"].toArray().isEmpty());
+            waits["checks"] = "none";
+            QCOMPARE(status(waits), QStringLiteral("No checks · review waits for a window"));
+        }
         // In a stack too: on its track, not in Needs you.
         {
             QJsonObject phase = item;
@@ -8464,6 +8482,32 @@ private slots:
         t.it.reviewStarted = Told::iso(21);
         QCOMPARE(t.lines(21.5).mid(1), (QStringList{"wait Waited for a checks slot 9m", "done Checks passed 2m",
                                                     "now Reviewer is looking at it"}));
+
+        // Its review waited for a window, 30 minutes: not the reviewer's time.
+        // Its checks' slot is still what they waited for.
+        Told v;
+        v.running(0);
+        v.report(10);
+        v.event(15, "checks_started");
+        v.reviewing(17);
+        v.event(17, "review_held");
+        v.it.state = State::Review;
+        v.it.reviewPending = Told::iso(17);
+        v.live.reviewWaitsForWindow = true;
+        QCOMPARE(v.lines(27).mid(1), (QStringList{"wait Waited for a checks slot 5m", "done Checks passed 2m",
+                                                  "now Waiting for a window to start its review in"}));
+        {
+            const QJsonObject item{{"id", "qtime"}, {"title", "T"}, {"state", "review"}, {"checks", "pass"},
+                                   {"agent_review", "reviewing"}, {"waits_for_window", true}, {"step", v.tell(27)["now"]}};
+            const QJsonObject view = panelView({item}, {}, Told::at(27).toMSecsSinceEpoch(), "claude");
+            QCOMPARE(view["loose"].toArray().at(0).toObject()["status"].toString(),
+                     QString("Waiting for a window to start its review in · 10m (27m in all)"));
+        }
+        v.live.reviewWaitsForWindow = false;
+        v.event(47, "review_started");
+        QCOMPARE(v.lines(50).mid(3), (QStringList{"wait Waited for a window to start its review in 30m", "now Reviewer is looking at it"}));
+        QCOMPARE(stepLine(v.tell(50)["now"].toObject(), Told::at(50).toMSecsSinceEpoch()),
+                 QString("The reviewer is looking at it · 3m (50m in all)"));
 
         // The worker's own checks: not its time either. Two at once count once.
         Told w;

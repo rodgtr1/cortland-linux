@@ -1055,14 +1055,17 @@ Rectangle {
     }
     // The agent review in a line (docs/queue.md, "The reviewer"):
     // "Checks passed · reviewed by agent (opus): approved", or while it runs,
-    // "Checks passed · agent reviewing…". Empty without one.
+    // "Checks passed · agent reviewing…", or before it can,
+    // "Checks passed · review waits for a window". Empty without one.
     function reviewLine(item) {
         if (!item) return ""
         const c = item.checks || ""
         const head = checksUnclear(item) ? item.checks_explain.headline
                    : c === "pass" ? qsTr("Checks passed") : c === "none" ? qsTr("No checks") : ""
         let tail = ""
-        if (item.agent_review === "reviewing")
+        if (item.agent_review === "reviewing" && item.waits_for_window)
+            tail = qsTr("review waits for a window")
+        else if (item.agent_review === "reviewing")
             tail = item.review_model ? qsTr("agent (%1) reviewing\u2026").arg(item.review_model) : qsTr("agent reviewing\u2026")
         else if (item.verdict_label)
             tail = item.review_model ? qsTr("reviewed by agent (%1): %2").arg(item.review_model).arg(item.verdict_label)

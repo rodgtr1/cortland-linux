@@ -1352,6 +1352,8 @@ void DaemonServer::handleSpawn(DaemonClient* client, const QByteArray& payload) 
     if (!session->paneId().isEmpty()) spawnedReply[QStringLiteral("paneId")] = session->paneId();
     if (session->isSandboxed()) spawnedReply[QStringLiteral("sandbox")] = true;
     client->sendJson(FrameType::Spawned, spawnedReply);
+    // A reviewer's pane that opened after its window went (after this reply).
+    if (queueStrayReviewer(*session)) QTimer::singleShot(0, this, [this] { queueCloseStrayReviewers(); });
 
     // Tell the other attached windows (Step 4b); the spawning window already
     // has the pane, and a lone window gets nothing new.

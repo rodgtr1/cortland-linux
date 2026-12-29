@@ -600,6 +600,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         // Checking items waiting for their heavy-check permit, and why.
         const QHash<QString, QString> checkWaits = gateWaitReasons(root);
         const QStringList windowWaits = m_queues.value(root).windowWaiting.keys();
+        const QSet<QString> reviewWaits = m_queues.value(root).reviewWaiting;
         // Its workers' own checks waiting for a slot, since when; and the
         // queue's tasks as they are now, for the timelines.
         QHash<QString, qint64> ownWaits;
@@ -612,7 +613,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             if (!t->queueItem.isEmpty()) tasks.insert(t.key(), *t);
         inBackground(
             this,
-            [root, qdir, wantState, wantStack, id, show, refresh, cache, checkWaits, windowWaits, ownWaits, doing, tasks]() -> QJsonObject {
+            [root, qdir, wantState, wantStack, id, show, refresh, cache, checkWaits, windowWaits, reviewWaits, ownWaits, doing,
+             tasks]() -> QJsonObject {
                 QStringList errors;
                 const QList<queue::Item> items = queue::loadItems(qdir, &errors);
                 const QString def = defaultBranch(root);
@@ -648,7 +650,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                             ? checkWaits.value(it.id)
                                             : held.value(it.id);
                     if (!why.isEmpty()) o[QStringLiteral("waiting")] = why;
-                    if (it.state == queue::State::Checking && windowWaits.contains(it.id))
+                    if ((it.state == queue::State::Checking && windowWaits.contains(it.id)) ||
+                        (queue::reviewing(it) && reviewWaits.contains(it.id)))
                         o[QStringLiteral("waits_for_window")] = true;
                     if (it.state == queue::State::Ready && !held.contains(it.id)) o[QStringLiteral("startable")] = true;
                     // Move to draft, as far as the item says; cortlandd adds
@@ -661,6 +664,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     queue::TimelineLive live;
                     live.waitsForWindow = it.state == queue::State::Checking && windowWaits.contains(it.id);
                     live.waitsForSlot = it.state == queue::State::Checking && checkWaits.contains(it.id) && !live.waitsForWindow;
+                    live.reviewWaitsForWindow = queue::reviewing(it) && reviewWaits.contains(it.id);
                     if (it.state == queue::State::Running) {
                         live.ownWaitMs = ownWaits.value(it.id);
                         live.doing = doing.value(it.id);
@@ -1739,6 +1743,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     // apply to work you approved). Stop the reviewer first (queue_decide).
     auto underReview = [&]() -> QString {
         if (!queue::reviewing(it)) return {};
+        if (m_queues[root].reviewWaiting.contains(it.id))
+            return QStringLiteral("%1's review waits for a Cortland window: open one for its verdict, or decide without "
+                                  "the reviewer first (Decide without the reviewer, or cortland-ctl queue decide %1)")
+                .arg(it.id);
         return QStringLiteral("The agent is still reviewing %1: wait for its verdict, or stop the reviewer first "
                               "(Decide without the reviewer, or cortland-ctl queue decide %1)")
             .arg(it.id);

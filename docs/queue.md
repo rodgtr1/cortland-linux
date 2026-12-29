@@ -143,8 +143,9 @@ discussion already answered most of the planning questions:
    few phases;
 2. it asks only what the discussion didn't settle, usually one to three
    quick questions, each with its proposed answer (start from main or on top
-   of q…? check each step, agent signs off, or overnight? these workers and
-   reviewer, OK?), none if nothing is open;
+   of q…? check each step, agent signs off, or overnight? this worker,
+   OK?), none if nothing is open. It leaves the reviewer to the person's
+   default unless they name one;
 3. it runs `queue propose` and points the person at the preview in the
    queue panel, where they choose workers, reviewer and how hands-off, then
    Add.
@@ -1487,6 +1488,15 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   closes with its last worker. If you close the tab, the next worker opens a
   new one. With no window attached, nothing starts and `queue status` says
   why (headless workers can come later).
+- **With no window open,** what needs a pane waits for a window and goes on by
+  itself, once, when one opens. The rest doesn't need one:
+
+  | Waits for a window | Doesn't |
+  |---|---|
+  | starting the next item's worker | a worker already at work, and its report |
+  | resuming a worker that's gone | a report's checks, and a failure sent back to its worker |
+  | the checks of a worker whose program has ended | a reviewer already at work, its verdict and what follows from it |
+  | starting an item's reviewer, or replacing one that's gone | what you decide with `cortland-ctl queue` (accept, decide, drop, retry, or send back to a worker still open) |
 - **Worker:** the item's `worker:` command, else `[queue] worker` (default
   `claude`), started with `task_spawn` and Cortland's brief. The task's
   request is the spec verbatim plus a handoff note per dependency (its id,
@@ -1714,7 +1724,12 @@ below the item's worker in the queue's tab, sandboxed like it and in the
 same worktree. Its brief is the spec (the task's request) and what it's done
 when, the base and branch, the checks' result, and how to give a verdict. It
 reads `git diff <base>...<branch>` and the code, not the worker's report, and
-mustn't change anything. From the moment its checks pass (while its
+mustn't change anything. It asks what happens right after the changed step
+and, when that's quick with what's built, tries the situation you described
+through to the end, not only the part that changed. That leaves no files or
+processes behind and never touches your running Cortland. Its sign-off says
+what it tried, or that it only read the change; trying nothing isn't a reason
+for `send_back` or `needs_you`. From the moment its checks pass (while its
 reviewer is still starting, too: `review_pending`) until its verdict, the
 item stays in `review` but isn't yours yet: it's off Needs you, its station says "The reviewer is looking at it"
 with no Accept or Send back, and `queue accept` / `queue send-back` are
@@ -1728,6 +1743,20 @@ decide <id>`) stops the reviewer first (its pane closes; the task file says
 "stopped by you"), and then the item is yours. A reviewer whose pane was
 still opening closes as soon as it opens. With `review: off`, or when the
 reviewer can't start, the item is yours as soon as its checks pass.
+
+**With no window open** nothing can show the reviewer's pane, so the review
+waits: "Waiting for a window to start its review in", still under review and
+not yours (no Needs you, notification or verdict), across a `cortlandd`
+restart or upgrade too. It starts by itself, once, when a window opens (once
+the window has its worker's pane back, or after 10 seconds). A window that
+closes while the reviewer's pane is opening counts as no window: the same
+review waits, or starts in another window that's open. If that pane opened
+all the same, even later, its reviewer is stopped. Decide without the
+reviewer works while it waits; so do Drop and Retry, and none of them leaves
+a reviewer to start later. Send back is refused until you decide without the
+reviewer, as during any review. An item whose review was skipped for want of
+a window before this ("The reviewer couldn't start: No window attached")
+stays yours.
 
 - **Who reviews:** the item's `review_by:` (or the stack plan's, as for
   `worker:`), else `[queue] reviewer`, else a reviewer at least as capable
@@ -2516,7 +2545,7 @@ can see where the time went and why it went round again:
   and their verdict, questions and who answered, retries, restarts and stops,
   and accepted. A wait (for a checks slot, a window, the lead, you, or the item
   it's after) is a step of its own from a minute on, and isn't counted in the
-  worker's or the checks' time. The wait of the worker's own checks for a slot
+  worker's, the checks' or the review's time. The wait of the worker's own checks for a slot
   comes before the turn it was in.
 - **Why it went back** is the first sentence of the feedback, at most two lines.
   A reviewer's brief asks for one that says what's wrong plainly, for someone

@@ -33,7 +33,8 @@ QJsonObject timelineMark(const Item& it);
 // createItem call it). Nothing for a draft that never was anything else.
 void noteTimeline(const QString& dir, const Item& it);
 // Adds something that happened within a step: {event: "checks_started"} (they
-// got their slot), "checks_held" (no window to run them in), "waited"
+// got their slot), "checks_held" (no window to run them in), "review_held"
+// (no window to show its reviewer), "review_started" (it has one), "waited"
 // (its worker's own checks waited for a slot, from `from` to `at`), or
 // "tests" (its worker ran tests itself, from `from` to `at`; `unknown`: until
 // when can't be told).
@@ -59,6 +60,7 @@ TimelineRecords timelineRecords(const QString& dir, const Item& it, const QList<
 struct TimelineLive {
     bool waitsForSlot = false;    // its checks wait for a checks slot
     bool waitsForWindow = false;  // … or for a window
+    bool reviewWaitsForWindow = false;  // its review waits for a window to show its reviewer
     QJsonObject doing;            // what its worker is doing: {text, since} (agentactivity.h)
     qint64 ownWaitMs = 0;         // since when its worker's own checks wait for one; 0: they don't
 };

@@ -2073,7 +2073,9 @@ Rectangle {
                         onClicked: (drawer.agentReviewing ? reviewMenu : leadMenu).popup(reviewMore, 0, reviewMore.height)
                         ToolTip.visible: hovered
                         ToolTip.delay: 600
-                        ToolTip.text: drawer.agentReviewing ? qsTr("The agent is reviewing it: its verdict comes first")
+                        ToolTip.text: drawer.agentReviewing && drawer.it.waits_for_window
+                                      ? qsTr("Its review starts once a Cortland window is open")
+                                      : drawer.agentReviewing ? qsTr("The agent is reviewing it: its verdict comes first")
                                                             : qsTr("More") }
                     QueueButton { qv: drawer.v; shown: !drawer.readOnly && (drawer.state_ === "review" || drawer.state_ === "done"); text: qsTr("Add fix")
                         onClicked: drawer.v.addFix(drawer.it) }

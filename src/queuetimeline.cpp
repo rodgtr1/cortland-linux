@@ -647,6 +647,9 @@ private:
     qint64 ownTests(qint64 from, qint64 to) const;
     using Spans = QList<std::pair<qint64, qint64>>;
     Spans spansOf(const char* event, qint64 from, qint64 to) const;
+    // Its review waiting for a window, within it: from each time it was held
+    // until its reviewer started, or `to`.
+    Spans reviewWaits(qint64 from, qint64 to) const;
     static qint64 lengthOf(Spans spans);  // two at once count once
     void upcoming();
     QJsonArray folded() const;
@@ -674,6 +677,24 @@ Builder::Spans Builder::spansOf(const char* event, qint64 from, qint64 to) const
             const qint64 a = qMax(from, msOf(str(e, "from"))), b = qMin(to, msOf(str(e, "at")));
             if (b > a) spans << std::pair(a, b);
         }
+    return spans;
+}
+
+Builder::Spans Builder::reviewWaits(qint64 from, qint64 to) const {
+    Spans spans;
+    if (!from || !to) return spans;
+    qint64 held = 0;
+    for (const QJsonObject& e : m_r.journal) {
+        const qint64 at = msOf(str(e, "at"));
+        if (at < from || at > to) continue;
+        if (str(e, "event") == QLatin1String("review_held")) {
+            if (!held) held = at;
+        } else if (held && str(e, "event") == QLatin1String("review_started")) {
+            spans << std::pair(held, at);
+            held = 0;
+        }
+    }
+    if (held) spans << std::pair(held, to);
     return spans;
 }
 
@@ -861,12 +882,22 @@ void Builder::agent(qsizetype i) {
     const Mark& m = m_marks[i];
     const Mark* n = next(i);
     m_verdictText.clear();
+    // Waiting for a window to show its reviewer isn't the review's time.
+    const Spans waits = reviewWaits(m.from, n ? m.to : m_now);
+    const QString waitText = QStringLiteral("for a window to start its review in");
+    if (!n && m_live.reviewWaitsForWindow) {
+        current(QStringLiteral("Waiting ") + waitText, QStringLiteral("Waiting ") + waitText,
+                waits.isEmpty() ? m.from : waits.constLast().first);
+        return;
+    }
+    const qint64 waited = lengthOf(waits), less = waited >= kMinute ? waited : 0;
+    if (less) add("wait", QStringLiteral("Waited ") + waitText, waits.constFirst().first, waits.constFirst().first + waited);
     if (!n) {
-        current(QStringLiteral("The reviewer is looking at it"), QStringLiteral("Reviewer is looking at it"), m.from);
+        current(QStringLiteral("The reviewer is looking at it"), QStringLiteral("Reviewer is looking at it"), m.from, less);
         return;
     }
     if (n->phase == Phase::Agent) {
-        add("failed", QStringLiteral("Its reviewer stopped, and another started"), m.from, m.to);
+        add("failed", QStringLiteral("Its reviewer stopped, and another started"), m.from, m.to, less);
         return;
     }
     // Its verdict: the task's log has it for every run, reviews.json for this one.
@@ -893,20 +924,20 @@ void Builder::agent(qsizetype i) {
             }
     }
     if (verdict == QLatin1String("send_back")) {
-        Step& s = add("failed", QStringLiteral("Reviewer sent it back"), m.from, m.to);
+        Step& s = add("failed", QStringLiteral("Reviewer sent it back"), m.from, m.to, less);
         say(s, text);
     } else if (verdict == QLatin1String("accept") || verdict == QLatin1String("follow_ups")) {
         Step& s = add("done", verdict == QLatin1String("accept") ? QStringLiteral("Reviewer approved it")
                                                                  : QStringLiteral("Reviewer approved it, with follow-ups"),
-                      m.from, m.to);
+                      m.from, m.to, less);
         if (!text.isEmpty()) s.o[QStringLiteral("body")] = text;
     } else if (verdict == QLatin1String("needs_you")) {
-        Step& s = add("done", QStringLiteral("Reviewer left it to you"), m.from, m.to);
+        Step& s = add("done", QStringLiteral("Reviewer left it to you"), m.from, m.to, less);
         say(s, text);
     } else if (n->phase == Phase::Running) {
-        add("failed", QStringLiteral("Reviewer sent it back"), m.from, m.to);
+        add("failed", QStringLiteral("Reviewer sent it back"), m.from, m.to, less);
     } else {
-        add("failed", QStringLiteral("Review ended without a verdict"), m.from, m.to);
+        add("failed", QStringLiteral("Review ended without a verdict"), m.from, m.to, less);
     }
     m_verdictText = text;
     if (n->phase == Phase::Running) {

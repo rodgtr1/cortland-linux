@@ -3295,7 +3295,10 @@ pane closed and its worker marked `stopped` once it opens). The item counts
 as reviewing (`agent_review: "reviewing"`, refusals and all) from the moment
 its checks pass: `review_pending` is saved with the review state and cleared
 when the reviewer spawns (`review_started`), or when it can't start (then
-it's the person's). `queue_decide` clears `review_pending`,
+it's the person's). With no window attached to show the reviewer's pane, or
+when the window goes before the pane is open, it stays pending, with
+`waits_for_window: true` in `queue_list` and `queue_show`, and the reviewer
+starts once a window attaches. `queue_decide` clears `review_pending`,
 `review_started`, `reviewer` and `review_model`. A verdict counts only for
 the review it was given in (the same `review_started` and `review_round`
 once its worktree snapshot is done). The first queue action for a repository
