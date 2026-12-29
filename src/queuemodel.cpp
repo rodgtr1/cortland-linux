@@ -585,3 +585,75 @@ void QueueModel::send(const QJsonObject& request, QObject* context, std::functio
     timeout->start(g_replyTimeoutMs);
     sock->connectToServer(g_socketPath);
 }
+
+QueueOverview::QueueOverview(QObject* parent) : QObject(parent) {
+    m_debounce.setSingleShot(true);
+    m_debounce.setInterval(120);
+    connect(&m_debounce, &QTimer::timeout, this, &QueueOverview::refresh);
+    m_clock.setInterval(30000);
+    connect(&m_clock, &QTimer::timeout, this, &QueueOverview::show);
+    connect(QueueEvents::instance(), &QueueEvents::changed, this, [this] {
+        m_dirty = true;
+        // Not started over: a stream of changes would put it off for good.
+        if (m_active && !m_debounce.isActive()) m_debounce.start();
+    });
+}
+
+QueueOverview::~QueueOverview() {
+    // As ~QueueModel: no answer into what's left of this.
+    for (QLocalSocket* sock : findChildren<QLocalSocket*>(Qt::FindDirectChildrenOnly)) {
+        sock->disconnect();
+        delete sock;
+    }
+}
+
+void QueueOverview::setActive(bool on) {
+    if (on == m_active) return;
+    m_active = on;
+    emit activeChanged();
+    if (!m_active) return m_clock.stop();
+    m_clock.start();
+    show();  // the times, as they are by now
+    if (m_dirty) refresh();
+}
+
+void QueueOverview::setHeld(bool on) {
+    if (on == m_held) return;
+    m_held = on;
+    emit heldChanged();
+    // Not now: the release that ends the press is still being delivered.
+    if (!on) QTimer::singleShot(0, this, &QueueOverview::show);
+}
+
+void QueueOverview::refresh() {
+    if (!m_active || m_asking) return;  // asked again once it's answered, or shown
+    m_dirty = false;
+    m_asking = true;
+    QueueModel::send({{QStringLiteral("action"), QStringLiteral("queue_overview")}}, this, [this](const QJsonObject& r) {
+        m_asking = false;
+        if (r.value(QStringLiteral("ok")).toBool()) {
+            m_answer = r.value(QStringLiteral("result")).toObject();
+            m_failed.clear();
+            m_answered = true;
+        } else {
+            m_failed = r.value(QStringLiteral("error")).toString();
+            if (m_failed.isEmpty()) m_failed = tr("Cortland's daemon didn't answer.");
+        }
+        show();
+        if (m_dirty && m_active) m_debounce.start();
+    });
+}
+
+void QueueOverview::show() {
+    if (m_held) return;
+    const QVariantList repos = queue::overviewList(m_answer, QDateTime::currentMSecsSinceEpoch()).toVariantList();
+    const int needs = m_answer.value(QStringLiteral("needs_you")).toInt();
+    const bool other = repos != m_repos;
+    const bool more = needs != m_needsYou || m_error != m_failed || m_loaded != m_answered;
+    m_repos = repos;
+    m_needsYou = needs;
+    m_error = m_failed;
+    m_loaded = m_answered;
+    if (other) emit reposChanged();
+    if (more) emit changed();
+}

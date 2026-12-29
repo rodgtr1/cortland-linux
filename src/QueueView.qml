@@ -37,6 +37,12 @@ Rectangle {
     // Keeps model.attention (the rail's Queue badge) live while not shown:
     // a light queue_list on each change, no view.
     property bool counting: false
+    // Over the All list (QueuePanel.qml): only the drawer, the review box and
+    // what an action said show; the list under it is seen and clicked.
+    property bool bare: false
+    // The QueuePanel whose switch goes in the wide header (the sidebar has it
+    // in its title row).
+    property var host: null
     readonly property bool narrow: width < 620
     property alias model: qm
     readonly property alias drawerItem: drawer  // scripts and screenshots
@@ -58,7 +64,7 @@ Rectangle {
         if (on) activated()
     }
 
-    color: narrow ? appTheme.mantle : appTheme.background
+    color: bare ? "transparent" : narrow ? appTheme.mantle : appTheme.background
     clip: true
 
     QueueModel {
@@ -310,7 +316,51 @@ Rectangle {
         notice = ""
         loadDetail()
     }
-    function closeDrawer() { rowTimer.stop(); selected = ""; detail = ({}); notice = ""; reviewing = false; pastSelected = false }
+    // --- from the All list ------------------------------------------------------------------------
+    // Opens the item (or accepted unit) `id` as its card here would: `how` is
+    // "answer" (the drawer's box), "review" (the review box) or "" (the
+    // drawer). This queue may not have been read yet, or not lately: then it's
+    // asked first. An item that's gone by then is said to be.
+    property var opening: null
+    function openFor(id, how) {
+        const want = { id: id, how: how }
+        opening = want
+        if (qm.loaded && openNow(want, false)) return
+        qm.whenCurrent(ok => {
+            if (opening !== want || openNow(want, true)) return
+            opening = null
+            say(ok ? qsTr("That isn't open any more.") : qm.error || qsTr("Couldn't read this queue."), true)
+        })
+    }
+    // `current`: the list is as it is now, so an item in another state than
+    // the All list had it in opens as it is.
+    function openNow(want, current) {
+        const card = needs.find(n => n.id === want.id && (n.role === "stack_ready" || n.role === "stack_held"))
+        const item = itemById(want.id)
+        if (!card && !item) return false
+        if (!current && !card && ((want.how === "answer" && item.state !== "blocked") || (want.how === "review" && item.state !== "review")))
+            return false
+        opening = null
+        if (card) openCard(card)
+        else if (want.how === "answer" && item.state === "blocked") answerCard(want.id, null, null)
+        else if (want.how === "review" && item.state === "review") openReview(want.id, false)
+        else select(want.id)
+        return true
+    }
+    // A review card opens the review box; ready/held cards open the drawer on
+    // their latest phase (or loose item); the rest open the drawer directly.
+    function openCard(n) {
+        if (n.role === "stack_ready" || n.role === "stack_held") {
+            const phases = (n.ready && n.ready.phases) || []
+            const targetId = phases.length > 0 ? phases[phases.length - 1].id : (n.loose ? n.id : "")
+            if (targetId) select(targetId)
+        } else if (n.role === "review" && n.kind !== "Unsent") openReview(n.id)
+        else select(n.id)
+    }
+    // Something here isn't done yet (a push, a Mark ready): what comes of it
+    // is said here.
+    readonly property bool working: Object.keys(prWork).length > 0 || Object.keys(readying).length > 0
+    function closeDrawer() { opening = null; rowTimer.stop(); selected = ""; detail = ({}); notice = ""; reviewing = false; pastSelected = false }
     // A review card: the compact review box, its feedback box focused with
     // `feedback`. Full details (fullDetails) opens the drawer on it.
     function openReview(id, feedback) {
@@ -713,8 +763,11 @@ Rectangle {
     }
     function acceptAndStartNext(id, then) {
         const next = nextDraftAfter(id)
+        // The next phase is in this item's queue, whichever is shown by the
+        // time the accept is answered (the focused pane changed, say).
+        const root = qm.root
         accept(id, (res) => {
-            if (next) act("queue_ready", next.id, {}, () => { if (then) then(res) })
+            if (next) act("queue_ready", next.id, root ? { cwd: root } : {}, () => { if (then) then(res) })
             else if (then) then(res)
         })
     }
@@ -1208,8 +1261,10 @@ Rectangle {
         return ""
     }
 
-    function addItem() {
-        qm.request({ action: "queue_template" }, (ok, res) => {
+    // `directory`: the repository to add to, when this queue isn't on screen
+    // (what it last showed can be another's).
+    function addItem(directory) {
+        qm.request(Object.assign({ action: "queue_template" }, directory ? { cwd: directory } : {}), (ok, res) => {
             if (ok) view.openFile(res.file)
             else view.say(String(res), true)
         })
@@ -1283,7 +1338,10 @@ Rectangle {
         qm.reorder(ids, (ok, res) => { if (!ok) view.say(String(res), true) })
     }
 
-    Keys.onEscapePressed: if (drawerOpen || reviewOpen) closeDrawer()
+    Keys.onEscapePressed: (event) => {
+        if (drawerOpen || reviewOpen) closeDrawer()
+        else event.accepted = false
+    }
 
     // --- pieces ------------------------------------------------------------------------------------
     // The header's runner button and its count (QueueView's header): "Start
@@ -1755,6 +1813,7 @@ Rectangle {
 
     Flickable {
         id: mainFlick
+        visible: !view.bare
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         anchors.left: parent.left
@@ -1796,6 +1855,11 @@ Rectangle {
                         font.pixelSize: view.px(22)
                         font.weight: Font.DemiBold
                         font.letterSpacing: -0.2
+                    }
+                    QueueScope {
+                        visible: !!view.host && view.host.hasScope
+                        panel: view.host
+                        anchors.verticalCenter: headTitle.verticalCenter
                     }
                     Text {
                         visible: qm.repoName.length > 0
@@ -2068,19 +2132,7 @@ Rectangle {
                                 return a && a.reply && !(drafted && drafted.text) ? a : null
                             }
                             readonly property bool recheckable: n.role === "review" && !unsent && view.needsRecheck(n)
-                            // A review card opens the review box; ready/held cards
-                            // open the drawer on their latest phase (or loose item);
-                            // the rest open the drawer directly.
-                            function open() {
-                                if (n.role === "stack_ready" || n.role === "stack_held") {
-                                    const phases = (n.ready && n.ready.phases) || []
-                                    const targetId = phases.length > 0 ? phases[phases.length - 1].id : (n.loose ? n.id : "")
-                                    if (targetId) view.select(targetId)
-                                    return
-                                }
-                                if (n.role === "review" && !unsent) view.openReview(n.id)
-                                else view.select(n.id)
-                            }
+                            function open() { view.openCard(n) }
                             objectName: "queueNeedsCard:" + n.id
                             // Its PR is open with everything accepted: the PR, one line
                             // on how it does, and what to do. The rest is the drawer's.
@@ -3441,7 +3493,7 @@ Rectangle {
     Item {
         id: emptyState
         objectName: "queueEmptyState"
-        visible: view.empty
+        visible: view.empty && !view.bare
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
@@ -4136,7 +4188,8 @@ Rectangle {
     // tap puts it away.
     Rectangle {
         objectName: "queueNoticeFloat"
-        visible: notesCol.showNotice && mainFlick.contentY > mainCol.y + notesCol.y + noticeLine.y
+        visible: view.bare ? view.notice.length > 0 && !view.drawerOpen && !view.reviewOpen
+                           : notesCol.showNotice && mainFlick.contentY > mainCol.y + notesCol.y + noticeLine.y
         x: mainCol.x
         width: mainCol.width
         height: floatText.implicitHeight + 2 * view.px(11)

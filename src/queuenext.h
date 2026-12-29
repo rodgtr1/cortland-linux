@@ -87,4 +87,13 @@ QString stepHeadline(const QJsonObject& now, qint64 nowMs);
 // needs the person and what's at work, one entry per line or two.
 QString overviewText(const QJsonObject& overview, qint64 nowMs);
 
+// queue_overview's answer as the queue panel's All list (docs/queue.md, "This
+// repo and All"): [{root, label, entries, idle?}], in its order. An entry is
+// {id, title, status, role (needs | blocked | running), action? ("answer" |
+// "review" | "plan"), count? ("2 of 5"), stack?: its title}; a stack is one, at
+// the phase that needs the person, else the one at work. `id` is the item's,
+// or the unit's of accepted work, or the plan's. `idle`: "3 waiting · 1 draft",
+// the items no entry stands for.
+QJsonArray overviewList(const QJsonObject& overview, qint64 nowMs);
+
 }  // namespace queue

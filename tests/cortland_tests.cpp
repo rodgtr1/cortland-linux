@@ -518,6 +518,7 @@ struct MainWindowRig {
             qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
             qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
             qmlRegisterType<FakeQueueModel>("Cortland", 1, 0, "QueueModel");
+            qmlRegisterType<QueueOverview>("Cortland", 1, 0, "QueueOverview");
             qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
             qmlRegisterType<EditorDocument>("Cortland", 1, 0, "EditorDocument");
             qmlRegisterType<LineGutter>("Cortland", 1, 0, "LineGutter");
@@ -540,7 +541,7 @@ struct MainWindowRig {
               "  signal activated(string paneId); signal openFile(string path, int line, string term)\n"
               "  signal openTerminal(string directory)\n"
               "  signal showChanges(string root, string sourceKind, string defaultBranch, string path)\n"
-              "  signal openQueue(string root); signal queueOpenDiff(string worktree, string base)\n"
+              "  signal openQueue(string root, string repo); signal queueOpenDiff(string worktree, string base)\n"
               "  signal queueOpenAgent(string directory, var argv, string title)\n"
               "  signal queueOpenWorkers(string title, var paneIds, var done)\n"
               "  function focusPanel() { forceActiveFocus() } }\n");
@@ -987,6 +988,7 @@ struct QueueHarness {
     explicit QueueHarness(int width, bool inPane = false) {
         static const bool registered = [] {
             qmlRegisterType<FakeQueueModel>("Cortland", 1, 0, "QueueModel");
+            qmlRegisterType<QueueOverview>("Cortland", 1, 0, "QueueOverview");
             qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
             return true;
         }();
@@ -20152,6 +20154,33 @@ private slots:
         QVERIFY(model.advice().isEmpty());
     }
 
+    // Full width with All on: one queue pane whatever repository it's asked
+    // for, showing the list, a repository's whole queue, or an item over the
+    // list; with This repo, a pane for each repository as before.
+    void queueFullWidthWithAllOn() {
+        MainWindowRig w;
+        QVERIFY(w.window);
+        const int tabs = w.tabs();
+        QVERIFY(w.config->setBool("queue", "all_repos", true));
+        w.eval("win.openQueue('')");
+        QTRY_COMPARE(w.tabs(), tabs + 1);
+        QTRY_VERIFY(w.eval("!!win.currentGrid.activeView && win.currentGrid.activeView.isQueuePane === true").toBool());
+        QCOMPARE(w.eval("win.currentGrid.activeView.paneTitle").toString(), QString("Queue panel · All"));
+        w.eval("win.openQueue('/tmp/one', '/tmp/two')");
+        QCOMPARE(w.tabs(), tabs + 1);
+        QCOMPARE(w.eval("win.currentGrid.activeView.panel.repo").toString(), QString("/tmp/two"));
+        QCOMPARE(w.eval("win.currentGrid.activeView.paneTitle").toString(), QString("Queue panel · two"));
+        w.eval("win.openQueueItem('/tmp/three', 'q2')");
+        QCOMPARE(w.tabs(), tabs + 1);
+        QCOMPARE(w.eval("win.currentGrid.activeView.panel.repo").toString(), QString());
+        QCOMPARE(w.eval("win.currentGrid.activeView.panel.over").toString(), QString("/tmp/three"));
+        QCOMPARE(w.eval("win.currentGrid.activeView.view.directory").toString(), QString("/tmp/three"));
+        QVERIFY(w.config->setBool("queue", "all_repos", false));
+        w.eval("win.openQueue('/tmp/one')");
+        QTRY_COMPARE(w.tabs(), tabs + 2);
+        QCOMPARE(w.eval("win.currentGrid.activeView.view.directory").toString(), QString("/tmp/one"));
+    }
+
     // The window's wiring, as Main.qml has it: the rail's Queue badge shows
     // what the sidebar's queue model counts while Files is the panel open
     // (the model counting, not active), and Ctrl+Shift+Q toggles the Queue
@@ -22329,8 +22358,9 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(&h.window));
         h.setView(stackedQueueView());
         FakeQueueModel::s_requestOk = true;
+        // The second names the first's repository: another may be shown by then.
         const QVariantList want{QVariantMap{{"action", "queue_accept"}, {"id", "q2"}},
-                                QVariantMap{{"action", "queue_ready"}, {"id", "q3"}}};
+                                QVariantMap{{"action", "queue_ready"}, {"id", "q3"}, {"cwd", "/tmp/fake-queue-repo"}}};
         QTRY_VERIFY(h.find("queueNeedsCard:q2"));
         QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q2"), Q_ARG(QVariant, false));
         QTRY_VERIFY(h.view->property("reviewOpen").toBool());

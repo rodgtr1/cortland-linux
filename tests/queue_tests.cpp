@@ -8885,6 +8885,66 @@ private slots:
         QCOMPARE(overviewText({}, now), QString("Nothing is open in any repository's queue.\n"));
     }
 
+    // The panel's All list: a stack is one entry, at what needs you first, and
+    // what isn't moving and no entry stands for is counted.
+    void overviewListHasAnEntryPerPieceOfWork() {
+        const qint64 now = QDateTime::fromString("2026-12-28T12:00:00Z", Qt::ISODate).toMSecsSinceEpoch();
+        auto item = [](const QString& id, const QString& state, QJsonObject more = {}) {
+            more["id"] = id;
+            more["title"] = "T " + id;
+            more["state"] = state;
+            return more;
+        };
+        auto phase = [](int n) {
+            return QJsonObject{{"stack", QJsonObject{{"id", "sone1"}, {"title", "Accounts"}}},
+                               {"phase", QJsonObject{{"number", n}, {"total", 5}}}};
+        };
+        auto with = [](QJsonObject o, const QString& k, const QJsonValue& v) { o[k] = v; return o; };
+        const QJsonObject tests{{"text", "Running tests"}, {"since", "2026-12-28T10:44:00Z"}, {"round", 1}};
+        const QJsonObject third{{"text", "Fixing what the reviewer found"}, {"since", "2026-12-28T11:44:00Z"}, {"round", 3}};
+        const QJsonObject question{{"kind", "question"}, {"text", "Which?"}};
+        QJsonObject repo{{"root", "/w/web"}, {"label", "web"}};
+        auto list = [&](const QJsonArray& items) {
+            repo["items"] = items;
+            return overviewList({{"repos", QJsonArray{repo}}}, now)[0].toObject();
+        };
+        auto ids = [](const QJsonObject& r) {
+            QStringList out;
+            for (const QJsonValue& e : r["entries"].toArray()) out << e["id"].toString();
+            return out;
+        };
+        QJsonObject r = list({item("qrun1", "running", {{"step", tests}}), item("qrun2", "running", {{"step", third}}),
+                              item("qdra1", "draft"), item("qrea1", "ready"), item("qrea2", "ready"), item("qled1", "blocked")});
+        QCOMPARE(ids(r), (QStringList{"qrun1", "qrun2", "qled1"}));
+        QCOMPARE(r["idle"].toString(), QString("2 waiting · 1 draft"));
+        QCOMPARE(r["entries"][0]["status"].toString(), QString("Running tests · 1h 16m"));
+        QCOMPARE(r["entries"][1]["status"].toString(), QString("Fixing what the reviewer found · round 3"));
+        QCOMPARE(r["entries"][2]["status"].toString(), QString("With its lead"));
+        for (const QJsonValue& e : r["entries"].toArray()) QVERIFY(!e.toObject().contains("action"));
+        // A stack: phase 2 runs, a fix of phase 1 asks you.
+        r = list({item("qpha2", "running", with(phase(2), "step", tests)), item("qfix1", "blocked", with(phase(1), "needs", question)),
+                  item("qpha3", "draft", phase(3)), item("qpha4", "ready", phase(4))});
+        QCOMPARE(ids(r), QStringList{"qfix1"});
+        QCOMPARE(r["entries"][0]["count"].toString(), QString("1 of 5"));
+        QCOMPARE(r["entries"][0]["stack"].toString(), QString("Accounts"));
+        QCOMPARE(r["entries"][0]["status"].toString(), QString("Needs your answer"));
+        QCOMPARE(r["entries"][0]["action"].toString(), QString("answer"));
+        QVERIFY(!r.contains("idle"));  // its entry stands for the rest
+        // None of it moves: its phases are counted.
+        r = list({item("qpha3", "draft", phase(3)), item("qpha4", "draft", phase(4))});
+        QVERIFY(ids(r).isEmpty());
+        QCOMPARE(r["idle"].toString(), QString("2 drafts"));
+        // A review, a changed base, accepted work and a plan: Review, each.
+        repo["ready"] = QJsonArray{QJsonObject{{"id", "sdon1"}, {"title", "Done"}, {"text", "x"}}};
+        repo["proposals"] = QJsonArray{QJsonObject{{"id", "p1"}, {"title", "A plan"}}};
+        r = list({item("qrev1", "review", {{"needs", QJsonObject{{"kind", "review"}}}}),
+                  item("qsta1", "stale", {{"needs", QJsonObject{{"kind", "stale"}}}})});
+        QCOMPARE(ids(r), (QStringList{"p1", "sdon1", "qrev1", "qsta1"}));
+        QCOMPARE(r["entries"][0]["action"].toString(), QString("plan"));
+        for (int i : {1, 2, 3}) QCOMPARE(r["entries"][i]["action"].toString(), QString("review"));
+        QVERIFY(overviewList({}, now).isEmpty());
+    }
+
     // The list of repositories: each cortlandd's own, and the runners it had
     // the first time only.
     void rootStoreIsPerCortlandd() {

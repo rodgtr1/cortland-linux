@@ -22,7 +22,8 @@ Rectangle {
     signal openFile(string path, int line, string term)
     signal openTerminal(string directory)
     signal showChanges(string root, string sourceKind, string defaultBranch, string path)
-    signal openQueue(string root)
+    // `repo`: a repository opened from the All list, shown there too.
+    signal openQueue(string root, string repo)
     signal queueOpenWorkers(string title, var paneIds, var done)
     signal queueOpenDiff(string worktree, string base)
     signal queueOpenAgent(string directory, var argv, string title)
@@ -31,10 +32,12 @@ Rectangle {
                                      changes: qsTr("Changes"), queue: qsTr("Queue") })
     readonly property var order: ["agents", "changes", "files", "search", "queue"]
 
-    readonly property alias queueView: queuePanel
+    readonly property alias queuePanel: queuePanel
+    readonly property alias queueView: queuePanel.here
     // The rail's Queue badge: what needs you in the focused pane's
-    // repository, kept live while another panel (or none) shows.
-    readonly property int queueAttention: queuePanel.model.attention
+    // repository, or with All on in every one, kept live while another panel
+    // (or none) shows.
+    readonly property int queueAttention: queuePanel.attention
     // Palette "Queue: Add item": a new spec for the focused pane's repository.
     function addQueueItem() { queuePanel.addItem() }
 
@@ -104,24 +107,39 @@ Rectangle {
             ToolTip.delay: 600
             ToolTip.text: tip
         }
-        // The queue's repository and its way to the full-width view, in one
-        // row (docs/design/queue-empty-states-mock.html).
+        // This repo | All, then the queue's repository (or in the All list how
+        // many things need you) and the way to the full-width view, in one row
+        // (docs/design/queue-empty-states-mock.html).
+        QueueScope {
+            id: queueScope
+            visible: sidebar.panel === "queue" && queuePanel.hasScope
+            panel: queuePanel
+            anchors.left: headerTitle.right
+            anchors.leftMargin: 6
+            anchors.verticalCenter: parent.verticalCenter
+        }
         Text {
             objectName: "sidebarQueueRepo"
-            visible: sidebar.panel === "queue" && queuePanel.model.repoName.length > 0
-            anchors.left: headerTitle.right
+            readonly property bool list: queuePanel.all && !queuePanel.repo
+            visible: sidebar.panel === "queue" && text.length > 0 && width > 16
+            anchors.left: queueScope.visible ? queueScope.right : headerTitle.right
             anchors.leftMargin: 5
             anchors.right: queueTools.visible ? queueTools.left : parent.right
-            anchors.rightMargin: 6
+            anchors.rightMargin: queueTools.visible ? 2 : 6
             anchors.verticalCenter: parent.verticalCenter
-            elide: Text.ElideMiddle
-            text: "· " + queuePanel.model.repoName
-            color: appTheme.subtext0
+            horizontalAlignment: list ? Text.AlignRight : Text.AlignLeft
+            elide: list ? Text.ElideRight : Text.ElideMiddle
+            text: list ? queuePanel.needsText : queuePanel.repoLabel ? "· " + queuePanel.repoLabel : ""
+            color: list ? queuePanel.here.cNeeds : appTheme.subtext0
             font.pixelSize: Math.round(11 * config.sidebarTextScale)
+            HoverHandler { id: queueRepoHover }
+            ToolTip.visible: queueRepoHover.hovered && truncated
+            ToolTip.delay: 600
+            ToolTip.text: list ? text : queuePanel.repoLabel
         }
         Row {
             id: queueTools
-            visible: sidebar.panel === "queue" && queuePanel.model.root.length > 0
+            visible: sidebar.panel === "queue" && (queuePanel.all || queuePanel.here.model.root.length > 0)
             anchors.right: parent.right
             anchors.rightMargin: 6
             height: parent.height
@@ -129,7 +147,8 @@ Rectangle {
                 objectName: "sidebarQueueExpand"
                 svg: '<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/>'
                 tip: qsTr("Open the queue full width")
-                onClicked: sidebar.openQueue(queuePanel.model.root || sidebar.directory)
+                onClicked: sidebar.openQueue(queuePanel.all ? sidebar.directory : queuePanel.here.model.root || sidebar.directory,
+                                             queuePanel.repo)
             }
         }
         Row {
@@ -184,13 +203,14 @@ Rectangle {
             id: searchPanel
             onOpenFile: (path, line, term) => sidebar.openFile(path, line, term)
         }
-        // The queue (experimental, [queue] enabled): the tracks view, narrow.
-        QueueView {
+        // The queue (experimental, [queue] enabled), narrow.
+        QueuePanel {
             id: queuePanel
             directory: !remoteHelper.isRemote ? sidebar.directory : ""
             paneId: !remoteHelper.isRemote ? sidebar.paneId : ""
             shown: config.queueEnabled && sidebar.shown && sidebar.panel === "queue"
             counting: config.queueEnabled && !remoteHelper.isRemote
+            hasScope: !remoteHelper.isRemote
             onOpenFile: (path) => sidebar.openFile(path, 0, "")
             onGoToPane: (paneId) => sidebar.activated(paneId)
             onOpenWorkers: (title, paneIds, done) => sidebar.queueOpenWorkers(title, paneIds, done)

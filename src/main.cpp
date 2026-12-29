@@ -947,6 +947,7 @@ int main(int argc, char* argv[]) {
     qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
     qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
     qmlRegisterType<QueueModel>("Cortland", 1, 0, "QueueModel");
+    qmlRegisterType<QueueOverview>("Cortland", 1, 0, "QueueOverview");
     qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
     qmlRegisterType<OllamaModels>("Cortland", 1, 0, "OllamaModels");
     ChangesModel::setEnvironment({

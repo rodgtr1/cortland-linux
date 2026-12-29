@@ -166,6 +166,50 @@ needs from you, and its PR as last known.
 - **Agents:** a sandboxed pane is refused, as it has only its own repository's
   queue; so are queue workers, reviewers and a fix's agent.
 
+### This repo and All
+
+The switch in the panel's title row, in the sidebar and full width, says which
+queues it shows: **This repo**, the focused pane's as ever, or **All**, every
+repository with open work:
+
+    QUEUE   This repo | All                2 need you
+
+    cortland-linux
+      ● Queue drawer timeline
+        Running tests · 1h 16m
+      ● Sign-in message
+        Fixing what the reviewer found · round 3
+        3 waiting · 1 draft
+
+    orchard-api
+      ? Export as CSV
+        Needs your answer                     Answer…
+
+- **An entry** is a title and one status line, with Answer… (a blocked one) or
+  Review (anything else) only when it needs you: a review, a changed base,
+  accepted work that's ready for its PR, a proposed plan. A stack is one entry,
+  at the phase that needs you, else the one at work, with "2 of 5" after its
+  title. `queue::overviewList` makes them from `queue_overview`.
+- **What isn't moving yet** (drafts, ready and waiting) is one line for each
+  repository, "3 waiting · 1 draft", without the later phases of a stack that
+  has an entry.
+- **Clicks:** an entry opens its drawer, Review on a review the review box, and
+  a proposed plan its repository's queue, where its preview is. A repository's
+  name, or its line for what isn't moving, shows its whole queue in the list's
+  place; All goes back to the list and This repo to the focused pane's queue.
+- **Everything goes to the item's own repository.** Each one opened from the
+  list has a view and a `QueueModel` of its own, whose folder never changes
+  (`QueuePanel.qml`), so an answer that comes late can't land in another's.
+  Nothing in All follows the focused pane, so it changing moves, scrolls and
+  closes nothing.
+- **Full width** is the same list with more room.
+- **Nothing open anywhere:** a line that says so, with "Plan work with an
+  agent" and "+ Add item" for the focused pane's repository.
+- **The rail's badge** counts every repository while All is on.
+- **It's kept** as `[queue] all_repos` in config.toml (off by default), so every
+  window has the same. A remote window has no switch: the queues are this
+  machine's.
+
 ## "Add it to my queue"
 
 The usual way in. Something worth doing comes up while talking to an agent,
@@ -2390,7 +2434,8 @@ sketched below where they differ.
   ready), then review and blocked items as a few large cards with their
   actions (Accept, Send back, Diff / Answer).
 - **The rail's Queue badge** counts what needs you: items in review, blocked
-  or stale, Stack ready and Ready for PR cards, and proposed plans. A card
+  or stale, Stack ready and Ready for PR cards, and proposed plans, in the
+  focused pane's repository or, with All on, in every one. A card
   whose PR is open, or that a draft fix holds, isn't counted.
 - **Ids and PR numbers:** you talk about work by id, so the panel shows it.
   The line under a station's, a fix's or a finished phase's title starts with
@@ -2497,8 +2542,8 @@ sketched below where they differ.
   the other ways in (ask an agent in any pane, drop a .md), and no runner
   control or counts. The
   runner, the counts and the Needs you and Tracks sections appear only once
-  there's something in them. The sidebar's title bar is one row (QUEUE ·
-  repo, and the icon that opens it full width); with items, one row holds
+  there's something in them. The sidebar's title bar is one row (QUEUE, This
+  repo | All, the repo, and the icon that opens it full width); with items, one row holds
   Start/Pause runner and + Add. A repo without checks gets one muted note,
   "No checks set up" (what that means is its tooltip), with "Set up checks →" (opens `.cortland/verify.toml`,
   writing a starter when there's none); the `done_when` rule is explained
