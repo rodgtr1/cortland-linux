@@ -1331,6 +1331,7 @@ Rectangle {
                     id: timelineView
                     objectName: "queueTimeline"
                     qv: drawer.v
+                    ground: drawer.color
                     visible: steps.length > 0
                     timeline: (drawer.d.id === drawer.it.id && drawer.d.timeline) || null
                     item: drawer.it

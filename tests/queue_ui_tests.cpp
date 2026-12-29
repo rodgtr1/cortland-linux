@@ -312,6 +312,30 @@ struct Panel {
     }
 };
 
+// A made-up timeline (queue_show's `timeline`) in an item's drawer.
+namespace TimelineSteps {
+QJsonObject step(const char* state, const char* text, int minutes = -1, QJsonObject more = {}) {
+    more["key"] = QString("%1:%2").arg(QLatin1String(text)).arg(minutes);
+    more["state"] = QLatin1String(state);
+    more["text"] = QLatin1String(text);
+    if (minutes >= 0) more["ms"] = minutes * 60000;
+    return more;
+}
+QJsonObject now(const char* text, int minutesAgo) {
+    return step("now", text, -1, {{"since", QDateTime::currentDateTimeUtc().addSecs(-60 * minutesAgo - 5).toString(Qt::ISODateWithMs)}});
+}
+void show(Panel& p, const char* state, const QList<QJsonObject>& steps, const QString& id = "qlos1") {
+    QJsonArray all;
+    for (const QJsonObject& s : steps) all << s;
+    p.daemon.state[id] = QLatin1String(state);
+    p.daemon.extra[id] = QJsonObject{{"title", "Say when the checks run"}, {"timeline", QJsonObject{{"steps", all}}}};
+    p.daemon.changed();
+    QMetaObject::invokeMethod(p.view, "select", Q_ARG(QVariant, id));
+    QTRY_VERIFY(p.view->property("drawerOpen").toBool());
+    p.settle();
+}
+}  // namespace TimelineSteps
+
 // cortlandd with several repositories: each request answered from the one its
 // `cwd` names, and every action recorded whole.
 class ManyRepos : public QObject {
@@ -845,6 +869,204 @@ private slots:
             it.reviewStarted.clear();
             QueueEvents::instance()->notify(QString());
         }
+    }
+
+    // The drawer's steps (docs/queue.md, "The timeline"): a drawn mark for each
+    // state, level with its first line of text, and a line from each to the
+    // next in its column, also with a step or a fold open, in the sidebar, at
+    // full width and with large text.
+    void theStepsHaveMarksAndALine_data() {
+        QTest::addColumn<int>("width");
+        QTest::addColumn<double>("scale");
+        QTest::newRow("sidebar") << 360 << 1.0;
+        QTest::newRow("narrow") << 240 << 1.0;
+        QTest::newRow("narrow, large text") << 240 << 24 / 13.0;
+        QTest::newRow("full width") << 1100 << 1.0;
+        QTest::newRow("full width, large text") << 1100 << 24 / 13.0;
+    }
+    void theStepsHaveMarksAndALine() {
+        QFETCH(int, width);
+        QFETCH(double, scale);
+        Panel p;
+        p.open(width, 3200);
+        p.config.insert("sidebarTextScale", scale);
+        const QList<QJsonObject> inner{TimelineSteps::step("done", "Worker finished its work", 50), TimelineSteps::step("wait", "Waited for a checks slot", 12),
+                                       TimelineSteps::step("failed", "Checks failed: daemon", 3)};
+        const QList<QJsonObject> steps{
+            TimelineSteps::step("fold", "2 earlier rounds", 70, {{"steps", QJsonArray{inner[0], inner[1], inner[2]}}}),
+            TimelineSteps::step("done", "Worker fixed it", 18, {{"body", "What came of it.\n\nAnd more."}}),
+            TimelineSteps::step("wait", "Waited for a window to open for its reviewer", 76),
+            TimelineSteps::step("failed", "Reviewer sent it back", 1,
+                                {{"reason", "An update loses track of whether Enter is safe."},
+                                 {"body", "An update loses track of whether Enter is safe.\n\nIt has to be asked again after each one."}}),
+            TimelineSteps::now("Worker is fixing it", 12), TimelineSteps::step("next", "Checks"), TimelineSteps::step("next", "Review")};
+        TimelineSteps::show(p, "running", steps);
+        QTRY_VERIFY(p.shown("queueStep:6"));
+        p.settle();
+        const auto px = [&](double n) { return std::round(n * scale); };
+        const auto item = [&](const char* what, int i) { return p.find(QString("%1:%2").arg(QLatin1String(what)).arg(i)); };
+        const auto colorOf = [&](const char* name) { return p.view->property(name).value<QColor>(); };
+        const auto box = [&](QQuickItem* i) { return i->mapRectToScene(QRectF(0, 0, i->width(), i->height())); };
+        // Each row's mark and what it's joined to: `next[i]`, or -1.
+        const auto check = [&](const QStringList& kinds, const QList<int>& next) {
+            QVERIFY(QQuickTest::qWaitForPolish(&p.window));
+            const QRectF drawer = box(p.find("queueTimeline"));
+            for (int i = 0; i < kinds.size(); ++i) {
+                const QByteArray at = QString("row %1, %2").arg(i).arg(kinds[i]).toUtf8();
+                const QString kind = kinds[i];
+                QQuickItem *mark = item("queueStepMark", i), *disc = item("queueStepDisc", i), *icon = item("queueStepIcon", i);
+                QQuickItem *ring = item("queueStepRing", i), *line = item("queueStepLine", i), *words = item("queueStepText", i);
+                QQuickItem *time = item("queueStepTime", i), *row = item("queueStep", i);
+                QVERIFY2(mark && disc && icon && ring && line && words && time && row, at.constData());
+                QCOMPARE(mark->property("kind").toString(), kind);
+                const bool big = kind == "done" || kind == "failed";
+                QCOMPARE(disc->isVisible(), kind != "fold");
+                QCOMPARE(icon->isVisible(), big || kind == "fold");
+                QCOMPARE(ring->isVisible(), kind == "now");
+                const QColor ink = colorOf(kind == "done" ? "cDone" : kind == "failed" ? "cDanger" : kind == "now" ? "cRunning" : "cSub");
+                if (kind == "next") {
+                    QCOMPARE(disc->property("color").value<QColor>().alpha(), 0);
+                } else if (kind != "fold") {
+                    QCOMPARE(disc->property("color").value<QColor>(), ink);
+                    QVERIFY2(std::abs(disc->width() - px(big ? 20 : 12)) <= 1, at.constData());
+                }
+                if (big) QCOMPARE(icon->property("color").value<QColor>(), p.find("queueDrawer")->property("color").value<QColor>());
+                // Level with the first line of text, and clear of it.
+                const double lineHeight = words->property("implicitHeight").toDouble() / words->property("lineCount").toInt();
+                QVERIFY2(std::abs(box(mark).center().y() - (box(words).top() + lineHeight / 2)) <= 1, at.constData());
+                QVERIFY2(std::abs(box(words).left() - box(mark).right() - px(12)) <= 1, at.constData());
+                // Nothing overlaps or is cut.
+                QVERIFY2(words->property("contentWidth").toDouble() <= words->width() + 0.5, at.constData());
+                QVERIFY2(!box(words).intersects(box(time)) || time->property("text").toString().isEmpty(), at.constData());
+                QVERIFY2(box(time).right() <= drawer.right() + 0.5 && box(words).right() <= drawer.right() + 0.5, at.constData());
+                QVERIFY2(box(mark).left() >= drawer.left() && box(mark).top() >= drawer.top() - 0.5, at.constData());
+                if (i > 0) {
+                    const double space = box(row).top() - box(item("queueStep", i - 1)).bottom();
+                    QVERIFY2(std::abs(space - px(16)) <= 1, at.constData());
+                }
+                // Its line: from just under the mark to just above the next.
+                QCOMPARE(line->isVisible(), next[i] >= 0);
+                if (next[i] < 0) continue;
+                QQuickItem *to = item("queueStepMark", next[i]), *toDisc = item("queueStepDisc", next[i]);
+                const QRectF l = box(line);
+                QCOMPARE(line->width(), px(2));
+                QCOMPARE(line->property("color").value<QColor>(), colorOf("cLine"));
+                QVERIFY2(std::abs(l.center().x() - box(mark).center().x()) <= 0.5 && std::abs(l.center().x() - box(to).center().x()) <= 0.5, at.constData());
+                const double from = kind == "now" ? box(ring).bottom() : box(disc).bottom();
+                const double end = kinds[next[i]] == "now" ? box(to).top() : box(toDisc).top();
+                QVERIFY2(l.height() > 0 && std::abs(l.top() - from - px(3)) <= 1 && std::abs(end - l.bottom() - px(3)) <= 1, at.constData());
+            }
+        };
+        const QStringList closed{"fold", "done", "wait", "failed", "now", "next", "next"};
+        const QList<int> closedNext{1, 2, 3, 4, 5, 6, -1};
+        check(closed, closedNext);
+        if (QTest::currentTestFailed()) return;
+
+        // A step open: its line is as much longer.
+        const double before = item("queueStepLine", 3)->height();
+        p.tap("queueStepText:3");
+        QTRY_VERIFY(p.shown("queueStepBody:3"));
+        QTRY_VERIFY(item("queueStepLine", 3)->height() > before);
+        check(closed, closedNext);
+        if (QTest::currentTestFailed()) return;
+
+        // The fold too: its own steps have their own line, and its line goes
+        // on past them.
+        p.tap("queueStepText:0");
+        QTRY_COMPARE(p.text("queueStepText:1"), QString("Worker finished its work"));
+        const QStringList open{"fold", "done", "wait", "failed", "done", "wait", "failed", "now", "next", "next"};
+        const QList<int> openNext{4, 2, 3, -1, 5, 6, 7, 8, 9, -1};
+        check(open, openNext);
+        if (QTest::currentTestFailed()) return;
+        QVERIFY(item("queueStep", 1)->x() > item("queueStep", 0)->x());
+
+        // A refresh keeps both open.
+        TimelineSteps::show(p, "running", steps);
+        QTRY_VERIFY(p.shown("queueStepBody:6"));
+        QCOMPARE(p.text("queueStepText:1"), QString("Worker finished its work"));
+        check(open, openNext);
+    }
+
+    // The ring around what goes on now pulses only while it's seen and the
+    // desktop hasn't asked for less motion; else nothing moves.
+    void theStepGoingOnPulses() {
+        Panel p;
+        p.open(360);
+        const QList<QJsonObject> steps{TimelineSteps::step("done", "Worker finished its work", 50), TimelineSteps::now("Running the checks", 2)};
+        TimelineSteps::show(p, "running", steps);
+        QTRY_VERIFY(p.shown("queueStepRing:1"));
+        const auto view = [&] { return p.find("queueTimeline"); };
+        const auto pulse = [&] { return view()->property("pulse").toDouble(); };
+        QTRY_VERIFY(pulse() < 0.9);
+        view()->setProperty("still", true);
+        QTRY_COMPARE(pulse(), 1.0);
+        QVERIFY(!view()->property("pulsing").toBool());
+        QTest::qWait(300);
+        QCOMPARE(pulse(), 1.0);
+        QVERIFY(p.shown("queueStepRing:1"));
+        view()->setProperty("still", false);
+        QTRY_VERIFY(pulse() < 0.9);
+        QMetaObject::invokeMethod(p.view, "closeDrawer");
+        QTRY_VERIFY(!view()->property("pulsing").toBool());
+        QCOMPARE(pulse(), 1.0);
+        // Nothing going on: nothing to pulse.
+        TimelineSteps::show(p, "done", {steps[0], TimelineSteps::step("done", "Accepted")}, "qdon1");
+        QTRY_COMPARE(p.text("queueStepText:1"), QString("Accepted"));
+        QVERIFY(!view()->property("pulsing").toBool());
+    }
+
+    // Pictures of the timeline, for a person to look at.
+    void timelineShots() {
+        if (qEnvironmentVariable("CORTLAND_QUEUE_UI_SHOTS").isEmpty()) QSKIP("CORTLAND_QUEUE_UI_SHOTS isn't set");
+        const auto S = [](const char* state, const char* text, int min = -1, const QJsonObject& more = {}) { return TimelineSteps::step(state, text, min, more); };
+        const QJsonObject back{{"reason", "An update loses track of whether Enter is safe, so a key pressed during one can answer the wrong prompt."},
+                               {"body", "An update loses track of whether Enter is safe, so a key pressed during one can answer the wrong prompt.\n\n"
+                                        "Ask again after each update, and test it with one that lands between press and release."}};
+        const QJsonObject report{{"body", "It's done, with a test for each state."}, {"tests_ms", 22 * 60000}};
+        const QList<QJsonObject> first{S("wait", "Waited for the item it's after", 14), TimelineSteps::now("Worker is working on it", 38), S("next", "Checks"),
+                                       S("next", "Review")};
+        const QList<QJsonObject> later{
+            S("fold", "2 earlier rounds", 70, {{"steps", QJsonArray{S("done", "Worker finished its work", 50), S("failed", "Checks failed: daemon", 3),
+                                                                   S("done", "Worker fixed it", 17)}}}),
+            S("done", "Worker fixed it", 18, report), S("done", "Checks passed", 4), S("failed", "Reviewer sent it back", 2, back),
+            TimelineSteps::now("Worker is fixing it", 12), S("next", "Checks"), S("next", "Review")};
+        const QList<QJsonObject> finished{S("done", "Worker finished its work", 50, report), S("done", "Checks passed", 4),
+                                          S("failed", "Reviewer sent it back", 2, back), S("done", "Worker fixed it", 18), S("done", "Checks passed", 4),
+                                          S("done", "Reviewer approved it", 3), S("done", "Accepted")};
+        for (const bool light : {false, true})
+            for (const int width : {240, 360, 1100}) {
+                Panel p;
+                p.open(width, 1000);
+                if (light) {
+                    QDir().mkpath(p.themeDir.path() + "/theme");
+                    QFile f(p.themeDir.path() + "/theme/colors.toml");
+                    QVERIFY(f.open(QIODevice::WriteOnly));
+                    f.write("mode = \"light\"\nbackground = \"#eff1f5\"\nforeground = \"#4c4f69\"\naccent = \"#1e66f5\"\n"
+                            "red = \"#d20f39\"\ngreen = \"#40a02b\"\nyellow = \"#df8e1d\"\nblue = \"#1e66f5\"\nmagenta = \"#ea76cb\"\n");
+                    f.close();
+                    QTRY_VERIFY(!p.theme.dark());  // it watches its folder
+                }
+                const auto shot = [&](const char* name) { p.shot(QString("%1-%2%3").arg(name).arg(width).arg(light ? "-light" : "")); };
+                TimelineSteps::show(p, "running", first);
+                p.settle();
+                shot("first-turn");
+                TimelineSteps::show(p, "running", later);
+                p.settle();
+                shot("later-round");
+                p.tap("queueStepText:3");
+                p.tap("queueStepText:0");
+                p.settle();
+                shot("later-round-opened");
+                TimelineSteps::show(p, "done", finished, "qdon1");
+                p.settle();
+                shot("finished");
+                if (width == 240) {
+                    p.config.insert("sidebarTextScale", 24 / 13.0);
+                    TimelineSteps::show(p, "running", later);
+                    p.settle();
+                    shot("later-round-large-text");
+                }
+            }
     }
 
     // An answer lands between press and release. The cards are made anew for

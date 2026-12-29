@@ -2640,6 +2640,14 @@ can see where the time went and why it went round again:
     ○ Checks
     ○ Review
 
+- **The marks** are drawn, not characters, in the theme's colors, and a thin line
+  joins each to the next. Done is a filled circle with a check. Failed or sent
+  back is one with a cross. What goes on now is a dot in the item's color with a
+  soft ring that pulses slowly, still when the desktop asks for less motion (from
+  Qt 6.12 on) or the drawer isn't showing. What's to come is a hollow ring, a wait
+  a muted dot, and earlier rounds a chevron; opened, their steps are indented, with
+  a line of their own. They grow with the sidebar's text size. Where there's no
+  room beside a step's text for its time, the time goes under it.
 - **What goes on now**, on its row, its card, All, the drawer's headline and in
   `cortland-ctl`:
 
