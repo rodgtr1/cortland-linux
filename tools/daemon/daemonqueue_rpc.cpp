@@ -601,10 +601,20 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         const QHash<QString, QString> checkWaits = gateWaitReasons(root);
         const QStringList windowWaits = m_queues.value(root).windowWaiting.keys();
         const QSet<QString> reviewWaits = m_queues.value(root).reviewWaiting;
+        // Its workers' own checks waiting for a slot, since when; and the
+        // queue's tasks as they are now, for the timelines.
+        QHash<QString, qint64> ownWaits;
+        for (const CheckWait& w : std::as_const(m_checkWaits))
+            if (w.root == root && (!w.alive || w.alive()) && (!ownWaits.contains(w.item) || w.sinceMs < ownWaits.value(w.item)))
+                ownWaits.insert(w.item, w.sinceMs);
+        const QHash<QString, QJsonObject> doing = show ? queueDoing(root) : QHash<QString, QJsonObject>();
+        QHash<QString, taskboard::Task> tasks;
+        for (auto t = m_tasks.cbegin(); t != m_tasks.cend(); ++t)
+            if (!t->queueItem.isEmpty()) tasks.insert(t.key(), *t);
         inBackground(
             this,
-            [root, qdir, wantState, wantStack, id, show, refresh, cache, checkWaits, windowWaits,
-             reviewWaits]() -> QJsonObject {
+            [root, qdir, wantState, wantStack, id, show, refresh, cache, checkWaits, windowWaits, reviewWaits, ownWaits, doing,
+             tasks]() -> QJsonObject {
                 QStringList errors;
                 const QList<queue::Item> items = queue::loadItems(qdir, &errors);
                 const QString def = defaultBranch(root);
@@ -649,6 +659,19 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (it.state == queue::State::Ready)
                         o[QStringLiteral("_unready_blocker")] = queue::unreadyBlocker(it);
                 };
+                // Its steps and how long each took (queuetimeline.h).
+                auto timelineOf = [&](const queue::Item& it, bool deep) {
+                    queue::TimelineLive live;
+                    live.waitsForWindow = it.state == queue::State::Checking && windowWaits.contains(it.id);
+                    live.waitsForSlot = it.state == queue::State::Checking && checkWaits.contains(it.id) && !live.waitsForWindow;
+                    live.reviewWaitsForWindow = queue::reviewing(it) && reviewWaits.contains(it.id);
+                    if (it.state == queue::State::Running) {
+                        live.ownWaitMs = ownWaits.value(it.id);
+                        live.doing = doing.value(it.id);
+                    }
+                    return queue::timeline(it, queue::timelineRecords(qdir, it, items, tasks, deep), live,
+                                           QDateTime::currentMSecsSinceEpoch());
+                };
                 // Every item's lead, for queueWatchLeads: a finished item's
                 // too, as its drawer still shows it.
                 QJsonArray leads;
@@ -667,6 +690,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         if (it.id != id) continue;
                         QJsonObject o = itemWithGit(root, it, def, true);
                         annotate(o, it);
+                        if (const QJsonObject tl = timelineOf(it, true); !tl.isEmpty()) {
+                            o[QStringLiteral("timeline")] = tl;
+                            if (tl.contains(QStringLiteral("now"))) o[QStringLiteral("step")] = tl.value(QStringLiteral("now"));
+                        }
                         if (const QJsonObject lead = queue::leadJson(it); !lead.isEmpty()) o[QStringLiteral("_lead")] = lead;
                         // Why its checks came to what they did (queueexplain.h): the
                         // facts here, the explanation once the pane is known.
@@ -732,6 +759,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     if (!wantStack.isEmpty() && it->stack != wantStack) continue;
                     QJsonObject o = itemWithGit(root, *it, def, false, &*refs, !finished.contains(it->id));
                     annotate(o, *it);
+                    // Its current step, in its timeline's words.
+                    if (!it->task.isEmpty() && it->state != queue::State::Done && it->state != queue::State::Dropped)
+                        if (const QJsonObject now = timelineOf(*it, false).value(QStringLiteral("now")).toObject(); !now.isEmpty())
+                            o[QStringLiteral("step")] = now;
                     if (!finished.contains(it->id))
                         if (const QJsonObject f = checksFacts(root, qdir, *it, def, items, true); !f.isEmpty())
                             o[QStringLiteral("_checks_facts")] = f;

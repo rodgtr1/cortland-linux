@@ -2984,6 +2984,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         if (!isUuid(paneId) || !AgentStateDetector::stateForToken(r.value("status").toString(), s)) return invalid();
         TerminalView* v = pane(paneId);
         if (!v) return c->reply(fail("Terminal pane not found"));
+        if (r.value("activity_only").toBool()) return c->reply(ok());  // the terminal has its status; cortlandd keeps activity
         v->reportAgentStatus(r.value("status").toString(), r.value("protocol_version").toInt(0));
         return c->reply(ok());
     }

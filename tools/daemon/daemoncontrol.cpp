@@ -363,6 +363,15 @@ void DaemonServer::connectSessionAgent(DaemonSession* session) {
     const QString sid = session->id;
     connect(session->agent, &AgentStateDetector::stateChanged, this, [this, sid](AgentStateDetector::State) {
         onSessionAgentStateChanged(sid);
+        // What it was doing goes with its turn, or once it needs the person.
+        DaemonSession* s = m_sessions.value(sid, nullptr);
+        if (!s || !s->agent || s->agent->state() == AgentStateDetector::Working) return;
+        if (s->agent->state() == AgentStateDetector::Ready) {
+            s->activity.asked();
+            noteActivity(s, {});
+        } else {
+            noteActivity(s, s->activity.ended());
+        }
     });
     session->onHostRefused = [this, sid] { refusedHostsChanged(sid); };
 }
@@ -1560,7 +1569,11 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         if (restricted && !mayDrive(conn, sess, callerSession)) return refuse();
         const int protoVer = r.value(QStringLiteral("protocol_version")).toInt(0);
         if (protoVer < 2) sess->staleHelper = true;
-        sess->agentToken(statusTok);
+        // The status came through its terminal already.
+        if (!r.value(QStringLiteral("activity_only")).toBool()) sess->agentToken(statusTok);
+        if (r.value(QStringLiteral("activity")).isObject())
+            noteActivity(sess, sess->activity.take(r.value(QStringLiteral("activity")).toObject(),
+                                                          QDateTime::currentMSecsSinceEpoch()));
         conn->reply(ipcOk());
         return;
     }

@@ -2032,6 +2032,9 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     DaemonSession* s = m_sessions.take(sid);
     if (!s) return;
     const QString pid = s->paneId();
+    // Closed or stopped in the middle of a tool: its line goes, and a test run
+    // that was going has no known length.
+    noteActivity(s, s->activity.ended());
     dropChecks(s, true);
     m_checks.remove(pid);
     m_windowTurns.remove(pid);

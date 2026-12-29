@@ -19,6 +19,8 @@
 #include "queuefollowup.h"
 #include "followupfixture.h"
 #include "queueexplain.h"
+#include "agentactivity.h"
+#include "queuetimeline.h"
 
 #include <sys/stat.h>
 
@@ -38,6 +40,83 @@ Item make(const QString& id, State state, const QStringList& after = {}, const Q
     it.branch = branch;
     return it;
 }
+
+// A run told as cortlandd keeps it: its journal, its task's log, its
+// checks and reviews, all at minutes from 10:00.
+struct Told {
+    TimelineRecords r;
+    TimelineLive live;
+    Item it = make("qtime", State::Running);
+    static QDateTime at(double min) {
+        return QDateTime(QDate(2026, 12, 1), QTime(10, 0), QTimeZone::UTC).addMSecs(qint64(min * 60000));
+    }
+    static QString iso(double min) { return at(min).toString(Qt::ISODateWithMs); }
+    Told() {
+        it.task = "tabcd";
+        it.workerId = "tabcd.1";
+        taskboard::Task t;
+        t.id = "tabcd";
+        t.queueItem = "qtime";
+        t.created = at(0);
+        r.tasks << t;
+    }
+    void mark(double min, const char* state, QJsonObject more = {}) {
+        more["at"] = iso(min);
+        more["state"] = QLatin1String(state);
+        if (const auto st = stateFromName(QLatin1String(state)); st == State::Running || st == State::Checking) it.state = *st;
+        if (!more.contains("task")) more["task"] = "tabcd";
+        r.journal << more;
+    }
+    void event(double min, const char* what, QJsonObject more = {}) {
+        more["at"] = iso(min);
+        more["event"] = QLatin1String(what);
+        r.journal << more;
+    }
+    void log(double min, const QString& from, const QString& to, const char* kind, const QString& text) {
+        r.tasks.last().log << taskboard::Entry{at(min), from, to, QLatin1String(kind), text};
+    }
+    void running(double min, const char* worker = "tabcd.1") { mark(min, "running", {{"worker", QLatin1String(worker)}}); }
+    void report(double min, const QString& text = "Done.\n\nMore.") {
+        mark(min, "checking", {{"report", iso(min)}});
+        log(min, "tabcd.1 qtime", "lead", "report", text);
+    }
+    void checks(double min, const char* outcome, double waited = 0, const QJsonArray& each = {}) {
+        r.attempts << QJsonObject{{"at", iso(min)}, {"outcome", QLatin1String(outcome)}, {"wait_ms", waited * 60000}, {"checks", each}};
+    }
+    void reviewing(double min, const char* outcome = "pass") {
+        checks(min, outcome);
+        mark(min, "review", {{"with", "agent"}});
+    }
+    void sentBack(double min, const QString& why) {
+        log(min, "tabcd.2 reviewer", "lead", "verdict", "Verdict, review 1 (review: accept): send it back.\n\n" + why);
+        log(min, "tabcd.2 reviewer", "tabcd.1 qtime", "feedback", why);
+        // Its verdict is saved a moment before it goes back.
+        mark(min, "review", {{"with", "you"}});
+        mark(min + 0.0005, "running", {{"worker", "tabcd.1"}});
+    }
+    void approved(double min) {
+        log(min, "tabcd.2 reviewer", "lead", "verdict", "Verdict, review 1 (review: accept): approved.\n\nLooks right.");
+        log(min, "tabcd.2 reviewer", "tabcd.1 qtime", "accepted", "Looks right.");
+        mark(min, "review", {{"with", "you"}});
+        mark(min + 0.0005, "done", {{"by", "agent"}});
+        it.state = State::Done;
+        it.acceptedBy = "agent";
+        it.finished = iso(min);
+    }
+    QJsonObject tell(double min) const { return timeline(it, r, live, at(min).toMSecsSinceEpoch()); }
+    // Its steps in words: "done Checks passed <1m".
+    static QStringList lines(const QJsonArray& steps) {
+        QStringList out;
+        for (const QJsonValue& v : steps) {
+            const QJsonObject s = v.toObject();
+            QString l = s["state"].toString() + ' ' + s["text"].toString();
+            if (s.contains("ms")) l += ' ' + stepTime(qint64(s["ms"].toDouble()));
+            out << l;
+        }
+        return out;
+    }
+    QStringList lines(double min) const { return lines(tell(min)["steps"].toArray()); }
+};
 
 Lookup lookupIn(const QList<Item>& items) {
     return [&items](const QString& id) -> const Item* {
@@ -2829,6 +2908,7 @@ private slots:
         QVERIFY(part.contains(QStringLiteral("cite each in your report by that path")));
         QVERIFY(!workerPart(it).contains(QStringLiteral("Evidence")));
         const QString review = reviewerPart(it, QStringLiteral("all pass"), dir);
+        QVERIFY(review.contains(QStringLiteral("Its first sentence stands alone")));
         QVERIFY2(review.contains(QStringLiteral("evidence are in ") + dir), qPrintable(review));
         QVERIFY(review.contains(QStringLiteral("you can read it, not change it")));
         // No screenshots there of an interface change: needs_you.
@@ -8281,6 +8361,555 @@ private slots:
         QCOMPARE(gap(items, lists), QString("missing_item"));
         lists.stacks[0].items = QStringList{"qphas", "qlone"};
         QCOMPARE(gap(items, lists), QString("conflict"));
+    }
+
+    // ---- The timeline (queuetimeline.h) ----
+
+    void timeline_aCleanRun() {
+        Told t;
+        t.running(0);
+        t.report(50, "It works now.\n\n- all of it");
+        t.reviewing(50.5);
+        t.approved(52);
+        QCOMPARE(t.lines(90), (QStringList{"done Worker wrote the code 50m", "done Checks passed <1m",
+                                           "done Reviewer approved it 1m", "done Accepted"}));
+        const QJsonObject tl = t.tell(90);
+        QCOMPARE(tl["headline"].toString(), QString("Accepted · 52m in all"));
+        QVERIFY(!tl.contains("now"));
+        QCOMPARE(tl["steps"].toArray().at(0).toObject()["body"].toString(), QString("It works now.\n\n- all of it"));
+        QCOMPARE(tl["steps"].toArray().at(2).toObject()["body"].toString(), QString("Looks right."));
+    }
+
+    void timeline_threeRoundsSayWhy() {
+        Told t;
+        t.running(0);
+        t.report(50);
+        t.reviewing(50.5);
+        t.sentBack(52, "A question reaches you while the lead is still working. See src/a.cpp:12.\n\nMore.");
+        t.report(70);
+        t.reviewing(70.5);
+        t.sentBack(72, "An update loses track of whether Enter is safe.");
+        QCOMPARE(t.lines(84), (QStringList{"done Worker wrote the code 50m", "done Checks passed <1m", "failed Reviewer sent it back 1m",
+                                           "done Worker fixed it 17m", "done Checks passed <1m", "failed Reviewer sent it back 1m",
+                                           "now Worker is fixing it", "next Checks", "next Review"}));
+        const QJsonObject tl = t.tell(84);
+        QCOMPARE(tl["headline"].toString(), QString("Fixing what the reviewer found · round 3 · 1h 24m so far"));
+        QCOMPARE(stepLine(tl["now"].toObject(), Told::at(84.1).toMSecsSinceEpoch()),
+                 QString("Fixing what the reviewer found · round 3 · 12m (1h 24m in all)"));
+        const QJsonObject back = tl["steps"].toArray()[2].toObject();
+        QCOMPARE(back["reason"].toString(), QString("A question reaches you while the lead is still working."));
+        QVERIFY(back["body"].toString().contains("src/a.cpp:12"));
+        // The panel says it in the same words.
+        const QJsonObject item{{"id", "qtime"}, {"title", "T"}, {"state", "running"}, {"step", tl["now"]}};
+        const QJsonObject view = panelView({item}, {}, Told::at(84.1).toMSecsSinceEpoch(), "claude");
+        QCOMPARE(view["loose"].toArray().at(0).toObject()["status"].toString(), QString("Fixing what the reviewer found · round 3 · 12m (1h 24m in all)"));
+    }
+
+    // Rounds seconds apart keep their own reasons.
+    void timeline_quickRoundsKeepTheirReasons() {
+        Told t;
+        t.running(0);
+        t.report(0.02, "Report 1");
+        t.reviewing(0.03);
+        t.sentBack(0.04, "Finding 1.");
+        t.report(0.05, "Report 2");
+        t.reviewing(0.06);
+        t.sentBack(0.07, "Finding 2.");
+        const QJsonArray steps = t.tell(1)["steps"].toArray();
+        QCOMPARE(steps.at(0).toObject()["body"].toString(), QString("Report 1"));
+        QCOMPARE(steps.at(2).toObject()["reason"].toString(), QString("Finding 1."));
+        QCOMPARE(steps.at(3).toObject()["body"].toString(), QString("Report 2"));
+        QCOMPARE(steps.at(5).toObject()["reason"].toString(), QString("Finding 2."));
+    }
+
+    void timeline_failedChecksGoBack() {
+        Told t;
+        t.running(0);
+        t.report(10);
+        t.checks(13, "fail", 0, {QJsonObject{{"name", "build"}, {"state", "passed"}, {"duration_ms", 60000}},
+                                 QJsonObject{{"name", "daemon"}, {"state", "failed"}, {"duration_ms", 120000}}});
+        t.running(13);
+        QCOMPARE(t.lines(20), (QStringList{"done Worker wrote the code 10m", "failed Checks failed: daemon 3m",
+                                           "now Worker is fixing it", "next Checks", "next Review"}));
+        QCOMPARE(t.tell(20)["now"].toObject()["text"].toString(), QString("Fixing the failed checks"));
+        QCOMPARE(t.tell(20)["now"].toObject()["round"].toInt(), 1);  // no review sent it back
+        const QJsonArray each = t.tell(20)["steps"].toArray().at(1).toObject()["checks"].toArray();
+        QCOMPARE(each.size(), 2);
+        QCOMPARE(each.at(1).toObject()["name"].toString(), QString("daemon"));
+        QCOMPARE(each.at(1).toObject()["ms"].toInt(), 120000);
+    }
+
+    void timeline_aQuestionAnswered() {
+        Told t;
+        t.running(0);
+        t.mark(12, "blocked", {{"kind", "question"}, {"with", "lead"}, {"reason", "Which one? I see"}});
+        t.log(12, "tabcd.1 qtime", "lead", "question", "Which one? I see two.");
+        t.log(15, "lead", "tabcd.1 qtime", "answer", "The first.");
+        t.running(15);
+        t.report(40);
+        QCOMPARE(t.lines(40.5), (QStringList{"done Worker started on the code 12m", "done The lead answered a question 3m",
+                                             "done Worker finished the code 25m", "now Checks are running", "next Review"}));
+        const QJsonObject q = t.tell(41)["steps"].toArray()[1].toObject();
+        QCOMPARE(q["reason"].toString(), QString("Which one?"));
+        QCOMPARE(q["body"].toString(), QString("Which one? I see two.\n\n**Answer:** The first."));
+        QCOMPARE(q["who"].toString(), QString("lead"));
+
+        // One that's yours, not answered yet.
+        Told y;
+        y.running(0);
+        y.mark(12, "blocked", {{"kind", "question"}, {"with", "you"}, {"reason", "Which?"}});
+        y.it.state = State::Blocked;
+        y.it.reason = "Which?";
+        QCOMPARE(y.lines(20).at(1), QString("now Waiting for your answer"));
+        QCOMPARE(y.tell(20)["headline"].toString(), QString("Waiting for your answer · 20m so far"));
+    }
+
+    void timeline_waitsAreTheirOwn() {
+        // Its checks waited 9 minutes for a slot, then ran for 2.
+        Told t;
+        t.running(0);
+        t.report(10);
+        t.it.state = State::Checking;
+        t.it.reported = Told::iso(10);
+        t.live.waitsForSlot = true;
+        QCOMPARE(t.lines(15), (QStringList{"done Worker wrote the code 10m", "now Waiting for a checks slot", "next Review"}));
+        t.live.waitsForSlot = false;
+        t.event(19, "checks_started");
+        QCOMPARE(t.lines(20), (QStringList{"done Worker wrote the code 10m", "wait Waited for a checks slot 9m",
+                                           "now Checks are running", "next Review"}));
+        t.reviewing(21);
+        t.it.state = State::Review;
+        t.it.reviewStarted = Told::iso(21);
+        QCOMPARE(t.lines(21.5).mid(1), (QStringList{"wait Waited for a checks slot 9m", "done Checks passed 2m",
+                                                    "now Reviewer is looking at it"}));
+
+        // Its review waited for a window, 30 minutes: not the reviewer's time.
+        // Its checks' slot is still what they waited for.
+        Told v;
+        v.running(0);
+        v.report(10);
+        v.event(15, "checks_started");
+        v.reviewing(17);
+        v.event(17, "review_held");
+        v.it.state = State::Review;
+        v.it.reviewPending = Told::iso(17);
+        v.live.reviewWaitsForWindow = true;
+        QCOMPARE(v.lines(27).mid(1), (QStringList{"wait Waited for a checks slot 5m", "done Checks passed 2m",
+                                                  "now Waiting for a window to start its review in"}));
+        {
+            const QJsonObject item{{"id", "qtime"}, {"title", "T"}, {"state", "review"}, {"checks", "pass"},
+                                   {"agent_review", "reviewing"}, {"waits_for_window", true}, {"step", v.tell(27)["now"]}};
+            const QJsonObject view = panelView({item}, {}, Told::at(27).toMSecsSinceEpoch(), "claude");
+            QCOMPARE(view["loose"].toArray().at(0).toObject()["status"].toString(),
+                     QString("Waiting for a window to start its review in · 10m (27m in all)"));
+        }
+        v.live.reviewWaitsForWindow = false;
+        v.event(47, "review_started");
+        QCOMPARE(v.lines(50).mid(3), (QStringList{"wait Waited for a window to start its review in 30m", "now Reviewer is looking at it"}));
+        QCOMPARE(stepLine(v.tell(50)["now"].toObject(), Told::at(50).toMSecsSinceEpoch()),
+                 QString("The reviewer is looking at it · 3m (50m in all)"));
+
+        // The worker's own checks: not its time either. Two at once count once.
+        Told w;
+        w.running(0);
+        w.event(20, "waited", {{"from", Told::iso(12)}});
+        w.event(20, "waited", {{"from", Told::iso(14)}});
+        w.report(30);
+        QCOMPARE(w.lines(30.5).mid(0, 2), (QStringList{"wait Waited for a checks slot 8m", "done Worker wrote the code 22m"}));
+        // Under a minute, it's no step.
+        Told s;
+        s.running(0);
+        s.event(12.5, "waited", {{"from", Told::iso(12)}});
+        s.report(30);
+        QCOMPARE(s.lines(30.5).at(0), QString("done Worker wrote the code 30m"));
+
+        // For the item it's after, and for you.
+        Told a;
+        a.mark(-30, "ready");
+        a.it.after = {"qprev"};
+        Item prev = make("qprev", State::Done);
+        prev.title = "Phase 1";
+        prev.finished = Told::iso(-5);
+        a.r.after << prev;
+        a.running(0);
+        a.report(10);
+        a.checks(10.5, "pass");
+        a.mark(10.5, "review", {{"with", "you"}});
+        a.log(40, "you", "tabcd.1 qtime", "feedback", "Use the other colour. Please.");
+        a.running(40);
+        QCOMPARE(a.lines(41).mid(0, 6), (QStringList{"wait Waited for Phase 1 25m", "done Worker wrote the code 10m", "done Checks passed <1m",
+                                                     "wait Waited for you 29m", "failed You sent it back", "now Worker is fixing it"}));
+        QCOMPARE(a.tell(41)["now"].toObject()["text"].toString(), QString("Fixing what you sent back"));
+        QCOMPARE(a.tell(41)["steps"].toArray().at(4).toObject()["reason"].toString(), QString("Use the other colour."));
+    }
+
+    void timeline_restartsAndStops() {
+        Told t;
+        t.running(0);
+        t.running(20, "tabcd.3");  // resumed by itself
+        t.mark(60, "review", {{"with", "you"}, {"kind", "stopped"}, {"reason", "timed out after 1h"}});
+        t.mark(90, "running", {{"worker", "tabcd.4"}});
+        t.report(100);
+        QCOMPARE(t.lines(100.5).mid(0, 7), (QStringList{"done Worker started on the code 20m", "failed Its worker stopped and was started again",
+                                                        "done Worker carried on 40m", "failed Its worker stopped", "wait Waited for you 30m",
+                                                        "done You resumed it", "done Worker finished the code 10m"}));
+        QCOMPARE(t.tell(100.5)["steps"].toArray().at(3).toObject()["reason"].toString(), QString("Timed out after 1h"));
+    }
+
+    // What a restart leaves is what's on disk, written as the item moves on.
+    void timeline_isKeptAsTheItemMoves() {
+        QTemporaryDir dir;
+        const QString q = queueDir(dir.path());
+        Item it = make("qkept", State::Draft);
+        it.title = "Kept";
+        QVERIFY(createItem(q, it));
+        QVERIFY(!QFileInfo::exists(timelinePath(q, it.id)));  // a draft hasn't done anything
+        QVERIFY(apply(it, Event::MarkReady) && saveItem(q, it));
+        QVERIFY(apply(it, Event::Start));
+        it.task = "tkept";
+        it.workerId = "tkept.1";
+        QVERIFY(saveItem(q, it));
+        it.title = "Renamed";
+        QVERIFY(saveItem(q, it));  // no step
+        QVERIFY(apply(it, Event::Ask, nullptr, "Which one?") && saveItem(q, it));
+        const QList<QJsonObject> lines = loadTimeline(q, it.id);
+        QCOMPARE(lines.size(), 3);
+        QCOMPARE(lines[0]["state"].toString(), QString("ready"));
+        QCOMPARE(lines[1]["worker"].toString(), QString("tkept.1"));
+        QCOMPARE(lines[2]["kind"].toString(), QString("question"));
+        for (const QJsonObject& l : lines) QVERIFY(!l.contains("seen") && !l["at"].toString().isEmpty());
+        const auto back = loadItem(q, it.id);
+        QVERIFY(back);
+        const QJsonObject tl = timeline(*back, timelineRecords(q, *back, {}, {}, true), {}, QDateTime::currentMSecsSinceEpoch());
+        QCOMPARE(Told::lines(tl["steps"].toArray()).mid(0, 2),
+                 (QStringList{"done Worker started on the code <1m", "now Waiting for your answer"}));
+
+        // Under way before it had a journal: when that step began isn't known.
+        Item old = make("qoldr", State::Review);
+        old.task = "tgone";
+        QVERIFY(saveItem(q, old));
+        QVERIFY(loadTimeline(q, old.id).constFirst()["seen"].toBool());
+    }
+
+    void timeline_longHistoriesFold() {
+        Told t;
+        double m = 0;
+        t.running(0);
+        for (int i = 0; i < 5; ++i) {
+            t.report(m + 10);
+            t.reviewing(m + 11);
+            t.sentBack(m + 12, "Still wrong.");
+            m += 12;
+        }
+        const QStringList lines = t.lines(m + 3);
+        QCOMPARE(lines, (QStringList{"fold 3 earlier rounds 36m", "done Worker fixed it 9m", "done Checks passed 1m", "failed Reviewer sent it back 1m",
+                                     "done Worker fixed it 9m", "done Checks passed 1m", "failed Reviewer sent it back 1m",
+                                     "now Worker is fixing it", "next Checks", "next Review"}));
+        QCOMPARE(t.tell(m + 3)["steps"].toArray().at(0).toObject()["steps"].toArray().size(), 9);
+        QCOMPARE(t.tell(m + 3)["round"].toInt(), 6);
+        // One round with a lot in it: its earlier steps.
+        Told q;
+        q.running(0);
+        for (int i = 0; i < 10; ++i) {
+            q.mark(i * 4 + 2, "blocked", {{"kind", "question"}, {"with", "you"}, {"reason", QString::number(i)}});
+            q.running(i * 4 + 4);
+        }
+        QCOMPARE(q.lines(50).constFirst(), QString("fold 13 earlier steps 26m"));
+        QCOMPARE(q.lines(50).size(), 1 + 8 + 2);
+    }
+
+    // A finished run, retried once: both runs' steps, the first's from its task.
+    void timeline_aPastRun() {
+        Told t;
+        t.running(0);
+        t.mark(20, "stale");
+        t.mark(30, "ready", {{"task", ""}});
+        t.mark(31, "running", {{"task", "tnext"}, {"worker", "tnext.1"}});
+        t.mark(41, "checking", {{"task", "tnext"}});
+        t.checks(42, "none");
+        t.mark(42, "review", {{"with", "you"}});
+        t.mark(50, "done", {{"by", "you"}});
+        t.it.state = State::Done;
+        t.it.acceptedBy = "you";
+        t.it.finished = Told::iso(50);
+        t.it.prUrl = "https://example.com/pull/1";
+        QCOMPARE(t.lines(5000), (QStringList{"done Worker started on the code 20m", "failed What it's built on changed", "wait Waited for you 10m",
+                                             "done You retried it", "done Worker wrote the code 10m", "wait Waited for you 8m",
+                                             "done You accepted it"}));
+        QCOMPARE(t.tell(5000)["headline"].toString(), QString("Accepted · 50m in all"));
+    }
+
+    // From before the journal: its task's log and its checks, and nothing
+    // made up where they say nothing.
+    void timeline_anOlderItemWithGaps() {
+        Told t;
+        t.log(30, "tabcd.1 qtime", "lead", "report", "One.");
+        t.log(31, "Cortland", "", "review", "Checks passed: review 1 of qtime by an agent (codex, review: suggest).");
+        t.log(33, "tabcd.2 reviewer", "lead", "verdict", "Verdict, review 1 (review: suggest): send it back.\n\nIt forgets.");
+        t.log(33, "Cortland", "", "review", "For you: the reviewer would send it back; its feedback is in Send back.");
+        t.log(53, "you", "tabcd.1 qtime", "feedback", "It forgets.");
+        t.log(60, "tabcd.1 qtime", "lead", "report", "Two.");
+        // No word of when its checks ended.
+        t.log(90, "you", "tabcd.1 qtime", "accepted", "Accepted.");
+        t.it.state = State::Done;
+        t.it.acceptedBy = "you";
+        t.it.finished = Told::iso(90);
+        QCOMPARE(t.lines(500), (QStringList{"done Worker wrote the code 30m", "done Checks passed 1m", "failed Reviewer sent it back 2m",
+                                            "wait Waited for you 20m", "failed You sent it back", "done Worker fixed it 7m",
+                                            "failed Checks ended, with no result kept", "done You accepted it"}));
+        QCOMPARE(t.tell(500)["headline"].toString(), QString("Accepted · 2 rounds · 1h 30m in all"));
+
+        // The journal starts part way: the log up to there, then the journal.
+        Told j;
+        j.log(30, "tabcd.1 qtime", "lead", "report", "One.");
+        j.checks(31, "pass");
+        j.mark(45, "review", {{"with", "you"}, {"seen", true}});
+        j.running(50);
+        j.log(50, "you", "tabcd.1 qtime", "feedback", "Again.");
+        QCOMPARE(j.lines(55).mid(0, 5), (QStringList{"done Worker wrote the code 30m", "done Checks passed 1m", "wait Waited for you 19m",
+                                                     "failed You sent it back", "now Worker is fixing it"}));
+
+        // Its task file gone: the item's own times, and its kept checks. When
+        // it was sent back isn't kept, so neither turn after it has a time.
+        Told g;
+        g.r.tasks.clear();
+        g.it.started = Told::iso(0);
+        g.r.attempts << QJsonObject{{"at", Told::iso(31)}, {"report", Told::iso(30)}, {"outcome", "pass"}}
+                     << QJsonObject{{"at", Told::iso(81)}, {"report", Told::iso(80)}, {"outcome", "pass"}};
+        g.it.state = State::Done;
+        g.it.finished = Told::iso(100);
+        QCOMPARE(g.lines(500), (QStringList{"done Worker wrote the code 30m", "done Checks passed 1m", "failed You sent it back",
+                                            "done Worker fixed it", "done Checks passed 1m", "wait Waited for you 19m", "done Accepted"}));
+        // Nothing but the state it's in.
+        Told n;
+        n.r.tasks.clear();
+        QCOMPARE(n.lines(5), (QStringList{"now Worker is writing the code", "next Checks", "next Review"}));
+        QCOMPARE(n.tell(5)["headline"].toString(), QString("Writing the code"));
+        QVERIFY(timeline(make("qnone", State::Draft), {}, {}, 0).isEmpty());
+        QVERIFY(timeline(make("qnone", State::Ready), {}, {}, 0).isEmpty());
+    }
+
+    // How long a turn ran tests: two at once count once, a wait for a slot not
+    // at all, and nothing is said when any of them isn't known.
+    void timeline_keepsTheTimeTestsRan() {
+        const auto testsOf = [](const Told& t, int step = 0) {
+            return t.tell(90)["steps"].toArray().at(step).toObject()["tests_ms"].toDouble() / 60000;
+        };
+        Told t;
+        t.running(0);
+        t.event(20, "tests", {{"from", Told::iso(5)}});
+        t.event(22, "tests", {{"from", Told::iso(10)}});
+        t.event(45, "tests", {{"from", Told::iso(40)}});
+        t.report(50);
+        t.reviewing(50.5);
+        t.approved(52);
+        QCOMPARE(t.lines(90).first(), QString("done Worker wrote the code 50m"));
+        QCOMPARE(testsOf(t), 22.0);
+        Told waited = t;
+        waited.event(12, "waited", {{"from", Told::iso(6)}});
+        QCOMPARE(testsOf(waited, 1), 16.0);
+        Told unknown = t;
+        unknown.event(48, "tests", {{"from", Told::iso(30)}, {"unknown", true}});
+        QCOMPARE(testsOf(unknown), 0.0);
+        QVERIFY(!unknown.tell(90)["steps"].toArray().at(0).toObject().contains("tests_ms"));
+
+        Told none;  // its agent never said
+        none.running(0);
+        QVERIFY(!none.tell(5)["now"].toObject().contains("doing"));
+        none.report(50);
+        QVERIFY(!none.tell(51)["steps"].toArray().at(0).toObject().contains("tests_ms"));
+
+        // Now: on the worker's own step, and not while its checks wait.
+        Told now;
+        now.running(0);
+        now.live.doing = QJsonObject{{"text", "Running tests"}, {"since", Told::iso(4)}};
+        QJsonObject step = now.tell(10)["steps"].toArray().at(0).toObject();
+        QVERIFY(step["worker"].toBool());
+        QCOMPARE(step["doing"].toObject(), now.live.doing);
+        now.live.ownWaitMs = Told::at(8).toMSecsSinceEpoch();
+        step = now.tell(10)["steps"].toArray().at(1).toObject();
+        QCOMPARE(step["text"].toString(), QString("Waiting for a checks slot"));
+        QVERIFY(!step.contains("doing") && !step.contains("worker"));
+    }
+
+    // ---- What an agent is doing (agentactivity.h) ----
+
+    void activity_commandsBecomeAFewPhrases_data() {
+        QTest::addColumn<QString>("command");
+        QTest::addColumn<QString>("kind");
+        const auto rows = [](const char* kind, const QStringList& commands) {
+            for (const QString& c : commands) QTest::newRow(qPrintable(c.left(60))) << c << QString::fromLatin1(kind);
+        };
+        rows("tests", {"make test", "make -C build check", "npm test", "npm run test:unit -- --watch=false", "yarn test", "pytest -x tests/a.py",
+                       "python3 -m pytest", "cargo test --all", "cargo nextest run", "go test ./...", "ctest --output-on-failure",
+                       "bin/test daemon", "./run-tests.sh", "build/tests/queue_tests", "timeout 10m bin/test app 2>&1 | tail -20",
+                       "cd web && CI=1 npx vitest run", "bash -c 'cd x && make test'", "bash tests/run_tests.sh",
+                       "cortland-ctl verify --wait", "./gradlew :app:test", "make && make test", "set -e\nmake test",
+                       "env -u FOO mvn -q verify", "if ! make test; then echo no; fi"});
+        rows("build", {"make", "make -j8", "make -j 8 all", "bin/build", "cmake --build build", "cargo build --release", "npm run build",
+                       "go build ./...", "docker build ."});
+        rows("command", {"ls -la", "git commit -m 'make test'", "git commit -m \"fix; npm test\"", "echo make test", "grep -rn 'npm test' docs",
+                         "make install", "make deploy TEST=make", "npm install", "npm run deploy", "test -f a.txt", "cat tests/a.py",
+                         "rm -rf tests", "cat > a.sh <<'X'\nmake test\nX", "# make test\nls", "frobnicate --all", "", "'unclosed",
+                         "python3 scripts/seed.py", "cargo run", "sudo"});
+    }
+    void activity_commandsBecomeAFewPhrases() {
+        QFETCH(QString, command);
+        QFETCH(QString, kind);
+        QCOMPARE(agentactivity::kindName(agentactivity::commandKind(command)), kind);
+    }
+
+    void activity_theRepositorysChecksAreTests() {
+        QTemporaryDir dir;
+        const auto put = [&](const QString& name, const QByteArray& text) {
+            QDir().mkpath(QFileInfo(dir.filePath(name)).path());
+            QFile f(dir.filePath(name));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(text);
+        };
+        put("repo/.cortland/verify.toml", "# commands = [\"tools/old\"]\ncommands = [\n  { name = \"Lint\", run = \"tools/lint --all && tools/spell\" },\n"
+                                         "  'tools/it \"a b\"',  # \"tools/no\"\n]\n[proof]\nserve = \"tools/serve\"\n");
+        put("home/.config/cortland/config.toml", "shell = \"tools/shell\"\n[verify]\ncommands = [\"tools/mine\"]\n[queue]\nworker = \"tools/worker\"\n");
+        put("wt/.git", "gitdir: " + dir.filePath("repo").toUtf8() + "/.git/worktrees/wt\n");
+        QDir().mkpath(dir.filePath("repo/.git"));
+        QDir().mkpath(dir.filePath("repo/src/deep"));
+        for (const char* at : {"repo", "repo/src/deep", "wt"}) {
+            const QStringList checks = agentactivity::configuredChecks(dir.filePath(at), dir.filePath("home"));
+            const auto kind = [&](const char* c) { return agentactivity::kindName(agentactivity::commandKind(c, checks)); };
+            for (const char* c : {"cd x; timeout 5m tools/lint --all && tools/spell | tail", "tools/it 'a b'", "tools/mine"}) QCOMPARE(kind(c), QString("tests"));
+            for (const char* c : {"tools/lint", "tools/old", "tools/no", "tools/serve", "tools/shell", "tools/worker", "tools/it a b"})
+                QCOMPARE(kind(c), QString("command"));
+        }
+        QVERIFY(agentactivity::configuredChecks("", "").isEmpty());
+    }
+
+    // What each agent's hook sends, and what leaves it: a kind and opaque ids,
+    // never the command, a path or a secret.
+    void activity_fromEachAgentsPayload() {
+        const auto from = [](const char* json, bool busy = true) {
+            const QJsonDocument doc = QJsonDocument::fromJson(json);
+            if (!doc.isObject()) qFatal("bad payload: %s", json);
+            return agentactivity::fromPayload(doc.object(), busy, {});
+        };
+        using O = QJsonObject;
+        // Claude Code 2.1.358, as captured.
+        QCOMPARE(from(R"({"session_id":"s","cwd":"/r","permission_mode":"default","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"make test","description":"Run make test"},"tool_use_id":"toolu_1"})"),
+                 (O{{"event", "start"}, {"kind", "tests"}, {"id", "toolu_1"}}));
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"make test"},"tool_response":{"stdout":"ok"},"tool_use_id":"toolu_1","duration_ms":2024})"),
+                 (O{{"event", "end"}, {"kind", "tests"}, {"id", "toolu_1"}, {"ms", 2024}}));
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"false"},"error":"Exit code 1","tool_use_id":"t"})"),
+                 (O{{"event", "end"}, {"kind", "command"}, {"id", "t"}}));
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"npm test"},"tool_response":{"backgroundTaskId":"b1"},"tool_use_id":"t"})")["background"].toBool(), true);
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"/r/hunter2.txt"},"tool_use_id":"t","agent_id":"a7"})"),
+                 (O{{"event", "start"}, {"kind", "read"}, {"id", "t"}, {"agent", "a7"}}));
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_path":"/r/a"},"tool_use_id":"t"})")["kind"].toString(), QString("edit"));
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"PreToolUse","tool_name":"mcp__x__y","tool_input":{},"tool_use_id":"t"})")["kind"].toString(), QString("tool"));
+        QVERIFY(from(R"({"cwd":"/r","hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{"prompt":"make test"},"tool_use_id":"t"})").isEmpty());
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"UserPromptSubmit","prompt":"make test"})"), (O{{"event", "turn"}}));
+        const char* stop = R"({"cwd":"/r","hook_event_name":"Stop","background_tasks":[{"id":"b","type":"shell","status":"running","command":"sleep 3"},{"id":"c","type":"shell","status":"running","command":"bin/test"}]})";
+        QCOMPARE(from(stop), (O{{"event", "wait"}, {"kind", "tests"}}));
+        QVERIFY(from(stop, false).isEmpty());
+        // Codex 0.180.0, by its hook schema: it says a tool starts, and Cortland
+        // hears no end, so nothing is sent and there's no line.
+        for (const char* p : {R"({"cwd":"/r","hook_event_name":"PreToolUse","model":"m","permission_mode":"default","session_id":"s","tool_input":{"command":"cargo test"},"tool_name":"Bash","tool_use_id":"call_1","transcript_path":null,"turn_id":"u"})",
+                              R"({"cwd":"/r","hook_event_name":"UserPromptSubmit","model":"m","permission_mode":"default","session_id":"s","prompt":"make test","transcript_path":null,"turn_id":"u"})"})
+            QVERIFY(from(p).isEmpty());
+        // Antigravity 1.6.4: its hooks reference.
+        QCOMPARE(from(R"({"conversationId":"v","rootConversationId":"v","hookEventName":"PreToolUse","cwd":"/r","stepIdx":3,"toolCall":{"id":"k","name":"run_command","args":{"CommandLine":"npm test","WaitMsBeforeAsync":5000}}})"),
+                 (O{{"event", "start"}, {"kind", "tests"}, {"id", "k"}}));
+        QCOMPARE(from(R"({"conversationId":"w","rootConversationId":"v","hookEventName":"PostToolUse","cwd":"/r","toolCall":{"id":"k","name":"run_command","args":{"CommandLine":"npm test","WaitMsBeforeAsync":5000}},"result":"x"})"),
+                 (O{{"event", "end"}, {"kind", "tests"}, {"id", "k"}, {"agent", "w"}, {"async_ms", 5000}}));
+        QCOMPARE(from(R"({"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"/r/a"}}})"), (O{{"event", "start"}, {"kind", "read"}}));
+        QCOMPARE(from(R"({"hookEventName":"PreInvocation","conversationId":"v"})"), (O{{"event", "turn"}}));
+        QCOMPARE(from(R"({"hookEventName":"Stop","fullyIdle":false})"), (O{{"event", "wait"}}));
+        // One that says nothing of it.
+        for (const char* p : {"{}", R"({"message":"hi"})", R"({"hook_event_name":"PreToolUse"})", R"({"hook_event_name":"Notification"})"})
+            QVERIFY(from(p).isEmpty());
+
+        // A secret in the command, the path, the text or a check goes nowhere.
+        for (const char* p : {R"({"cwd":"/r/hunter2","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"TOKEN=hunter2 make test --key hunter2","description":"hunter2"},"tool_use_id":"t"})",
+                              R"({"cwd":"/r","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"curl -H 'Authorization: hunter2' x"},"tool_response":{"stdout":"hunter2"},"tool_use_id":"t"})",
+                              R"({"cwd":"/r","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"/hunter2","content":"hunter2"},"tool_use_id":"t"})",
+                              R"({"hookEventName":"PreToolUse","cwd":"/r","toolCall":{"id":"k","name":"run_command","args":{"CommandLine":"deploy hunter2"}}})"}) {
+            const O sent = from(p);
+            QVERIFY(!sent.isEmpty());
+            QVERIFY2(!QJsonDocument(sent).toJson().contains("hunter2"), QJsonDocument(sent).toJson().constData());
+        }
+    }
+
+    // The line follows the tools, and goes when that can't be told.
+    void activity_neverShowsAnOldOne() {
+        using agentactivity::Tracker;
+        using Runs = QList<Tracker::TestRun>;
+        const auto ev = [](const char* event, const char* kind = "", const char* id = "", QJsonObject more = {}) {
+            more["event"] = event;
+            if (*kind) more["kind"] = kind;
+            if (*id) more["id"] = id;
+            return more;
+        };
+        const auto says = [](const Tracker& t) { return t.doing()["text"].toString(); };
+        Tracker t;
+        QVERIFY(t.doing().isEmpty());  // nothing sent
+        QVERIFY(t.take(ev("turn"), 1000).isEmpty());
+        QCOMPARE(says(t), QString("Thinking"));
+        QVERIFY(t.take(ev("start", "tests", "a"), 2000).isEmpty());
+        QCOMPARE(says(t), QString("Running tests"));
+        QCOMPARE(t.take(ev("end", "tests", "a"), 62000), (Runs{{2000, 62000}}));
+        QCOMPARE(says(t), QString("Thinking"));
+
+        // A missed end: the next tool takes its place, and it isn't back after.
+        t.take(ev("start", "tests", "b"), 70000);
+        t.take(ev("start", "read", "c"), 80000);
+        QCOMPARE(says(t), QString("Reading the code"));
+        t.take(ev("end", "read", "c"), 81000);
+        QCOMPARE(says(t), QString());  // b may run still, or not
+        t.take(ev("start", "edit", "d"), 82000);
+        t.take(ev("end", "edit", "d"), 83000);
+        QCOMPARE(says(t), QString("Thinking"));
+        QCOMPARE(t.ended(), (Runs{{70000, 0}}));  // for how long, nobody knows
+        QVERIFY(t.doing().isEmpty());
+
+        // The turn ends with one open; the next prompt clears it too.
+        t.take(ev("start", "tests", "e"), 90000);
+        QCOMPARE(t.take(ev("turn"), 95000), (Runs{{90000, 0}}));
+        QCOMPARE(says(t), QString("Thinking"));
+
+        // It asks the person: no line, till the next word. Its own count of
+        // the time leaves the wait out.
+        t.take(ev("start", "tests", "f"), 100000);
+        t.asked();
+        QVERIFY(t.doing().isEmpty());
+        QCOMPARE(t.take(ev("end", "tests", "f", {{"ms", 5000}}), 200000), (Runs{{195000, 200000}}));
+        t.take(ev("start", "tests", "g"), 210000);
+        t.asked();
+        QCOMPARE(t.take(ev("end", "tests", "g"), 220000), (Runs{{210000, 0}}));
+
+        // In the background: over for the agent only.
+        t.take(ev("start", "tests", "h"), 230000);
+        QCOMPARE(t.take(ev("end", "tests", "h", {{"background", true}, {"ms", 2}}), 231000), (Runs{{230000, 0}}));
+        t.take(ev("wait", "tests"), 240000);
+        QCOMPARE(says(t), QString("Running tests"));
+        t.take(ev("wait"), 241000);
+        QVERIFY(t.doing().isEmpty());
+        t.take(ev("start", "tests", "i"), 250000);
+        QCOMPARE(t.take(ev("end", "tests", "i", {{"async_ms", 5000}}), 260000), (Runs{{250000, 0}}));
+        // An end whose start never came.
+        QCOMPARE(t.take(ev("end", "tests", "zz"), 270000), (Runs{{270000, 0}}));
+
+        // Nonsense changes nothing.
+        Tracker odd;
+        for (const QJsonObject& o : {QJsonObject(), ev("start"), ev("start", "rm -rf /"), ev("boo", "tests")}) QVERIFY(odd.take(o, 1).isEmpty());
+        QVERIFY(odd.doing().isEmpty());
+    }
+
+    void timeline_firstSentenceIsPlain() {
+        QCOMPARE(firstSentence("## Why\n\n- **Enter** is `lost` when you type. It's in\na.cpp"), QString("Enter is lost when you type."));
+        QCOMPARE(firstSentence("In src/a.cpp:12 a value, e.g. this one, goes\nmissing. Then more."),
+                 QString("In src/a.cpp:12 a value, e.g. this one, goes missing."));
+        QCOMPARE(firstSentence("```\ncode\n```\n[A link](http://x) breaks!"), QString("A link breaks!"));
+        QCOMPARE(firstSentence("No end\n\nNext"), QString("No end"));
+        QVERIFY(firstSentence(QString("word ").repeated(100)).size() <= 180);
+        QCOMPARE(firstSentence(""), QString());
     }
 };
 

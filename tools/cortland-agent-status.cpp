@@ -1,12 +1,15 @@
 // cortland-agent-status: called by agent hooks (Claude Code, Codex, Pi, agy)
 // to tell Cortland what the agent is doing, and (`edit-gate`) to route a Claude
 // Code or agy file edit through Cortland's approval desk. `busy` also tells an
-// agent whose person asked for proof how to send it. docs/protocol.md §5–7.
+// agent whose person asked for proof how to send it. A report also says what
+// the agent is doing, as one of a few kinds (src/agentactivity.h): never the
+// command or the path. docs/protocol.md §5–7.
 //
 // A hook must never disrupt the agent: every failure exits 0 silently, and
 // the edit gate prints nothing when it can't get a decision, so the agent
 // falls back to its own permission prompt.
 
+#include "../src/agentactivity.h"
 #include "../src/pathutil.h"
 #include "../src/proofask.h"
 #include "agentancestry.h"
@@ -61,11 +64,16 @@ bool reportOverTty(const QString& status) {
     return ok;
 }
 
-bool reportOverSocket(const QString& status) {
+// `activity`: what the agent is doing (agentactivity::fromPayload), or {}.
+// `told`: the terminal has the status already, so only the activity counts.
+bool reportOverSocket(const QString& status, const QJsonObject& activity, bool told) {
     const QString pane = qEnvironmentVariable("CORTLAND_PANE_ID");
     if (pane.isEmpty()) return false;
-    return ipc::sendFireAndForget(
-        {{"action", "agent_status"}, {"pane_id", pane}, {"status", status}, {"protocol_version", kProtocolVersion}});
+    QJsonObject request{
+        {"action", "agent_status"}, {"pane_id", pane}, {"status", status}, {"protocol_version", kProtocolVersion}};
+    if (!activity.isEmpty()) request["activity"] = activity;
+    if (told) request["activity_only"] = true;
+    return ipc::sendFireAndForget(request);
 }
 
 QByteArray procFile(pid_t pid, const char* name) {
@@ -186,7 +194,10 @@ int runStatus(const QString& arg) {
         // answer, not the person's.
         if (qEnvironmentVariable("CORTLAND_ACTIVE_APPROVAL_REVIEWER") == "auto_review") status = "gated";
     }
-    if (!reportOverTty(status)) reportOverSocket(status);
+    const QJsonObject activity =
+        status == "busy" ? agentactivity::fromPayload(payload, true, qEnvironmentVariable("HOME")) : QJsonObject();
+    const bool told = reportOverTty(status);
+    if (!told || !activity.isEmpty()) reportOverSocket(status, activity, told);
     if (status == "busy") noteProofAsk(payload);
     return 0;
 }

@@ -1319,7 +1319,7 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   a worker in a tab after its turn, as for any pane; the queue's own round is
   separate.
   Only a worker whose program has ended needs one: with none open its checks
-  wait, however long ("Checking · waiting for a window", no slot held), and
+  wait, however long ("Waiting for a window to run its checks in", no slot held), and
   start by themselves once one attaches; that window closing while they run
   ends them ("checks couldn't run"), yours to recheck. Dropping, retrying or a stale
   item leaves the line; checks already running finish and their result is
@@ -1661,8 +1661,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   meanwhile, and the wait comes out of its clock as it ends (`running_since`
   moves later). Cortland keeps the clock on
   the item (`ran_secs`, what this run ran before now, and `running_since`,
-  when its current stretch began), and the panel's "Running · 25m" is that
-  time. An item whose file sets no `timeout:` gets `[queue] timeout` (default
+  when its current stretch began), and the item's
+  limit goes by that time. An item whose file sets no `timeout:` gets `[queue] timeout` (default
   `3h`; `0` or `off`: none); its own `timeout:` always wins.
 - **A timeout is a pause:** past its limit, the worker's process is stopped
   (its pane stays, to read) and the item goes to review with "timed out after
@@ -1731,7 +1731,7 @@ processes behind and never touches your running Cortland. Its sign-off says
 what it tried, or that it only read the change; trying nothing isn't a reason
 for `send_back` or `needs_you`. From the moment its checks pass (while its
 reviewer is still starting, too: `review_pending`) until its verdict, the
-item stays in `review` but isn't yours yet: it's off Needs you, its station says "Agent reviewing…"
+item stays in `review` but isn't yours yet: it's off Needs you, its station says "The reviewer is looking at it"
 with no Accept or Send back, and `queue accept` / `queue send-back` are
 refused (deciding then would race its verdict: it would land on an accepted
 item, or its send back and fix items apply to work you approved). Once the
@@ -1745,7 +1745,7 @@ still opening closes as soon as it opens. With `review: off`, or when the
 reviewer can't start, the item is yours as soon as its checks pass.
 
 **With no window open** nothing can show the reviewer's pane, so the review
-waits: "Checks passed · review waits for a window", still under review and
+waits: "Waiting for a window to start its review in", still under review and
 not yours (no Needs you, notification or verdict), across a `cortlandd`
 restart or upgrade too. It starts by itself, once, when a window opens (once
 the window has its worker's pane back, or after 10 seconds). A window that
@@ -2255,9 +2255,9 @@ worker's session is gone: …"), and Retry starts over on a fresh branch, or
   attaches (the task file says "it resumes once a Cortland window is
   open"), as the runner's starts wait for one.
   While it runs, the panel says so after the time, which the resume started
-  over: "Running · 2m · Recovered once" ("twice", "3 times"), after any
-  background shells. A narrow panel's rows say only "Running", as always; the
-  drawer has the whole line, and under it that Cortland resumed the worker's
+  over: "Writing the code · 2m (1h 04m in all) · Recovered once" ("twice",
+  "3 times"), after any background shells. A narrow panel's rows say only
+  "Writing the code"; the drawer has the whole line, and under it that Cortland resumed the worker's
   conversation, how many times, and that the timer measures the current run.
   Your own Resume and a replaced reviewer don't count.
 
@@ -2388,9 +2388,11 @@ sketched below where they differ.
   whose PR is open, or that a draft fix holds, isn't counted.
 - **Ids and PR numbers:** you talk about work by id, so the panel shows it.
   The line under a station's, a fix's or a finished phase's title starts with
-  its id, then its PR ("q9z7u · PR #37 · Running · 14m"; the sidebar has only
-  the status's first part, "Running", but all of an accepted item's that waits
-  for its base). The PR is its stack's, or the loose
+  its id, then its PR and its current step, with the step's own time and the
+  whole item's ("q9z7u · PR #37 · Fixing what the reviewer found · round 3 ·
+  2m (1h 16m in all)"; The timeline). The sidebar has only the step, with the
+  rest as its tooltip, but all of an accepted item's status that waits for its
+  base. The PR is its stack's, or the loose
   item's. A card's first line has them too: "Review · q9z7u · PR #7 · Search
   sort", "Stack ready · s1abc · one PR onto main", "PR #7 open · s1abc · onto
   main", and the card's words below it then say only "PR". A track's count
@@ -2418,9 +2420,15 @@ sketched below where they differ.
   waiting for a PR".
   A fix whose owner is gone, dropped or in a stack shows as an item itself.
   Dragging a loose item takes its fixes along.
-- **Detail drawer** slides in from the right (no modal): id, stack, status,
-  worker, branch, base, after, spec, report, evidence, checks, and actions by state
-  (feedback box for Send back, answer box for Blocked). **Risk warnings**
+- **Detail drawer** slides in from the right (no modal): id, stack, title and
+  the current step; then what needs you, open (a question with its answer box,
+  a review's verdict with the feedback box and Accept and Send back, warnings,
+  its PR's next step); then the timeline (The timeline). Under it the long
+  text, each a closed row that opens on a click: Original request (the spec),
+  Done when, Report, Evidence, Agent review and Checks. A link to one (the
+  review box's "3 screenshots", Check output) opens it. Last its fixes, its
+  lead's answers, its worker, branch, base and after, and the other actions
+  for its state. **Risk warnings**
   lists what the risky change alarm has for the item's worker, as the Agents
   panel shows it; you ignore one there.
 - **Past runs** under the tracks, folded until you open it (its header
@@ -2432,7 +2440,7 @@ sketched below where they differ.
   and the reviewer's sign-off, its fixes under it, the branch left for the
   PR (a tap copies it) and the PR once Open PR made or found one (kept on
   the stack, or the loose item, as `pr:`). In the sidebar a run opens to
-  that list on a tap. A phase or item opens the drawer read only: its
+  that list on a tap. A phase or item opens the drawer read only: its timeline and its
   record (when it was accepted or dropped, and by whom, the PR, spec,
   report, evidence, reviews and checks) with no Start, Accept, Send back,
   Add fix or Drop. Showing them asks git nothing: `queue_list` skips the
@@ -2452,7 +2460,7 @@ sketched below where they differ.
   track's dots and its n/m are its phases there, and the count's tooltip has
   the fixes too.
 - **Fixes in the drawer:** an item's drawer, at both widths, lists its fixes
-  right under its title, each fix of a fix set in under that one, with its id,
+  under those rows, each fix of a fix set in under that one, with its id,
   status, when a draft would run, and the actions for its state: Mark ready,
   Move to draft, Review, Answer…, Retry, Open diff. A fix's title opens its
   own drawer, with the rest (Drop, its spec, report and checks). From Past
@@ -2513,6 +2521,61 @@ A sidebar panel (QML, next to Agents) for the focused pane's repo:
   a spec from a template). While paused with ready items: "Runner paused · N
   ready items wait"; ready items say "Waiting for the runner",
   and the drawer has its own Start (the sidebar's drawer covers the header).
+
+### The timeline
+
+An item's drawer shows its steps in order, each with how long it took, so you
+can see where the time went and why it went round again:
+
+    Fixing what the reviewer found · round 3 · 2h 19m so far
+
+    ✓ Worker wrote the code                          50m
+        22m of it running tests
+    ✓ Checks passed                                  <1m
+    ✕ Reviewer sent it back                           1m
+        A question reaches you while the lead is still working.
+    ✓ Worker fixed it                                18m
+    …
+    ● Worker is fixing it                            12m
+        Running tests · 6m
+    ○ Checks
+    ○ Review
+
+- **Steps:** the worker's turns, its checks (passed, or which failed), reviews
+  and their verdict, questions and who answered, retries, restarts and stops,
+  and accepted. A wait (for a checks slot, a window, the lead, you, or the item
+  it's after) is a step of its own from a minute on, and isn't counted in the
+  worker's, the checks' or the review's time. The wait of the worker's own checks for a slot
+  comes before the turn it was in.
+- **Why it went back** is the first sentence of the feedback, at most two lines.
+  A reviewer's brief asks for one that says what's wrong plainly, for someone
+  who hasn't read the code. The step opens to all of it; checks open to each
+  check with its time, a worker's finished turn to its report, a question to
+  the question and its answer.
+- **What the worker is doing** is a line under its step, live: "Running tests ·
+  6m", "Building", "Reading the code", "Editing files", "Running a command",
+  "Using a tool" or "Thinking". It comes from the agent's own hooks
+  (protocol.md §7.6), and the command itself is never shown or kept. An agent
+  that doesn't say has no line, and neither does one that needs you or whose
+  turn ended. Codex workers show no line for now, nor their time in tests: Cortland
+  has no hook for the end of Codex's tools, so a line would outlive the tool, and
+  adding one is a hook each person must trust in Codex's `/hooks` first.
+- **Time in tests:** a worker's finished turn says how much of it ran tests
+  ("22m of it running tests"), from a minute on, waits for a slot left out. Not
+  when some run's time isn't known: its end was missed, or it ran in the
+  background.
+- **Rounds** count what the reviewer, the lead or you sent back. Checks that
+  failed and went back by themselves don't start another. Past eight steps the
+  earlier rounds fold into one line ("2 earlier rounds · 1h 10m") that opens.
+- **Where it comes from:** cortlandd builds the list (`src/queuetimeline.h`) and
+  `queue show` returns it as `timeline`; `queue list`'s items have the step
+  that's going on as `step`. The panel's rows, cards and drawer say it from
+  those. The times are in `.cortland/queue/reports/<id>.timeline.jsonl`, a line
+  each time the item moves on (and one for each test run of its worker's: when,
+  never what), so they survive a restart and a retry; the texts
+  are the task files', the kept checks' and the reviews'. For an item from
+  before that file, the steps come from those alone, and a time they don't have
+  is left out.
 
 ## Past runs and retention
 

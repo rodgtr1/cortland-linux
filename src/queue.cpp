@@ -1,6 +1,7 @@
 #include "queue.h"
 #include "queuenext.h"
 #include "queueoverlap.h"
+#include "queuetimeline.h"
 
 #include "taskboard.h"
 
@@ -1677,11 +1678,15 @@ FixPlace placeFix(Stack& stack, QList<Item>& items, const QString& fixId) {
 }
 
 bool createItem(const QString& dir, const Item& it, QString* error) {
-    return taskboard::createNew(itemPath(dir, it.id), renderItem(it), error, false);
+    if (!taskboard::createNew(itemPath(dir, it.id), renderItem(it), error, false)) return false;
+    noteTimeline(dir, it);
+    return true;
 }
 
 bool saveItem(const QString& dir, const Item& it, QString* error) {
-    return taskboard::save(itemPath(dir, it.id), renderItem(it), error);
+    if (!taskboard::save(itemPath(dir, it.id), renderItem(it), error)) return false;
+    noteTimeline(dir, it);  // its step, if this moved it on
+    return true;
 }
 
 bool createStack(const QString& dir, const Stack& st, QString* error) {
@@ -2760,7 +2765,9 @@ QString reviewerPart(const Item& it, const QString& checks, const QString& evide
         "When all that's left is known already, give accept, naming what has it: follow_ups needs an item you added. "
         "Never leave a finding out: each is added or in your sign-off.\n"
         "- send_back: it doesn't do what the spec asks yet. The text is your feedback to the worker: what's "
-        "wrong, where, and what done looks like.\n"
+        "wrong, where, and what done looks like. Its first sentence stands alone, as the item's timeline shows it "
+        "as why it went back: short and plain, what goes wrong for whoever uses it, for someone who hasn't read "
+        "the code (no file names, functions or line numbers: they come after it).\n"
         "- needs_you: only for what isn't yours to decide or judge: a change of scope, a product choice, "
         "something you can't judge; and a change to the interface you can't see (no screenshots of it%2). The "
         "text says what the person must decide.\n"
@@ -4265,9 +4272,14 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         if (r == QLatin1String("draft")) return QStringLiteral("dashed");
         return QStringLiteral("ring");
     };
-    auto statusOf = [&](const QJsonObject& o) -> QString {
+    auto statusOf = [&](const QJsonObject& o, bool soFar = false) -> QString {
         const QString st = str(o, "state");
         const QString fixOf = str(o, "fix_of");
+        // Its current step, in its timeline's words (queuetimeline.h); what
+        // only its state says follows its times. `soFar`: the drawer's
+        // headline, with the whole item's time.
+        const QJsonObject now = o.value(QStringLiteral("step")).toObject();
+        const QString step = soFar ? stepHeadline(now, nowMs) : stepLine(now, nowMs);
         if (st == QLatin1String("running")) {
             // This run's running time (not checks, review or waiting): its
             // clock, else (an item from before it) since it started.
@@ -4277,7 +4289,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             if (since.isValid() || ran > 0)
                 e = minutesText(ran + (since.isValid() ? qMax<qint64>(0, (nowMs - since.toMSecsSinceEpoch()) / 1000) : 0));
             if (e.isEmpty()) e = elapsedText(str(o, "started"), nowMs);
-            QString out = e.isEmpty() ? QStringLiteral("Running") : QStringLiteral("Running · %1").arg(e);
+            QString out = !step.isEmpty() ? step : e.isEmpty() ? QStringLiteral("Running") : QStringLiteral("Running · %1").arg(e);
             // Its turn ended with background shells still running (cortlandd's "shells").
             if (const int n = o.value(QStringLiteral("shells")).toInt(); n > 0)
                 out += n == 1 ? QStringLiteral(" · waiting on 1 background shell")
@@ -4293,9 +4305,13 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         if (st == QLatin1String("checking")) {
             // Its checks wait for the repository's heavy-check permit (cortlandd's "waiting").
             const QString waiting = str(o, "waiting");
+            static const QRegularExpression line(QStringLiteral("(\\d+) of (\\d+) in line"));
+            if (!step.isEmpty()) {
+                const auto m = line.match(waiting);
+                return m.hasMatch() ? step + QStringLiteral(" · %1 of %2 in line").arg(m.captured(1), m.captured(2)) : step;
+            }
             if (waiting.isEmpty()) return QStringLiteral("Checking");
             if (o.value(QStringLiteral("waits_for_window")).toBool()) return QStringLiteral("Checking · waiting for a window");
-            static const QRegularExpression line(QStringLiteral("(\\d+) of (\\d+) in line"));
             if (const auto m = line.match(waiting); m.hasMatch())
                 return QStringLiteral("Checking · waiting its turn, %1 of %2 in line").arg(m.captured(1), m.captured(2));
             return QStringLiteral("Checking · waiting its turn");
@@ -4305,25 +4321,31 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             // The agent review, once checks passed: running, or its verdict.
             // Not yours yet: no decision until its verdict lands.
             if (str(o, "agent_review") == QLatin1String("reviewing")) {
+                if (!step.isEmpty()) return step;  // a wait for a window too
                 if (!o.value(QStringLiteral("waits_for_window")).toBool()) return QStringLiteral("Agent reviewing\u2026");
                 return (checks == QLatin1String("none") ? QStringLiteral("No checks") : QStringLiteral("Checks passed")) +
                        QStringLiteral(" · review waits for a window");
             }
             // Its send back is the lead's to decide first (leadHas).
-            if (!str(o, "lead_asked").isEmpty()) return QStringLiteral("With its lead");
+            if (!str(o, "lead_asked").isEmpty()) return step.isEmpty() ? QStringLiteral("With its lead") : step;
             // Paused at its time limit: Resume carries it on.
             if (const QString limit = str(o, "timed_out"); !limit.isEmpty())
-                return QStringLiteral("Timed out after %1").arg(limit);
-            if (const QString v = verdictLabel(str(o, "verdict")); !v.isEmpty())
-                return QStringLiteral("Review · agent: %1").arg(v);
-            if (checks == QLatin1String("pass")) return QStringLiteral("Review · checks pass");
-            if (checks == QLatin1String("fail")) return QStringLiteral("Review · checks failing");
-            if (checks == QLatin1String("none")) return QStringLiteral("Review · no checks");
+                return step.isEmpty() ? QStringLiteral("Timed out after %1").arg(limit)
+                                      : step + QStringLiteral(" · timed out after %1").arg(limit);
+            const QString what = step.isEmpty() ? QStringLiteral("Review") : step;
+            if (const QString v = verdictLabel(str(o, "verdict")); !v.isEmpty()) return what + QStringLiteral(" · agent: %1").arg(v);
+            if (checks == QLatin1String("pass")) return what + QStringLiteral(" · checks pass");
+            if (checks == QLatin1String("fail")) return what + QStringLiteral(" · checks failing");
+            if (checks == QLatin1String("none")) return what + QStringLiteral(" · no checks");
             const QString reason = str(o, "reason");
-            return reason.isEmpty() ? QStringLiteral("Review") : QStringLiteral("Review · %1").arg(reason);
+            return reason.isEmpty() ? what : what + QStringLiteral(" · %1").arg(reason);
         }
         if (st == QLatin1String("blocked")) {
             const QString kind = str(o, "blocked_kind");
+            if (!step.isEmpty())
+                return !str(o, "lead_asked").isEmpty() && str(o, "lead_delivered").isEmpty()
+                           ? step + QStringLiteral(" · on its way to the lead")
+                           : step;
             if (kind == QLatin1String("prompt")) return QStringLiteral("Blocked · at a prompt");
             if (kind == QLatin1String("sandbox")) return QStringLiteral("Blocked · sandbox denied");
             if (kind == QLatin1String("limit")) return QStringLiteral("Blocked · usage limit");
@@ -4335,7 +4357,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                                                           : QStringLiteral("Blocked · asked the lead");
             return QStringLiteral("Blocked · asks you");
         }
-        if (st == QLatin1String("stale")) return QStringLiteral("Stale · base changed");
+        if (st == QLatin1String("stale")) return (step.isEmpty() ? QStringLiteral("Stale") : step) + QStringLiteral(" · base changed");
         if (st == QLatin1String("done")) return QStringLiteral("Done");
         if (st == QLatin1String("dropped")) return QStringLiteral("Dropped");
         if (st == QLatin1String("draft")) {
@@ -4409,6 +4431,7 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                                        ? QStringLiteral("filled")
                                        : dotOf(r);
         s[QStringLiteral("status")] = statusOf(s);
+        if (s.contains(QStringLiteral("step"))) s[QStringLiteral("headline")] = statusOf(s, true);
         s[QStringLiteral("where")] = str(s, "stack").isEmpty() ? QStringLiteral("Loose item") : stackTitle(str(s, "stack"));
         if (const QString pr = itemPrLabel(id); !pr.isEmpty()) s[QStringLiteral("pr_label")] = pr;
         s[QStringLiteral("worker_short")] = workerOf(s);

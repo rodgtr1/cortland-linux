@@ -80,6 +80,10 @@ QueueModel::QueueModel(QObject* parent) : QObject(parent) {
         if (root.isEmpty() || (m_root.isEmpty() && m_countRoot.isEmpty()) || root == m_root || root == m_countRoot)
             scheduleRefresh();
     });
+    connect(QueueEvents::instance(), &QueueEvents::doingChanged, this, &QueueModel::doingChanged);
+    connect(this, &QueueModel::changed, this, [this] {
+        if (std::exchange(m_doingRoot, m_root) != m_root) emit doingChanged();
+    });
     connect(QueueEvents::instance(), &QueueEvents::mergeLine, this, [this](const QString& root, const QVariantMap& line) {
         if (!root.isEmpty() && root == m_root) emit mergeLine(line);
     });

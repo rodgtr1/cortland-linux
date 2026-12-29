@@ -86,6 +86,7 @@
 #include "sessionstore.h"
 #include "singleinstance.h"
 #include "queue.h"
+#include "queuetimeline.h"
 #include "followupfixture.h"
 #include "queueexplain.h"
 #include "queuenext.h"
@@ -871,6 +872,15 @@ static int queueTaskFiles(const QueueTabRig& q) {
 // the rig's `verdict` file, after adding a fix item for follow_ups. Both
 // first try a verdict from the worker's pane, which must be refused. The test
 // sets q.rig.ipc (wire) before ready().
+// A timeline's steps as "<state> <text>" (queue_show's `timeline`).
+QStringList stepsOf(const QJsonObject& timeline) {
+    QStringList out;
+    for (const QJsonValue& v : timeline.value(QStringLiteral("steps")).toArray())
+        out << v.toObject().value(QStringLiteral("state")).toString() + QLatin1Char(' ') + v.toObject().value(QStringLiteral("text")).toString();
+    return out;
+}
+QDateTime clockOf(const QString& iso) { return QDateTime::fromString(iso, Qt::ISODateWithMs); }
+
 struct ReviewRig {
     QueueTabRig q;
     QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
@@ -12321,6 +12331,12 @@ private slots:
         const qint64 moved = began.secsTo(runningSince(r, waits));
         QVERIFY2(moved >= 4 && moved <= 6, qPrintable(QString::number(moved)));
         QCOMPARE(r.item(waits)->state, queue::State::Running);
+        // Its timeline knows of the wait, so it isn't the worker's time.
+        qint64 kept = 0;
+        for (const QJsonObject& e : queue::loadTimeline(r.q.qdir, waits))
+            if (e.value(QStringLiteral("event")).toString() == QLatin1String("waited"))
+                kept += clockOf(e.value(QStringLiteral("from")).toString()).msecsTo(clockOf(e.value(QStringLiteral("at")).toString()));
+        QVERIFY2(kept >= 3500 && kept <= 6500, qPrintable(QString::number(kept)));
         // Neither the permit's holder nor a wait someone else asks for changes a clock.
         const QDateTime holder = runningSince(r, holds), after = runningSince(r, waits);
         const QString pane = r.show(waits).value(QStringLiteral("pane")).toString();
@@ -12330,6 +12346,117 @@ private slots:
         QVERIFY(!replyOf(f).value(QStringLiteral("ok")).toBool());
         QCOMPARE(runningSince(r, waits), after);
         QCOMPARE(runningSince(r, holds), holder);
+    }
+
+    // What a worker is doing, from its hooks through the real helper: in
+    // queue_show and to the windows, gone with the tool, the turn or the
+    // program, and never the command. Its tests' time stays in the timeline.
+    void queueSaysWhatAWorkerIsDoing() {
+        const QString helper = NestRig::helper("cortland-agent-status");
+        if (!QFileInfo(helper).isExecutable()) QSKIP("the agent helpers aren't built in build/tools");
+        if (QStandardPaths::findExecutable(QStringLiteral("setsid")).isEmpty()) QSKIP("setsid not installed");
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        const QString id = QStringLiteral("qdoes"), quiet = QStringLiteral("qmute");
+        QVERIFY(toldWorkers(r, "", {id, quiet}));
+        QStringList pushed, pushedQuiet;
+        QByteArray wire;
+        QObject::connect(&r.q.win, &DaemonControlClient::stateEvent, &r.q.window->context, [&](const QJsonObject& e) {
+            wire += QJsonDocument(e).toJson();
+            if (e.value(QStringLiteral("kind")).toString() == QLatin1String("queue_activity"))
+                (e.value(QStringLiteral("id")).toString() == id ? pushed : pushedQuiet) << e.value(QStringLiteral("doing")).toObject().value(QStringLiteral("text")).toString();
+        });
+        const auto doing = [&](const QString& of) {
+            const QJsonObject tl = r.show(of).value(QStringLiteral("timeline")).toObject();
+            for (const QJsonValue& v : tl.value(QStringLiteral("steps")).toArray())
+                if (const QJsonObject s = v.toObject(); s.contains(QStringLiteral("doing")))
+                    return s.value(QStringLiteral("doing")).toObject().value(QStringLiteral("text")).toString();
+            return QString();
+        };
+        // A hook without a terminal, as Claude Code's (`setsid`), or with one.
+        const auto hook = [&](const char* status, const QByteArray& payload, bool tty = false) {
+            tell(r, id, "printf '%s' '" + payload + "' | " + (tty ? "" : "setsid -w ") + "'" + helper.toUtf8() + "' " + status + "\n");
+        };
+        const auto claude = [](const char* event, const char* tool, const char* key, const char* value, const char* more = "") {
+            return QByteArray("{\"cwd\":\"/tmp\",\"hook_event_name\":\"") + event + "\",\"tool_name\":\"" + tool + "\",\"tool_use_id\":\"t1\",\"tool_input\":{\"" +
+                   key + "\":\"" + value + "\"}" + more + "}";
+        };
+        hook("busy", "{\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"hunter2\"}");
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QStringLiteral("Thinking"), 10000);
+        hook("busy", claude("PreToolUse", "Bash", "command", "TOKEN=hunter2 bin/test daemon"));
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QStringLiteral("Running tests"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(pushed.contains(QStringLiteral("Running tests")), 5000);
+        QCOMPARE(doing(quiet), QString());  // its agent says nothing
+        QTest::qWait(1200);
+        hook("busy", claude("PostToolUse", "Bash", "command", "TOKEN=hunter2 bin/test daemon"));
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QStringLiteral("Thinking"), 10000);
+        const auto testRuns = [&] {
+            QList<QJsonObject> out;
+            for (const QJsonObject& e : queue::loadTimeline(r.q.qdir, id))
+                if (e.value(QStringLiteral("event")).toString() == QLatin1String("tests")) out << e;
+            return out;
+        };
+        QCOMPARE(testRuns().size(), 1);
+        QVERIFY(!testRuns().first().contains(QStringLiteral("unknown")));
+        const qint64 ran = clockOf(testRuns().first().value(QStringLiteral("from")).toString())
+                               .msecsTo(clockOf(testRuns().first().value(QStringLiteral("at")).toString()));
+        QVERIFY2(ran >= 1000 && ran < 20000, qPrintable(QString::number(ran)));
+
+        // By its terminal too: the status there, what it does by the socket.
+        hook("busy", "{\"hookEventName\":\"PreToolUse\",\"toolCall\":{\"id\":\"k\",\"name\":\"run_command\",\"args\":{\"CommandLine\":\"deploy hunter2\"}}}", true);
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QStringLiteral("Running a command"), 10000);
+        // It needs the person: no line.
+        hook("ready", "{}");
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QString(), 10000);
+        // Codex starts a tool, and nobody says when it ends: no line.
+        const QString pane = r.show(id).value(QStringLiteral("pane")).toString();
+        const auto state = [&] {
+            for (const QJsonValue& v : r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}})
+                                           .value(QStringLiteral("result")).toObject().value(QStringLiteral("panes")).toArray())
+                if (v.toObject().value(QStringLiteral("pane_id")).toString() == pane)
+                    return v.toObject().value(QStringLiteral("agent_status")).toString();
+            return QString();
+        };
+        hook("busy", claude("PreToolUse", "Bash", "command", "cargo test", ",\"turn_id\":\"u\""));
+        QTRY_COMPARE_WITH_TIMEOUT(state(), QStringLiteral("working"), 10000);
+        QTest::qWait(300);
+        QCOMPARE(doing(id), QString());
+        // The turn ends with no word of the tool's end.
+        hook("busy", claude("PreToolUse", "Bash", "command", "npm test"));
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QStringLiteral("Running tests"), 10000);
+        hook("done", "{\"hook_event_name\":\"Stop\"}");
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QString(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(pushed.last(), QString(), 5000);
+        QCOMPARE(testRuns().size(), 2);
+        QVERIFY(testRuns().last().value(QStringLiteral("unknown")).toBool());
+        // Its program stops in the middle of one.
+        hook("busy", claude("PreToolUse", "Read", "file_path", "/hunter2/a"));
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QStringLiteral("Reading the code"), 10000);
+        tell(r, id, "exit 1\n");
+        QTRY_COMPARE_WITH_TIMEOUT(doing(id), QString(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(pushed.last(), QString(), 5000);
+
+        QCOMPARE(doing(quiet), QString());
+
+        // Its pane closes in the middle of a test run, so nothing says it
+        // exited: the windows drop its line, and how long it ran isn't known.
+        const QString quietPane = r.show(quiet).value(QStringLiteral("pane")).toString();
+        QVERIFY(r.q.window->byPane.contains(quietPane));
+        QVERIFY(pushedQuiet.isEmpty());
+        tell(r, quiet, "printf '%s' '" + claude("PreToolUse", "Bash", "command", "npm test") + "' | setsid -w '" + helper.toUtf8() + "' busy\n");
+        QTRY_VERIFY_WITH_TIMEOUT(!pushedQuiet.isEmpty() && pushedQuiet.last() == QLatin1String("Running tests"), 10000);
+        QVERIFY(DaemonPty::killSession(r.q.window->byPane.value(quietPane)->sessionId(), r.q.rig.sock));
+        QTRY_COMPARE_WITH_TIMEOUT(pushedQuiet.last(), QString(), 5000);
+        QList<QJsonObject> cut;
+        for (const QJsonObject& e : queue::loadTimeline(r.q.qdir, quiet))
+            if (e.value(QStringLiteral("event")).toString() == QLatin1String("tests")) cut << e;
+        QCOMPARE(cut.size(), 1);
+        QVERIFY(cut.first().value(QStringLiteral("unknown")).toBool());
+
+        QVERIFY(!wire.contains("hunter2"));
+        QVERIFY(!r.q.rig.read(QStringLiteral("repo/.cortland/queue/reports/") + id + QStringLiteral(".timeline.jsonl")).contains("hunter2"));
+        QVERIFY(!QJsonDocument(r.show(id)).toJson().contains("hunter2"));
     }
 
     // Dropped while its checks wait: they never run, and the next goes.
@@ -13105,8 +13232,9 @@ private slots:
         QVERIFY(shown.value(QStringLiteral("waits_for_window")).toBool());
         const QJsonObject view = queue::panelView({shown}, {}, 0, QStringLiteral("claude"));
         QVERIFY(view.value(QStringLiteral("needs")).toArray().isEmpty());
-        QCOMPARE(view.value(QStringLiteral("loose")).toArray().first().toObject().value(QStringLiteral("status")).toString(),
-                 QStringLiteral("Checks passed · review waits for a window"));
+        // In its timeline's words, not that a reviewer is at it.
+        const QString status = view.value(QStringLiteral("loose")).toArray().first().toObject().value(QStringLiteral("status")).toString();
+        QVERIFY2(status.startsWith(QStringLiteral("Waiting for a window to start its review in")), qPrintable(status));
         // Said once in the task's log (the file repeats it in its data, at its end).
         QTRY_COMPARE_WITH_TIMEOUT(r.taskFile(id).section(QStringLiteral("<!-- cortland-task:"), 0, 0)
                                       .count(QStringLiteral("review waits: no Cortland window is open")), 1, 5000);
@@ -13729,8 +13857,14 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(r.taskFile(id).contains(QStringLiteral("updated onto main")), 10000);
         QCOMPARE(baseRuns, 1);  // the base ran once; its result reused for the same inputs
 
-        // 7. A restart: the same explanation, attempts and updates, from the files.
+        // 7. A restart: the same explanation, attempts, updates and steps, from the files.
+        int started = 0;
         const QJsonArray attemptsBefore = r.show(id).value(QStringLiteral("check_attempts")).toArray();
+        const QJsonObject toldBefore = r.show(id).value(QStringLiteral("timeline")).toObject();
+        QVERIFY(stepsOf(toldBefore).contains(QStringLiteral("done You ran the checks again")));
+        for (const QJsonObject& e : queue::loadTimeline(r.q.qdir, id))
+            if (e.value(QStringLiteral("event")).toString() == QLatin1String("checks_started")) ++started;
+        QVERIFY(started > 0);  // when its checks got their slot
         r.q.rig.daemon.reset();
         QVERIFY(r.q.rig.listen());
         const QJsonObject shown = r.show(id);
@@ -13738,6 +13872,9 @@ private slots:
         for (const char* k : {"status", "headline", "reason", "cleared", "current", "attempt", "failures", "timing"})
             QCOMPARE(again.value(QLatin1String(k)), e.value(QLatin1String(k)));
         QCOMPARE(shown.value(QStringLiteral("check_attempts")).toArray(), attemptsBefore);
+        const QJsonObject told = shown.value(QStringLiteral("timeline")).toObject();
+        QCOMPARE(told.value(QStringLiteral("steps")).toArray(), toldBefore.value(QStringLiteral("steps")).toArray());
+        QCOMPARE(told.value(QStringLiteral("began")), toldBefore.value(QStringLiteral("began")));
         QCOMPARE(shown.value(QStringLiteral("base_updates")).toArray(), updates);
         QCOMPARE(ctl({QStringLiteral("queue"), QStringLiteral("why"), id}), queue::checksExplainText(id, again));
         record(QStringLiteral("after a restart: cortland-ctl queue why %1").arg(id), queue::checksExplainText(id, again));
@@ -19891,9 +20028,19 @@ private slots:
         QJsonObject panel = v.panel();
         QVERIFY(panel.value(QStringLiteral("needs")).toArray().isEmpty());
         QCOMPARE(panel.value(QStringLiteral("counts")).toObject().value(QStringLiteral("with_lead")).toInt(), 1);
-        QCOMPARE(panel.value(QStringLiteral("loose")).toArray().first().toObject().value(QStringLiteral("status")).toString(),
-                 QStringLiteral("With its lead"));
+        const QString status = panel.value(QStringLiteral("loose")).toArray().first().toObject().value(QStringLiteral("status")).toString();
+        QVERIFY2(status.startsWith(QStringLiteral("Waiting for the lead to decide · round 2 · ")), qPrintable(status));
         QCOMPARE(v.actions(), (QStringList{QStringLiteral("sent_back"), QStringLiteral("for_lead")}));
+        // Its steps so far, in the same words, each done one with its time.
+        QJsonObject told = v.r.show(v.id).value(QStringLiteral("timeline")).toObject();
+        QCOMPARE(stepsOf(told), (QStringList{QStringLiteral("done Worker wrote the code"), QStringLiteral("done Checks passed"),
+                                             QStringLiteral("failed Reviewer sent it back"), QStringLiteral("done Worker fixed it"),
+                                             QStringLiteral("done Checks passed"), QStringLiteral("failed Reviewer sent it back"),
+                                             QStringLiteral("now Waiting for the lead to decide")}));
+        const QJsonArray steps = told.value(QStringLiteral("steps")).toArray();
+        for (int i = 0; i < 6; ++i) QVERIFY2(steps.at(i).toObject().contains(QStringLiteral("ms")), qPrintable(QString::number(i)));
+        QCOMPARE(steps.at(2).toObject().value(QStringLiteral("reason")).toString(), QStringLiteral("Finding 1."));
+        QVERIFY(steps.at(3).toObject().value(QStringLiteral("body")).toString().contains(QStringLiteral("Report 2")));
 
         const QByteArray sent = v.decide(1, "\"$CTL\" queue send-back $ID --for $KEY 'Only the empty case.'");
         QTRY_VERIFY2_WITH_TIMEOUT(v.r.q.rig.read(QStringLiteral("worker-got")).contains("Only the empty case."), sent.constData(), 10000);
@@ -19908,6 +20055,12 @@ private slots:
         QCOMPARE(v.actions(), (QStringList{QStringLiteral("sent_back"), QStringLiteral("for_lead"), QStringLiteral("lead_sent_back"),
                                            QStringLiteral("for_you")}));
         QCOMPARE(v.item().leadNote, QStringLiteral("The lead sent it back once already. Its note: Only the empty case."));
+        told = v.r.show(v.id).value(QStringLiteral("timeline")).toObject();
+        const QStringList now = stepsOf(told);
+        QVERIFY2(now.first().startsWith(QStringLiteral("fold ")), qPrintable(now.join(QLatin1Char('\n'))));
+        QCOMPARE(now.last(), QStringLiteral("now Waiting for you to decide"));
+        QVERIFY2(QJsonDocument(told).toJson().contains("The lead sent it back"), QJsonDocument(told).toJson().constData());
+        QCOMPARE(told.value(QStringLiteral("round")).toInt(), 3);
         panel = v.panel();
         QCOMPARE(panel.value(QStringLiteral("needs")).toArray().size(), 1);
         QCOMPARE(panel.value(QStringLiteral("needs")).toArray().first().toObject().value(QStringLiteral("lead_note")).toString(),

@@ -197,6 +197,7 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     it->verdictText.clear();
     it->followups.clear();
     queue::saveItem(qdir, *it);
+    queue::noteTimelineEvent(qdir, id, {{QStringLiteral("event"), QStringLiteral("review_started")}});
     const QString mode = queue::reviewModeName(queue::reviewModeOf(*it, m_config->queueReview()));
     logToTask(t, QStringLiteral("Cortland"), QString(), QStringLiteral("review"),
               QStringLiteral("Checks passed: review %1 of %2 by an agent (%3, review: %4).")
@@ -322,6 +323,7 @@ void DaemonServer::queueHoldReview(const QString& root, const queue::Item& item)
     QueueRunner& run = m_queues[root];
     if (run.reviewWaiting.contains(item.id)) return;
     run.reviewWaiting.insert(item.id);
+    queue::noteTimelineEvent(queue::queueDir(root), item.id, {{QStringLiteral("event"), QStringLiteral("review_held")}});
     qInfo("queue %s: %s's review waits for a window to show its reviewer", qPrintable(root), qPrintable(item.id));
     if (m_tasks.contains(item.task))
         logToTask(m_tasks[item.task], QStringLiteral("Cortland"), QString(), QStringLiteral("review"),

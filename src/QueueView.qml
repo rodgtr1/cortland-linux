@@ -829,10 +829,17 @@ Rectangle {
     }
     // A status where there's little room: its first part. All of it where that
     // alone would mislead: "Accepted" says what it waits for, and "Blocked" on
-    // a question its lead has isn't blocked on you.
+    // a question its lead has isn't blocked on you. Its current step says so
+    // by itself ("Waiting for the lead's answer").
     function briefStatus(item) {
         const all = String(item.status || "")
-        return waitsForBase(item) || item.lead_asked ? all : all.split(" · ")[0]
+        return waitsForBase(item) || (item.lead_asked && !item.step) ? all : all.split(" · ")[0]
+    }
+    // "<1m", "50m", "2h 19m", as cortlandd says a step's time.
+    function stepTime(ms) {
+        const m = Math.floor(Math.max(0, ms) / 60000)
+        return m < 1 ? qsTr("<1m") : m < 60 ? qsTr("%1m").arg(m)
+             : qsTr("%1h %2m").arg(Math.floor(m / 60)).arg(String(m % 60).padStart(2, "0"))
     }
     // Accepted, and its PR waits for its base's: cortlandd's "Accepted · waits for …".
     function waitsForBase(item) { return item.state === "done" && item.role === "waiting" }
@@ -3280,7 +3287,8 @@ Rectangle {
                                         color: line.isStack ? view.cSub : view.tone(line.r.t.role)
                                         font.pixelSize: view.px(11)
                                         HoverHandler { id: looseStatusHover }
-                                        ToolTip.visible: looseStatusHover.hovered && truncated
+                                        ToolTip.visible: looseStatusHover.hovered
+                                                         && (truncated || (!line.isStack && !!line.r.t.step))
                                         ToolTip.delay: 600
                                         ToolTip.text: line.isStack ? "" : view.idLine(line.r.t, line.r.t.status)
                                     }
@@ -4111,7 +4119,7 @@ Rectangle {
             color: view.tone(pr.item.role)
             font.pixelSize: view.px(11)
             HoverHandler { id: prStatusHover }
-            ToolTip.visible: prStatusHover.hovered && truncated
+            ToolTip.visible: prStatusHover.hovered && (truncated || !!pr.item.step)
             ToolTip.delay: 600
             ToolTip.text: view.idLine(pr.item, pr.item.status)
         }

@@ -31,7 +31,23 @@ class QueueEvents : public QObject {
 public:
     static QueueEvents* instance();
     // `root` empty: every repository (cortlandd restarted, say).
-    void notify(const QString& root, const QVariantList& renamed = {}) { emit changed(root, renamed); }
+    void notify(const QString& root, const QVariantList& renamed = {}) {
+        // What its workers were doing, as the one before said it.
+        if (root.isEmpty() && !m_doing.isEmpty()) {
+            m_doing.clear();
+            emit doingChanged();
+        }
+        emit changed(root, renamed);
+    }
+    // What an item's worker is doing now ({text, since}), or {} once it isn't
+    // known: newer than any queue_show, so it stands until the next.
+    void notifyDoing(const QString& root, const QString& id, const QVariantMap& doing) {
+        QVariantMap of = m_doing.value(root);
+        of[id] = doing;
+        m_doing[root] = of;
+        emit doingChanged();
+    }
+    QVariantMap doing(const QString& root) const { return m_doing.value(root); }
     // An item came to need you (blocked, stale, or stopped by a limit):
     // {id, title, state, kind?, reason, repo, pane?}, for the notification.
     void notifyNeeds(const QVariantMap& needs) { emit needsYou(needs); }
@@ -43,6 +59,10 @@ signals:
     void changed(const QString& root, const QVariantList& renamed);
     void needsYou(const QVariantMap& needs);
     void mergeLine(const QString& root, const QVariantMap& line);
+    void doingChanged();
+
+private:
+    QHash<QString, QVariantMap> m_doing;  // by root, then item
 };
 
 class QueueModel : public QObject {
@@ -52,6 +72,10 @@ class QueueModel : public QObject {
     // The focused pane, if any: a queue worker's pane shows its queue, even
     // after Accept removed the worktree it sits in.
     Q_PROPERTY(QString paneId READ paneId WRITE setPaneId NOTIFY paneIdChanged)
+    // What its workers are doing, by item, as cortlandd says it live:
+    // {text, since}, or {} for one that no longer says. An item that isn't
+    // here has its detail's (queue_show's timeline).
+    Q_PROPERTY(QVariantMap doing READ doing NOTIFY doingChanged)
     // Shown: refreshes only while true.
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
     // Keeps `attention` live while not shown (the rail's Queue badge): on
@@ -116,6 +140,7 @@ public:
     // The badge's count from queue::panelView's counts and the proposals.
     static int attentionOf(const QJsonObject& counts, qsizetype proposals);
     QString root() const { return m_root; }
+    QVariantMap doing() const { return QueueEvents::instance()->doing(m_root); }
     QString repoName() const;
     QString defaultBranch() const { return m_defaultBranch; }
     QVariantMap view() const { return m_view; }
@@ -179,6 +204,7 @@ public:
     static void setReplyTimeoutForTest(int ms);
 
 signals:
+    void doingChanged();
     void directoryChanged();
     void paneIdChanged();
     void activeChanged();
@@ -243,6 +269,7 @@ private:
     bool m_remoteNext = false;  // the next refresh asks origin and GitHub first
     bool m_loaded = false;
     QString m_root;
+    QString m_doingRoot;  // whose `doing` was last said
     QString m_defaultBranch;
     QJsonArray m_items;
     QJsonArray m_stacks;

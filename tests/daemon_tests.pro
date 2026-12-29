@@ -60,6 +60,8 @@ HEADERS += \
     ../src/sshhosts.h \
     ../src/taskboard.h \
     ../src/queue.h \
+    ../src/queuetimeline.h \
+    ../src/agentactivity.h \
     ../src/queueaudit.h \
     ../src/textdiff.h \
     ../src/turncoordinator.h \
@@ -128,6 +130,8 @@ SOURCES += \
     ../src/sshhosts.cpp \
     ../src/taskboard.cpp \
     ../src/queue.cpp \
+    ../src/queuetimeline.cpp \
+    ../src/agentactivity.cpp \
     ../src/queueaudit.cpp \
     ../src/queuenext.cpp \
     ../src/queueoverlap.cpp \

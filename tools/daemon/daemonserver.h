@@ -1,5 +1,6 @@
 #pragma once
 
+#include "agentactivity.h"
 #include "agentmail.h"
 #include "codexlogin.h"
 #include "daemonprotocol.h"
@@ -176,6 +177,9 @@ struct DaemonSession {
     RefusedHosts refusedHosts;
     queue::NetworkTurn networkTurn;
     std::function<void()> onHostRefused;  // cortlandd tells the windows
+    // What its agent is doing, as its hooks say; not kept over a takeover.
+    agentactivity::Tracker activity;
+    QJsonObject activityPushed;  // what the windows have
     // An agent's status report, from its hooks.
     void agentToken(const QString& token);
     // bwrap's arguments, to run a sandboxed session's checks in its sandbox.
@@ -444,6 +448,15 @@ private:
     // To the windows, soon: a program that keeps trying makes one event of many.
     void refusedHostsChanged(const QString& sessionId);
     QSet<QString> m_refusedToPush;
+    // A queue worker's hooks said what it does now, or stopped saying: keeps
+    // the tests it ran for its item's timeline, and tells the windows
+    // {kind: "queue_activity", root, id, doing}, at most every 200 ms.
+    void noteActivity(DaemonSession* s, const QList<agentactivity::Tracker::TestRun>& tests);
+    // The queue item it works on, and its queue's root; empty for any other.
+    QString workedItem(const DaemonSession* s, QString* root) const;
+    // By item, what the queue's workers are doing.
+    QHash<QString, QJsonObject> queueDoing(const QString& root) const;
+    QSet<QString> m_activityToPush;
     // The full tasks snapshot (as on attach); used when several tasks change.
     void pushTasksState();
     // Only what changed: one task (or the id of one dropped from memory),

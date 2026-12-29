@@ -202,7 +202,10 @@ void DaemonServer::gateStart(quint64 id) {
     QSet<QString> roots;
     for (const GateCall& c : std::as_const(pending)) {
         ++ticket.running;
-        if (!c.item.isEmpty()) roots.insert(c.queueRoot);
+        if (c.item.isEmpty()) continue;
+        roots.insert(c.queueRoot);
+        // Its wait for a slot ends here, for its timeline.
+        queue::noteTimelineEvent(queue::queueDir(c.queueRoot), c.item, {{QStringLiteral("event"), QStringLiteral("checks_started")}});
     }
     if (ticket.running == 0) {
         // Nobody left to run them for: the permit goes to the next.
@@ -313,13 +316,73 @@ void DaemonServer::checkWaitsRestart(const QString& root, const queue::Item& ite
     for (auto it = m_checkWaits.begin(); it != m_checkWaits.end();) {
         if (!it->of(root, item)) {
             ++it;
-        } else if (it->alive && !it->alive()) {
+            continue;
+        }
+        // Kept for its timeline, where it isn't the worker's time.
+        const qint64 until = it->alive && !it->alive() ? it->seenMs : nowMs;
+        if (until - it->sinceMs >= 1000) {
+            auto at = [](qint64 ms) { return QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::UTC).toString(Qt::ISODateWithMs); };
+            queue::noteTimelineEvent(queue::queueDir(root), item.id, {{QStringLiteral("event"), QStringLiteral("waited")},
+                                                                      {QStringLiteral("from"), at(it->sinceMs)},
+                                                                      {QStringLiteral("at"), at(until)}});
+        }
+        if (it->alive && !it->alive()) {
             it = m_checkWaits.erase(it);
         } else {
             it->sinceMs = it->seenMs = nowMs;
             ++it;
         }
     }
+}
+
+// ---- What a worker is doing (agentactivity.h) ----
+
+QString DaemonServer::workedItem(const DaemonSession* s, QString* root) const {
+    const taskboard::Worker* w = nullptr;
+    const taskboard::Task* t = s && !s->exited ? taskOfWorkerConst(s->paneId(), &w) : nullptr;
+    // Not its reviewer.
+    if (!t || !w || !isQueueLead(t->leadPane) || t->queueItem.isEmpty() || w->role != t->queueItem) return {};
+    *root = queueRootOf(t->leadPane);
+    return t->queueItem;
+}
+
+QHash<QString, QJsonObject> DaemonServer::queueDoing(const QString& root) const {
+    QHash<QString, QJsonObject> out;
+    for (const DaemonSession* s : m_sessions) {
+        const QJsonObject doing = s->activity.doing();
+        QString of;
+        if (doing.isEmpty()) continue;
+        if (const QString id = workedItem(s, &of); !id.isEmpty() && of == root) out.insert(id, doing);
+    }
+    return out;
+}
+
+void DaemonServer::noteActivity(DaemonSession* s, const QList<agentactivity::Tracker::TestRun>& tests) {
+    QString root;
+    const QString id = workedItem(s, &root);
+    if (id.isEmpty()) return;
+    auto iso = [](qint64 ms) { return QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::UTC).toString(Qt::ISODateWithMs); };
+    for (const auto& run : tests) {
+        if (run.to && run.to - run.from < 1000) continue;
+        QJsonObject e{{QStringLiteral("event"), QStringLiteral("tests")}, {QStringLiteral("from"), iso(run.from)}};
+        if (run.to) e[QStringLiteral("at")] = iso(run.to);
+        else e[QStringLiteral("unknown")] = true;
+        queue::noteTimelineEvent(queue::queueDir(root), id, e);
+    }
+    const QString sid = s->id;
+    if (m_activityToPush.contains(sid) || s->activity.doing() == s->activityPushed) return;
+    m_activityToPush.insert(sid);
+    QTimer::singleShot(200, this, [this, sid, root, id] {
+        m_activityToPush.remove(sid);
+        DaemonSession* s = m_sessions.value(sid, nullptr);
+        const QJsonObject doing = s ? s->activity.doing() : QJsonObject();
+        if (s && doing == s->activityPushed) return;
+        if (s) s->activityPushed = doing;
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("queue_activity")},
+                        {QStringLiteral("root"), root},
+                        {QStringLiteral("id"), id},
+                        {QStringLiteral("doing"), doing}});
+    });
 }
 
 void DaemonServer::checkWaitsSave(const QString& root, const QString& id) {
