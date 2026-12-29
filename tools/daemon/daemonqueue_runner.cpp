@@ -1601,6 +1601,9 @@ void DaemonServer::queueReportCommitted(const QString& root, const QString& id, 
 
 void DaemonServer::queueSettleChecks(const QString& root, const QString& id, quint64 generation, const QString& reported,
                                      const QJsonObject& resp, qint64 waitedMs, const queue::BaseComparison* base) {
+    // Stopped by the upgrade, which says nothing about the work: the item
+    // stays checking, and the new cortlandd runs them again (queueRecoverReviews).
+    if (m_handedOver) return;
     QueueRunner& q = m_queues[root];
     // Older checks than the item's now (a retry, a new report): their
     // result isn't this report's.

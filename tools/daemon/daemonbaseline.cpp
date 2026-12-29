@@ -187,14 +187,15 @@ bool DaemonServer::queueCompareWithBase(const QString& root, const QString& id, 
                 }
                 forwardToWindow(nullptr, req, QString(), [this, pane, dir, answer, here](const QJsonObject& resp) {
                     // That window went first, and they're ours now.
-                    if (!resp.value(QStringLiteral("ok")).toBool() && !m_shuttingDown && QFileInfo(dir).isDir() &&
-                        ownsChecks(findSessionByPaneId(pane)))
+                    if (!resp.value(QStringLiteral("ok")).toBool() && !m_shuttingDown && !m_handedOver &&
+                        QFileInfo(dir).isDir() && ownsChecks(findSessionByPaneId(pane)))
                         return here();
                     answer(resp);
                 }, win);
             };
             call.done = [this, root, id, generation, dir, through, baseCommit, key, evidence, checks,
                          settle](const QJsonObject& base, qint64) {
+                if (m_handedOver) return;  // the new cortlandd compares again, and sweeps this worktree
                 QueueRunner& q = m_queues[root];
                 if (q.baselines.value(id).generation != generation || q.baselines.value(id).dir != dir) return;
                 q.baselines.remove(id);
