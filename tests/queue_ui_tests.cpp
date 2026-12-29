@@ -1795,7 +1795,7 @@ private slots:
             if (!loose) item["stack"] = id;
             const QJsonObject unit{{"id", id}, {"title", "Parser"}, {"items", QJsonArray{"qone1"}}, {"loose", loose},
                                    {"ready", QJsonObject{{"branch", "queue/qone1"}, {"base", "main"}}}, {"integration", integration}};
-            return QueueModel::attentionOf(queue::panelView({item}, {unit}, 0)["counts"].toObject(), 0);
+            return queue::needsYou(queue::panelView({item}, {unit}, 0)["counts"].toObject(), 0);
         };
         const QJsonObject open{{"status", "not_published"}, {"next_action", "open_pr"}, {"base", QJsonObject{{"onto", "main"}}}};
         const QJsonObject waits{{"status", "waiting"}, {"next_action", "wait"}, {"base", QJsonObject{{"waits", "Waits for it"}}}};

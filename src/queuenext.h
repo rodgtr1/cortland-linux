@@ -75,4 +75,16 @@ QString integrationText(const QJsonObject& integration, bool gh = true);
 // The landed-work audit (queueaudit.h's audit) as text for a terminal.
 QString auditText(const QJsonObject& audit);
 
+// A timeline's current step in words (queuetimeline.h's `now`).
+// "<1m", "50m", "2h 19m".
+QString stepTime(qint64 ms);
+// "Fixing what the reviewer found · round 3 · 2m (1h 16m in all)", from `now`.
+QString stepLine(const QJsonObject& now, qint64 nowMs);
+// "Fixing what the reviewer found · round 3 · 2h 19m so far".
+QString stepHeadline(const QJsonObject& now, qint64 nowMs);
+
+// queue_overview's answer as text for a terminal: each repository, then what
+// needs the person and what's at work, one entry per line or two.
+QString overviewText(const QJsonObject& overview, qint64 nowMs);
+
 }  // namespace queue

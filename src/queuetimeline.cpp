@@ -167,13 +167,6 @@ TimelineRecords timelineRecords(const QString& dir, const Item& it, const QList<
 
 // ---- Its words ----
 
-QString stepTime(qint64 ms) {
-    const qint64 mins = qMax<qint64>(0, ms) / kMinute;
-    if (mins < 1) return QStringLiteral("<1m");
-    if (mins < 60) return QStringLiteral("%1m").arg(mins);
-    return QStringLiteral("%1h %2m").arg(mins / 60).arg(mins % 60, 2, 10, QLatin1Char('0'));
-}
-
 QString firstSentence(const QString& text, int max) {
     static const QRegularExpression fence(QStringLiteral("^\\s*(```|~~~)")), heading(QStringLiteral("^\\s*#")),
         bullet(QStringLiteral("^\\s*(?:[-*+]|\\d+[.)])\\s+")), quote(QStringLiteral("^\\s*>\\s?")),
@@ -199,35 +192,6 @@ QString firstSentence(const QString& text, int max) {
     }
     if (const auto m = end.match(para); m.hasMatch()) para.truncate(m.capturedEnd());
     return shortReason(para, max);
-}
-
-namespace {
-// How long the step `now` has gone on; -1 when that isn't known.
-qint64 ownTime(const QJsonObject& now, qint64 nowMs) {
-    const qint64 since = msOf(str(now, "since"));
-    return since ? qMax<qint64>(0, nowMs - since - qint64(now.value(QStringLiteral("less_ms")).toDouble())) : -1;
-}
-QString stepName(const QJsonObject& now) {
-    const int round = now.value(QStringLiteral("round")).toInt();
-    return round > 1 ? QStringLiteral("%1 · round %2").arg(str(now, "text")).arg(round) : str(now, "text");
-}
-}  // namespace
-
-QString stepLine(const QJsonObject& now, qint64 nowMs) {
-    if (now.isEmpty()) return {};
-    QString out = stepName(now);
-    const qint64 own = ownTime(now, nowMs), began = msOf(str(now, "began"));
-    if (own >= 0) out += QStringLiteral(" · ") + stepTime(own);
-    // The first step's own time is all there is.
-    if (began && (own < 0 || stepTime(nowMs - began) != stepTime(own)))
-        out += (own < 0 ? QStringLiteral(" · %1 in all") : QStringLiteral(" (%1 in all)")).arg(stepTime(nowMs - began));
-    return out;
-}
-
-QString stepHeadline(const QJsonObject& now, qint64 nowMs) {
-    if (now.isEmpty()) return {};
-    const qint64 began = msOf(str(now, "began"));
-    return stepName(now) + (began ? QStringLiteral(" · %1 so far").arg(stepTime(nowMs - began)) : QString());
 }
 
 // ---- Building it ----

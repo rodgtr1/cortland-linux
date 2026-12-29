@@ -82,6 +82,7 @@ SOURCES += \
     daemonqueue_integration.cpp \
     daemonqueue_pr.cpp \
     daemonqueue_audit.cpp \
+    daemonqueue_overview.cpp \
     daemonqueue_read.cpp \
     daemonqueue_followup.cpp \
     daemonqueue_fix.cpp \
@@ -123,6 +124,7 @@ SOURCES += \
     ../../src/agentactivity.cpp \
     ../../src/queueaudit.cpp \
     ../../src/queuenext.cpp \
+    ../../src/queueoverview.cpp \
     ../../src/queueoverlap.cpp \
     ../../src/queuefollowup.cpp \
     ../../src/queuecandidate.cpp \

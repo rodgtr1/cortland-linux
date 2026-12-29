@@ -360,6 +360,8 @@ public:
     void setPrPaceForTest(double pace);
     // When `root`'s open PRs are asked about next (0: never, as none is open).
     qint64 prWatchDueForTest(const QString& root) const { return m_queues.value(root).prWatch.nextMs; }
+    // How many times queue_overview's part for `root` was read from its files.
+    int queueOverviewReadsForTest(const QString& root) const;
     // How long each gh run may take (0: as usual).
     static void setQueueGhTimeoutForTest(int ms);
 
@@ -1111,6 +1113,47 @@ private:
     // their timeouts and lead_timeout run before any queue action, and those
     // whose runner was on, so it goes on.
     void queueLoadTaskRoots();
+    // Every repository with open work (daemonqueue_overview.cpp; docs/queue.md,
+    // "Every repository"), as last read. Separate from m_queues, as being
+    // here starts nothing.
+    struct QueueSeen {
+        bool listed = false;  // in queue::RootStore
+        bool dirty = false;   // changed since it was last read
+        bool reading = false;
+        bool tell = false;    // the windows haven't heard of this change
+        bool looking = false;
+        bool lookAgain = false;
+        bool unreadable = false;
+        QJsonObject entry;    // queue::OverviewRepo's json; empty: nothing open
+        QJsonObject facts;    // what git and GitHub last said (queue::overviewFact)
+        QString paused;       // runner.json's
+        int reads = 0;
+    };
+    // The list, once the queue is on: from its file, as after a restart.
+    void queueOverviewLoad();
+    // Something changed there: read again soon. `tell`: the windows get a
+    // queue event if that changes what it has.
+    void queueOverviewTouch(const QString& root, bool tell = false);
+    void queueOverviewReadDue();
+    void queueOverviewRead(const QString& root);
+    // Accepted work, or what git or GitHub knows of it, may have moved: looks
+    // again in the background, from here (no network).
+    void queueOverviewLook(const QString& root);
+    // queue_overview: answers once every change so far is read.
+    void queueOverview(IpcConnection* conn);
+    void queueOverviewAnswer();
+    QJsonObject queueOverviewNow() const;
+    struct OverviewAsk {
+        QPointer<IpcConnection> conn;
+        bool looked = false;  // for folders that went
+    };
+    QHash<QString, QueueSeen> m_overview;
+    QHash<quint64, OverviewAsk> m_overviewWaiting;
+    quint64 m_overviewAsks = 0;
+    bool m_overviewLoaded = false;
+    QTimer* m_overviewTimer = nullptr;
+    // m_queueWatcher, made on first use.
+    QFileSystemWatcher* queueWatcher();
     void queueVerdict(IpcConnection* conn, const QJsonObject& r, const QString& callerPane);
     // Records `verdict` (and its whole text) on the item, in its reviews
     // file and its task, closes the reviewer's pane, and acts on it.

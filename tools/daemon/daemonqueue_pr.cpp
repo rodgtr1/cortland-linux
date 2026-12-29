@@ -180,6 +180,7 @@ void DaemonServer::queuePrWatch(const QString& root, qint64 olderThanMs) {
         w.nextMs = round.nextMs;
         for (auto m = round.merged.cbegin(); m != round.merged.cend(); ++m) queuePrMerged(root, round.def, m.key(), m.value());
         if (round.changed || !round.merged.isEmpty()) {
+            queueOverviewLook(root);
             queueChanged(root);
             queueTick(root);  // a merge may release an after_mode: merged item
         }

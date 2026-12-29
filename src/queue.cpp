@@ -816,6 +816,44 @@ bool RunnerStore::setStarted(const QString& root, const QString& daemon, bool on
     return all == before || saveState(m_path, all, error);
 }
 
+RootStore::RootStore(const QString& path) : m_path(path.isEmpty() ? defaultPath() : path) {}
+
+QString RootStore::defaultPath() { return statePath(QStringLiteral("queue-roots.json")); }
+
+QHash<QString, QJsonObject> RootStore::load(const QString& daemon, const RunnerStore& runners) const {
+    QHash<QString, QJsonObject> out;
+    const QJsonObject all = loadState(m_path);
+    if (!all.contains(daemon)) {
+        for (const QString& root : runners.roots(daemon)) out.insert(root, {});
+        return out;
+    }
+    const QJsonObject mine = all.value(daemon).toObject();
+    for (auto it = mine.begin(); it != mine.end(); ++it) out.insert(it.key(), it.value().toObject());
+    return out;
+}
+
+bool RootStore::save(const QString& daemon, const QJsonObject& before, const QJsonObject& mine, QString* error) {
+    // An empty list is written too: it says the runners were picked up.
+    if (before.contains(daemon) && before.value(daemon).toObject() == mine) return true;
+    QJsonObject all = before;
+    all.insert(daemon, mine);
+    return saveState(m_path, all, error);
+}
+
+bool RootStore::keep(const QString& root, const QString& daemon, const QJsonObject& facts, QString* error) {
+    const QJsonObject all = loadState(m_path);
+    QJsonObject mine = all.value(daemon).toObject();
+    mine.insert(QDir::cleanPath(root), facts);
+    return save(daemon, all, mine, error);
+}
+
+bool RootStore::forget(const QString& root, const QString& daemon, QString* error) {
+    const QJsonObject all = loadState(m_path);
+    QJsonObject mine = all.value(daemon).toObject();
+    mine.remove(QDir::cleanPath(root));
+    return save(daemon, all, mine, error);
+}
+
 bool privilegedTrusted(const TrustStore& store, const QString& root, const Item& item, QString* why) {
     const QStringList fields = privilegedFields(item);
     if (fields.isEmpty() || store.isTrusted(root, item.id, privilegedHash(item))) return true;
@@ -4071,6 +4109,12 @@ QDateTime isoTime(const QString& text) {
     return t;
 }
 }  // namespace
+
+int needsYou(const QJsonObject& counts, qsizetype proposals) {
+    int n = int(proposals);
+    for (const char* k : {"review", "blocked", "stale", "stack_ready"}) n += counts.value(QLatin1String(k)).toInt();
+    return n;
+}
 
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs, const QString& defaultWorker,
                       bool runnerOn, bool gh) {

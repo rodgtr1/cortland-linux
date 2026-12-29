@@ -142,12 +142,6 @@ void QueueModel::setCounting(bool on) {
     }
 }
 
-int QueueModel::attentionOf(const QJsonObject& counts, qsizetype proposals) {
-    int n = int(proposals);
-    for (const char* k : {"review", "blocked", "stale", "stack_ready"}) n += counts.value(QLatin1String(k)).toInt();
-    return n;
-}
-
 void QueueModel::setAttention(int n) {
     if (n == m_attention) return;
     m_attention = n;
@@ -340,7 +334,7 @@ void QueueModel::refreshCount() {
         const QJsonObject v = queue::panelView(res.value(QStringLiteral("items")).toArray(),
                                                res.value(QStringLiteral("stacks")).toArray(),
                                                QDateTime::currentMSecsSinceEpoch());
-        self->setAttention(attentionOf(v.value(QStringLiteral("counts")).toObject(),
+        self->setAttention(queue::needsYou(v.value(QStringLiteral("counts")).toObject(),
                                        res.value(QStringLiteral("proposals")).toArray().size()));
     });
 }
@@ -466,7 +460,7 @@ void QueueModel::reshape() {
     }
     v[QStringLiteral("needs")] = needs;
     m_view = v.toVariantMap();
-    setAttention(m_error.isEmpty() ? attentionOf(v.value(QStringLiteral("counts")).toObject(), m_proposals.size()) : 0);
+    setAttention(m_error.isEmpty() ? queue::needsYou(v.value(QStringLiteral("counts")).toObject(), m_proposals.size()) : 0);
     const bool running = v.value(QStringLiteral("counts")).toObject().value(QStringLiteral("running")).toInt() > 0;
     if (running && !m_clock.isActive()) m_clock.start();
     else if (!running) m_clock.stop();

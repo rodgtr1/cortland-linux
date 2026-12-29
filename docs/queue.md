@@ -132,6 +132,40 @@ names the worktree's `.git`). A `.git` file the sandbox rewrote to point at
 another repository, or a `.git` link, gets "No queue for this sandboxed
 pane: …", and the agent tells the person.
 
+### Every repository
+
+`cortlandd` keeps a list of the repositories with open work, so one place can
+show them all: `queue_overview`, and `cortland-ctl queue list --all` (text, or
+`--json`). Each has its name, folder, runner, how many things need you, and its
+open items: stack and phase, state, the current step and its times, what it
+needs from you, and its PR as last known.
+
+- **On the list** once an item is added or proposed there, or its queue is
+  read (a pane in it, the panel) and something is open: an item not accepted
+  or dropped, a proposed plan, or accepted work that waits for you (Stack
+  ready, Ready for PR). It goes when none of that is left. The list is
+  `$XDG_STATE_HOME/cortland/queue-roots.json`, for each `cortlandd` (its
+  socket); a second one has its own. The first time, it starts with the
+  repositories in `queue-runners.json`.
+- **It starts nothing.** A runner starts only as "Across restarts" says, and a
+  repository that's only listed gets no reviews, checks or PR lookups: its
+  queue folder is watched, no more.
+- **Needs you** is the rail's badge's count, from the same function
+  (`queue::needsYou`).
+- **It's cheap.** A repository is read again when something changed in it, that
+  one alone, and the answer comes from what was read: no git, no `gh`. What
+  git and GitHub say of accepted work is looked at apart, in the background
+  and without the network, when work is accepted, a branch moves in a queue
+  that's in use, or a PR lookup finds something new; it's kept in the list. So
+  work merged by hand in a repository nobody has open counts until its queue
+  is next used.
+- **A folder that's gone** (deleted or moved) is forgotten. One that can't be
+  read is left out until it can, and so doesn't hold up the others.
+- **Same folder name:** `label` has as much of the path as tells them apart
+  ("work/api", "home/api").
+- **Agents:** a sandboxed pane is refused, as it has only its own repository's
+  queue; so are queue workers, reviewers and a fix's agent.
+
 ## "Add it to my queue"
 
 The usual way in. Something worth doing comes up while talking to an agent,
@@ -2298,6 +2332,7 @@ cortland-ctl queue proposal add <p…> [--mode check|signoff|overnight] [--worke
                                 [--review R] [--after-mode accept|checks|merged] [--unsandboxed]   (yours)
 cortland-ctl queue proposal change <p…> ["<what to change>"] | discard <p…>              (yours)
 cortland-ctl queue list [--state S] [--stack s…] [--refresh] [--json]
+cortland-ctl queue list --all [--json]     # every repository with open work (not from sandboxed panes or queue workers)
 cortland-ctl queue show <id> [--refresh]
 cortland-ctl queue overlap [id] [--json]   # what else touches the same files, and what to do (advice only)
 cortland-ctl queue why <id> [--json]       # why its checks came to what they did, and what's next

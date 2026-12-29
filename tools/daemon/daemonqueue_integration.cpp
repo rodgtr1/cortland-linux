@@ -477,6 +477,7 @@ void DaemonServer::queueViewsRead(const QString& root, const QJsonArray& views) 
     }
     // The watcher saw something: its own event is about to go out.
     const bool coming = run.folderDebounce && run.folderDebounce->isActive();
+    if (newlyMerged) queueOverviewLook(root);
     if (newlyMerged && !coming) queueChanged(root);
 }
 
@@ -507,6 +508,7 @@ void DaemonServer::queueIntegrationLookUp(const QString& root, const Integration
         watcher->deleteLater();
         queuePrWatch(root);  // what it found may have others to ask about, or a merge to record
         if (!changed) return;
+        queueOverviewLook(root);
         queueChanged(root);
         queueTick(root);  // a merge it found may release an after_mode: merged item
     });

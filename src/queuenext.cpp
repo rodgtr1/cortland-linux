@@ -4,6 +4,7 @@
 
 #include "queuenext.h"
 
+#include <QDateTime>
 #include <QJsonArray>
 #include <QList>
 #include <QSet>
@@ -483,6 +484,104 @@ QString auditText(const QJsonObject& a) {
     }
     section(QStringLiteral("Next, yours to do"), next);
     out += QStringLiteral("\n%1\n").arg(str(a, "note"));
+    return out;
+}
+
+// ---- A timeline's current step ----
+
+QString stepTime(qint64 ms) {
+    const qint64 mins = qMax<qint64>(0, ms) / (60 * 1000);
+    if (mins < 1) return QStringLiteral("<1m");
+    if (mins < 60) return QStringLiteral("%1m").arg(mins);
+    return QStringLiteral("%1h %2m").arg(mins / 60).arg(mins % 60, 2, 10, QLatin1Char('0'));
+}
+
+namespace {
+qint64 msOf(const QString& iso) {
+    QDateTime t = QDateTime::fromString(iso, Qt::ISODateWithMs);
+    if (!t.isValid()) t = QDateTime::fromString(iso, Qt::ISODate);
+    return t.isValid() ? t.toMSecsSinceEpoch() : 0;
+}
+// How long the step `now` has gone on; -1 when that isn't known.
+qint64 ownTime(const QJsonObject& now, qint64 nowMs) {
+    const qint64 since = msOf(str(now, "since"));
+    return since ? qMax<qint64>(0, nowMs - since - qint64(now.value(QStringLiteral("less_ms")).toDouble())) : -1;
+}
+QString stepName(const QJsonObject& now) {
+    const int round = now.value(QStringLiteral("round")).toInt();
+    return round > 1 ? QStringLiteral("%1 · round %2").arg(str(now, "text")).arg(round) : str(now, "text");
+}
+}  // namespace
+
+QString stepLine(const QJsonObject& now, qint64 nowMs) {
+    if (now.isEmpty()) return {};
+    QString out = stepName(now);
+    const qint64 own = ownTime(now, nowMs), began = msOf(str(now, "began"));
+    if (own >= 0) out += QStringLiteral(" · ") + stepTime(own);
+    // The first step's own time is all there is.
+    if (began && (own < 0 || stepTime(nowMs - began) != stepTime(own)))
+        out += (own < 0 ? QStringLiteral(" · %1 in all") : QStringLiteral(" (%1 in all)")).arg(stepTime(nowMs - began));
+    return out;
+}
+
+QString stepHeadline(const QJsonObject& now, qint64 nowMs) {
+    if (now.isEmpty()) return {};
+    const qint64 began = msOf(str(now, "began"));
+    return stepName(now) + (began ? QStringLiteral(" · %1 so far").arg(stepTime(nowMs - began)) : QString());
+}
+
+QString overviewText(const QJsonObject& overview, qint64 nowMs) {
+    const QJsonArray repos = overview.value(QStringLiteral("repos")).toArray();
+    if (repos.isEmpty()) return QStringLiteral("Nothing is open in any repository's queue.\n");
+    auto prText = [](const QJsonObject& pr) -> QString {
+        if (pr.isEmpty()) return {};
+        const int n = pr.value(QStringLiteral("number")).toInt();
+        return n ? QStringLiteral(" · PR #%1").arg(n) : QStringLiteral(" · PR %1").arg(str(pr, "url"));
+    };
+    QString out;
+    for (const QJsonValue& v : repos) {
+        const QJsonObject repo = v.toObject(), runner = repo.value(QStringLiteral("runner")).toObject();
+        const int needs = repo.value(QStringLiteral("needs_you")).toInt();
+        if (!out.isEmpty()) out += QLatin1Char('\n');
+        out += QStringLiteral("%1 · runner %2%3\n  %4\n")
+                   .arg(str(repo, "label"),
+                        !str(runner, "paused_why").isEmpty()                     ? QStringLiteral("paused")
+                        : runner.value(QStringLiteral("running")).toBool() ? QStringLiteral("on")
+                                                                           : QStringLiteral("off"),
+                        needs == 0   ? QString()
+                        : needs == 1 ? QStringLiteral(" · 1 needs you")
+                                     : QStringLiteral(" · %1 need you").arg(needs),
+                        str(repo, "root"));
+        if (!str(runner, "paused_why").isEmpty()) out += QStringLiteral("  Paused: %1\n").arg(str(runner, "paused_why"));
+        for (const QJsonValue& p : repo.value(QStringLiteral("proposals")).toArray())
+            out += QStringLiteral("  %1  %2\n         Needs you: a proposed plan to look at\n")
+                       .arg(str(p.toObject(), "id"), str(p.toObject(), "title"));
+        for (const QJsonValue& r : repo.value(QStringLiteral("ready")).toArray())
+            out += QStringLiteral("  %1  %2%3\n         Needs you: %4\n")
+                       .arg(str(r.toObject(), "id"), str(r.toObject(), "title"),
+                            prText(r.toObject().value(QStringLiteral("pr")).toObject()), str(r.toObject(), "text"));
+        for (const QJsonValue& i : repo.value(QStringLiteral("items")).toArray()) {
+            const QJsonObject it = i.toObject(), phase = it.value(QStringLiteral("phase")).toObject();
+            QString line = QStringLiteral("  %1  %2").arg(str(it, "id"), str(it, "title"));
+            if (const QJsonObject st = it.value(QStringLiteral("stack")).toObject(); !st.isEmpty()) {
+                line += QStringLiteral(" · %1").arg(str(st, "title"));
+                if (!phase.isEmpty())
+                    line += QStringLiteral(", phase %1 of %2")
+                                .arg(phase.value(QStringLiteral("number")).toInt())
+                                .arg(phase.value(QStringLiteral("total")).toInt());
+            }
+            const QString step = stepLine(it.value(QStringLiteral("step")).toObject(), nowMs);
+            QString state = str(it, "state");
+            if (!state.isEmpty()) state[0] = state[0].toUpper();
+            out += line + prText(it.value(QStringLiteral("pr")).toObject()) + QStringLiteral("\n         ") +
+                   (step.isEmpty() ? state : step) + QLatin1Char('\n');
+            if (const QJsonObject n = it.value(QStringLiteral("needs")).toObject(); !n.isEmpty())
+                out += QStringLiteral("         Needs you: %1\n")
+                           .arg(str(n, "text").isEmpty() ? str(n, "kind") : str(n, "text"));
+        }
+        for (const QJsonValue& e : repo.value(QStringLiteral("errors")).toArray())
+            out += QStringLiteral("  Can't be read: %1\n").arg(e.toString());
+    }
     return out;
 }
 

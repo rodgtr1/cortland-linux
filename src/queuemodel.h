@@ -137,8 +137,6 @@ public:
     bool counting() const { return m_counting; }
     void setCounting(bool on);
     int attention() const { return m_attention; }
-    // The badge's count from queue::panelView's counts and the proposals.
-    static int attentionOf(const QJsonObject& counts, qsizetype proposals);
     QString root() const { return m_root; }
     QVariantMap doing() const { return QueueEvents::instance()->doing(m_root); }
     QString repoName() const;

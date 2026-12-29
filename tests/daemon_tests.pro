@@ -134,6 +134,7 @@ SOURCES += \
     ../src/agentactivity.cpp \
     ../src/queueaudit.cpp \
     ../src/queuenext.cpp \
+    ../src/queueoverview.cpp \
     ../src/queueoverlap.cpp \
     ../src/queuefollowup.cpp \
     ../src/queuecandidate.cpp \
@@ -164,6 +165,7 @@ SOURCES += \
     ../tools/daemon/daemonqueue_integration.cpp \
     ../tools/daemon/daemonqueue_pr.cpp \
     ../tools/daemon/daemonqueue_audit.cpp \
+    ../tools/daemon/daemonqueue_overview.cpp \
     ../tools/daemon/daemonqueue_read.cpp \
     ../tools/daemon/daemonqueue_followup.cpp \
     ../tools/daemon/daemonqueue_fix.cpp \

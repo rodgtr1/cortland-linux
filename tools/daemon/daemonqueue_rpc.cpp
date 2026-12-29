@@ -391,6 +391,20 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
                                           "([queue] enabled = true in config.toml)")));
         return;
     }
+    // Every repository's at once: for the person, or an agent of theirs that
+    // may look anywhere. Not a sandboxed pane, which has its own repository's
+    // queue only, nor the queue's own workers, reviewers and fixes.
+    if (action == QLatin1String("queue_overview")) {
+        if (conn->restricted() || (callerSession && callerSession->isSandboxed()))
+            return conn->reply(qFail(QStringLiteral("A sandboxed pane can only use its own repository's queue: not every "
+                                                    "repository's (cortland-ctl queue list has its own)")));
+        const taskboard::Task* t = taskOfWorkerConst(callerPane);
+        if ((t && (isQueueLead(t->leadPane) || !t->queueItem.isEmpty())) ||
+            (callerSession && queue::startsFix(callerSession->launchArgv())))
+            return conn->reply(qFail(QStringLiteral("Not from a queue worker's or reviewer's pane: its item's own queue is "
+                                                    "all it may read (cortland-ctl queue list)")));
+        return queueOverview(conn);
+    }
     // The verdict is the item's reviewer's alone, from its pane.
     r[QStringLiteral("_caller_pane")] = callerPane;  // who lead_pane may be told to
     if (action == QLatin1String("queue_verdict")) return queueVerdict(conn, r, callerPane);
@@ -530,6 +544,11 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
     QueueRunner& run = m_queues[root];
     run.root = root;
     queueWatch(root);
+    // What it changes is in the next queue_overview at once, not when the
+    // folder settles (what goes on after the reply says queueChanged).
+    const auto touch = qScopeGuard([this, &action, &root] {
+        if (action == QLatin1String("queue_add") || !queue::agentMay(action)) queueOverviewTouch(root);
+    });
     auto reply = [conn](const QJsonObject& o) { conn->reply(o); };
     auto fail = [conn](const QString& e) { conn->reply(qFail(e)); };
     QPointer<IpcConnection> c(conn);

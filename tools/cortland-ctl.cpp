@@ -453,6 +453,13 @@ QJsonObject queueRequest(QStringList args) {
         return r;
     }
     if (sub == "list") {
+        // Every repository with open work, whichever this folder is in.
+        if (args.contains("--all")) {
+            for (const QString& a : args.mid(1))
+                if (a != "--all" && a != "--json") throw CliError{"queue list --all supports only --json"};
+            if (r.contains("repo")) throw CliError{"queue list takes --repo or --all, not both"};
+            return {{"action", "queue_overview"}};
+        }
         r["action"] = "queue_list";
         for (int i = 1; i < args.size(); ++i) {
             if (args[i] == "--json") continue;
@@ -462,7 +469,7 @@ QJsonObject queueRequest(QStringList args) {
                 const QString key = args[i].mid(2);
                 r[key] = args[++i];
             } else {
-                throw CliError{"queue list supports only --state S, --stack s…, --refresh and --json"};
+                throw CliError{"queue list supports only --state S, --stack s…, --refresh, --json and --all"};
             }
         }
         return r;
@@ -1005,6 +1012,10 @@ QJsonObject makeRequest(const QStringList& args) {
   queue list [--state S] [--stack s…] [--refresh] [--json] | queue show <id> [--refresh]
                       items as JSON, with each stack's integration (what's on its PR or merged);
                       --refresh asks origin and GitHub first
+  queue list --all [--json]
+                      every repository with open work: its runner, what needs you, and each open
+                      item's step, phase and PR as last known. Not from a sandboxed pane or a
+                      queue worker's
   queue integration [stack|id] [--refresh] [--json]
                       what each stack's (or loose item's) accepted work still needs: its PR,
                       what remains, why, and the one next step (text; --json: the views
@@ -1456,6 +1467,9 @@ int main(int argc, char** argv) {
             if (args.contains("--json")) printJson(out);
             else if (out.isEmpty()) printLine(QStringLiteral("No other open item to compare with."));
             else fputs(text.toUtf8().constData(), stdout);
+        } else if (a1 == "list" && args.contains("--all")) {
+            if (args.contains("--json")) printJson(result);
+            else fputs(queue::overviewText(result, QDateTime::currentMSecsSinceEpoch()).toUtf8().constData(), stdout);
         } else if (a1 == "list") printJson(result.value("items").isArray() ? result.value("items") : QJsonValue(QJsonArray()));
         else if (a1 == "new") printLine(result.value("file").toString());
         else if (a1 == "show") printJson(result.value("item"));

@@ -15,6 +15,7 @@
 #include "queuecandidate.h"
 #include "queuererun.h"
 #include "queuenext.h"
+#include "queueoverview.h"
 #include "queueoverlap.h"
 #include "queuefollowup.h"
 #include "followupfixture.h"
@@ -8856,6 +8857,87 @@ private slots:
         Tracker odd;
         for (const QJsonObject& o : {QJsonObject(), ev("start"), ev("start", "rm -rf /"), ev("boo", "tests")}) QVERIFY(odd.take(o, 1).isEmpty());
         QVERIFY(odd.doing().isEmpty());
+    }
+
+    // queue_overview: names told apart, and its text for a terminal.
+    void overviewNamesAndText() {
+        const auto l = repoLabels({"/w/a/api", "/w/b/api", "/w/web", "/x/b/api"});
+        QCOMPARE(l["/w/a/api"], QString("a/api"));
+        QCOMPARE(l["/w/b/api"], QString("w/b/api"));
+        QCOMPARE(l["/x/b/api"], QString("x/b/api"));
+        QCOMPARE(l["/w/web"], QString("web"));
+        // One that's the whole end of another.
+        QCOMPARE(repoLabels({"/api", "/w/api"}), (QHash<QString, QString>{{"/api", "/api"}, {"/w/api", "w/api"}}));
+
+        const qint64 now = QDateTime::fromString("2026-12-28T12:00:00Z", Qt::ISODate).toMSecsSinceEpoch();
+        const QJsonObject item{{"id", "qone1"}, {"title", "Sign in"}, {"state", "blocked"},
+                               {"stack", QJsonObject{{"id", "sone1"}, {"title", "Accounts"}}},
+                               {"phase", QJsonObject{{"number", 2}, {"total", 5}}},
+                               {"step", QJsonObject{{"text", "Needs your answer"}, {"since", "2026-12-28T11:50:00Z"},
+                                                    {"began", "2026-12-28T10:55:00Z"}, {"round", 1}}},
+                               {"needs", QJsonObject{{"kind", "question"}, {"text", "Which colour?"}}},
+                               {"pr", QJsonObject{{"number", 37}}}};
+        const QJsonObject repo{{"root", "/w/web"}, {"label", "web"}, {"needs_you", 1},
+                               {"runner", QJsonObject{{"running", true}}}, {"items", QJsonArray{item}}};
+        QCOMPARE(overviewText({{"repos", QJsonArray{repo}}}, now),
+                 QString("web · runner on · 1 needs you\n  /w/web\n  qone1  Sign in · Accounts, phase 2 of 5 · PR #37\n"
+                         "         Needs your answer · 10m (1h 05m in all)\n         Needs you: Which colour?\n"));
+        QCOMPARE(overviewText({}, now), QString("Nothing is open in any repository's queue.\n"));
+    }
+
+    // The list of repositories: each cortlandd's own, and the runners it had
+    // the first time only.
+    void rootStoreIsPerCortlandd() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("s/queue-roots.json"), runners = dir.filePath("s/queue-runners.json");
+        QVERIFY(RunnerStore(runners).setStarted("/a", "/d1", true));
+        QVERIFY(RunnerStore(runners).setStarted("/b", "/d2", true));
+        const RootStore store(path);
+        QCOMPARE(store.load("/d1", RunnerStore(runners)).keys(), QStringList{"/a"});
+        QVERIFY(RootStore(path).forget("/a", "/d1"));  // nothing open there after all
+        QVERIFY(store.load("/d1", RunnerStore(runners)).isEmpty());
+        const QJsonObject facts{{"qone1", QJsonObject{{"key", "x"}}}};
+        QVERIFY(RootStore(path).keep("/c/", "/d2", facts));
+        QCOMPARE(store.load("/d2", RunnerStore(runners)), (QHash<QString, QJsonObject>{{"/c", facts}}));
+        QVERIFY(store.load("/d1", RunnerStore(runners)).isEmpty());
+        QCOMPARE(QFile::permissions(path) & (QFile::ReadGroup | QFile::WriteGroup | QFile::ReadOther | QFile::WriteOther),
+                 QFile::Permissions());
+    }
+
+    // Accepted work counts by what git and GitHub last said of it as it is.
+    void overviewCountsAcceptedWorkByItsFacts() {
+        QTemporaryDir dir;
+        Item it = make("qrest", State::Done, {}, "queue/one");
+        it.acceptedCommit = QString(40, 'a');
+        QVERIFY(createItem(dir.path(), it));
+        OverviewIn in;
+        in.items = loadItems(dir.path());
+        auto counted = [&] { return overviewRepo(dir.path(), in).json["needs_you"].toInt(); };
+        OverviewUnit u = overviewUnits(dir.path(), in.items).first();
+        QVERIFY(u.ready.ready);
+        QCOMPARE(overviewRepo(dir.path(), in).unknown, QStringList{"qrest"});
+        QCOMPARE(counted(), 0);
+        const QJsonObject open{{"unit", "qrest"}, {"status", "not_published"}, {"next_action", "open_pr"}};
+        in.facts = {{"qrest", overviewFact(u, open, false, false)}};
+        QVERIFY(overviewRepo(dir.path(), in).open);
+        QCOMPARE(counted(), 1);
+        in.facts = {{"qrest", overviewFact(u, open, true, true)}};
+        QVERIFY(!overviewRepo(dir.path(), in).open);
+        QCOMPARE(counted(), 0);
+        const QJsonObject waits{{"status", "waiting"}, {"next_action", "wait"}, {"base", QJsonObject{{"waits", "Waits"}}}};
+        in.facts = {{"qrest", overviewFact(u, waits, false, false)}};
+        QCOMPARE(counted(), 0);
+        // Its PR is open, then closed: yours again.
+        in.items[0].prUrl = "https://github.com/a/b/pull/7";
+        u = overviewUnits(dir.path(), in.items).first();
+        const QJsonObject on{{"status", "published"}, {"next_action", "none"}, {"pr", QJsonObject{{"url", in.items[0].prUrl}, {"number", 7}, {"state", "OPEN"}}}};
+        in.facts = {{"qrest", overviewFact(u, on, false, false)}};
+        QCOMPARE(counted(), 0);
+        in.pr = [](const QString& url) { return QJsonObject{{"url", url}, {"number", 7}, {"state", "CLOSED"}}; };
+        QCOMPARE(counted(), 1);
+        // Accepted again at another commit: what was known isn't about that.
+        in.items[0].acceptedCommit = QString(40, 'b');
+        QCOMPARE(overviewRepo(dir.path(), in).unknown, QStringList{"qrest"});
     }
 
     void timeline_firstSentenceIsPlain() {
