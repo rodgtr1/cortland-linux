@@ -54,6 +54,28 @@ Stopped stoppedText(const QList<QJsonObject>& stopped) {
 
 }  // namespace
 
+QJsonObject fixAgentLine(const QJsonObject& agent, bool commits) {
+    if (agent.isEmpty()) return {};
+    const QString state = str(agent, "state");
+    QJsonObject out{{QStringLiteral("state"), state}};
+    if (state == QLatin1String("working")) {
+        const QString doing = str(agent, "text");
+        QString text = commits ? QStringLiteral("The fix's agent is still working") : QStringLiteral("An agent is fixing it");
+        if (!doing.isEmpty() && !(commits && doing == QLatin1String("Working"))) text += QStringLiteral(" · ") + doing;
+        out[QStringLiteral("text")] = text;
+        out[QStringLiteral("tone")] = QStringLiteral("run");
+    } else if (state == QLatin1String("waiting")) {
+        if (commits && agent.value(QStringLiteral("ended")).toBool()) return {};
+        out[QStringLiteral("text")] = QStringLiteral("The fix's agent is waiting for you");
+        out[QStringLiteral("tone")] = QStringLiteral("needs");
+    } else {
+        return {{QStringLiteral("state"), QStringLiteral("unknown")}, {QStringLiteral("text"), QStringLiteral("An agent is open on this fix")},
+                {QStringLiteral("tone"), QStringLiteral("sub")}};
+    }
+    if (const QString since = str(agent, "since"); !since.isEmpty()) out[QStringLiteral("since")] = since;
+    return out;
+}
+
 QJsonObject nextStep(const QJsonObject& v, bool gh) {
     const QString status = str(v, "status");
     const QString next = str(v, "next_action");
@@ -271,6 +293,13 @@ QJsonObject nextStep(const QJsonObject& v, bool gh) {
             merge[QStringLiteral("action")] = go;
             merge[QStringLiteral("label")] = goLabel;
             merge[QStringLiteral("pane")] = pane;
+        }
+        // Not once there's nothing for it to fix.
+        const bool fixing = action == go || str(merge, "action") == go;
+        if (fixing || status == QLatin1String("fix_commits")) {
+            QJsonObject agent = v.value(QStringLiteral("fix_agent")).toObject();
+            if (agent.isEmpty()) agent[QStringLiteral("state")] = QStringLiteral("unknown");  // an older cortlandd
+            out[QStringLiteral("agent")] = fixAgentLine(agent, !fixing);
         }
     }
     // A conflict needs no gh to be fixed; a failed check does.
@@ -514,6 +543,30 @@ QString stepName(const QJsonObject& now) {
 }
 }  // namespace
 
+QString doingText(const QJsonObject& doing, qint64 nowMs) {
+    const QString text = str(doing, "text");
+    const qint64 since = msOf(str(doing, "since"));
+    return text.isEmpty() || !since || nowMs - since < 60 * 1000 ? text : text + QStringLiteral(" · ") + stepTime(nowMs - since);
+}
+
+QString workForText(const QJsonObject& work, qint64 nowMs) {
+    const QJsonObject on = work.value(QStringLiteral("for")).toObject();
+    const QString as = str(on, "as"), id = str(on, "id"), title = str(on, "title");
+    QString out;
+    if (as == QLatin1String("fixing")) out = QStringLiteral("Fixing ");
+    else if (as == QLatin1String("working")) out = QStringLiteral("Working on ");
+    else if (as == QLatin1String("reviewing")) out = QStringLiteral("Reviewing ");
+    else if (as == QLatin1String("leads")) out = QStringLiteral("Leads ");
+    if (out.isEmpty() || id.isEmpty()) return {};
+    out += id;
+    if (const int more = on.value(QStringLiteral("more")).toInt(); more > 0) out += QStringLiteral(" and %1 more").arg(more);
+    if (QString doing = doingText(work.value(QStringLiteral("worker")).toObject(), nowMs); !doing.isEmpty()) {
+        doing[0] = doing[0].toLower();
+        return out + QStringLiteral(" · its worker is ") + doing;
+    }
+    return title.isEmpty() || title == id ? out : out + QStringLiteral(" · ") + title;
+}
+
 QString stepLine(const QJsonObject& now, qint64 nowMs) {
     if (now.isEmpty()) return {};
     QString out = stepName(now);
@@ -569,13 +622,45 @@ QString agoText(qint64 ms) {
     return QStringLiteral("%1 days ago").arg(mins / (24 * 60));
 }
 
+// More about an entry's next step than its status and button say.
+QStringList moreAbout(const QJsonObject& next) {
+    QStringList out;
+    for (const char* k : {"reason", "note"})
+        if (const QString s = str(next, k); !s.isEmpty()) out << s;
+    return out;
+}
+// An entry's next step, without what the drawer has.
+QJsonObject entryStep(QJsonObject next) {
+    for (const char* k : {"merge", "remains", "ci"}) next.remove(QLatin1String(k));
+    return next;
+}
+
+// Accepted work that waits for its PR, or needs the person on it
+// (queue_overview's `ready`), as its entry in overviewList.
+QJsonObject readyEntry(const QJsonObject& r, bool gh) {
+    QJsonObject e{{QStringLiteral("id"), r[QStringLiteral("id")]}, {QStringLiteral("title"), r[QStringLiteral("title")]},
+                  {QStringLiteral("status"), r.contains(QStringLiteral("pr")) ? QStringLiteral("Accepted, and its PR needs you")
+                                                                              : QStringLiteral("Accepted, ready for a PR")},
+                  {QStringLiteral("role"), QStringLiteral("needs")}, {QStringLiteral("action"), QStringLiteral("review")}};
+    const QJsonObject integration = r.value(QStringLiteral("integration")).toObject();
+    if (integration.isEmpty()) return e;  // not looked at yet, or an older cortlandd
+    const QJsonObject next = nextStep(integration, gh), merge = next.value(QStringLiteral("merge")).toObject();
+    if (str(next, "status") != QLatin1String("not_published")) e[QStringLiteral("status")] = str(next, "headline");
+    else if (str(merge, "state") == QLatin1String("conflict")) e[QStringLiteral("status")] = str(merge, "headline");
+    e[QStringLiteral("role")] = str(next, "tone");
+    if (const QStringList tip = moreAbout(next); !tip.isEmpty()) e[QStringLiteral("tip")] = tip.join(QLatin1Char('\n'));
+    // With no button on its card, Review opens it.
+    if (!str(next, "label").isEmpty()) e[QStringLiteral("next")] = entryStep(next);
+    return e;
+}
+
 // An open PR (queue_overview's `prs`) as its entry in overviewList.
 QJsonObject prEntry(const QJsonObject& p, bool gh, qint64 nowMs) {
     const QJsonObject integration = p.value(QStringLiteral("integration")).toObject(), pr = p.value(QStringLiteral("pr")).toObject(),
                       known = p.value(QStringLiteral("known")).toObject();
     const int number = pr.value(QStringLiteral("number")).toInt();
     const QString label = number ? QStringLiteral("PR #%1").arg(number) : QStringLiteral("PR");
-    QJsonObject next = nextStep(integration, gh);
+    const QJsonObject next = nextStep(integration, gh);
     // Known from before while it can't be asked about: what it said then,
     // with the step there is now.
     const QJsonObject said = known.isEmpty() ? next : nextStep(known.value(QStringLiteral("integration")).toObject(), gh);
@@ -583,18 +668,15 @@ QJsonObject prEntry(const QJsonObject& p, bool gh, qint64 nowMs) {
     QString status = str(said, "headline");
     if (number && status.startsWith(label + QLatin1Char(' '))) status = QStringLiteral("PR") + status.mid(label.size());
     const QString tone = str(said, "tone");
-    QStringList tip;
-    if (const QString e = str(p, "error"); !e.isEmpty()) tip << QStringLiteral("Couldn't be checked: %1").arg(e);
-    else if (const QString why = str(next, "reason"); !why.isEmpty()) tip << why;
-    if (const QString note = str(next, "note"); !note.isEmpty()) tip << note;
-    // The drawer has these.
-    for (const char* k : {"merge", "remains", "ci"}) next.remove(QLatin1String(k));
+    QJsonObject about = next;
+    if (const QString e = str(p, "error"); !e.isEmpty()) about[QStringLiteral("reason")] = QStringLiteral("Couldn't be checked: %1").arg(e);
+    const QStringList tip = moreAbout(about);
     QJsonObject e{{QStringLiteral("id"), p[QStringLiteral("id")]},
                   {QStringLiteral("title"), QStringLiteral("%1 · %2").arg(label, str(p, "title"))},
                   {QStringLiteral("status"), status},
                   {QStringLiteral("role"), tone == QLatin1String("run") ? QStringLiteral("running") : tone},
                   {QStringLiteral("action"), QStringLiteral("pr")},
-                  {QStringLiteral("next"), next},
+                  {QStringLiteral("next"), entryStep(next)},
                   {QStringLiteral("url"), str(pr, "url")}};
     if (!tip.isEmpty()) e[QStringLiteral("tip")] = tip.join(QLatin1Char('\n'));
     if (const qint64 at = msOf(str(known, "at"))) e[QStringLiteral("checked")] = QStringLiteral("Last checked %1").arg(agoText(nowMs - at));
@@ -637,11 +719,7 @@ QJsonArray overviewList(const QJsonObject& overview, qint64 nowMs) {
             }
         for (const QJsonValue& r : repo.value(QStringLiteral("ready")).toArray()) {
             if (shownOf.contains(str(r.toObject(), "id")) || withPr.contains(str(r.toObject(), "id"))) continue;
-            entries << QJsonObject{{QStringLiteral("id"), r[QStringLiteral("id")]}, {QStringLiteral("title"), r[QStringLiteral("title")]},
-                                   {QStringLiteral("status"), r.toObject().contains(QStringLiteral("pr"))
-                                                                  ? QStringLiteral("Accepted, and its PR needs you")
-                                                                  : QStringLiteral("Accepted, ready for a PR")},
-                                   {QStringLiteral("role"), QStringLiteral("needs")}, {QStringLiteral("action"), QStringLiteral("review")}};
+            entries << readyEntry(r.toObject(), gh);
         }
         for (const QJsonValue& p : std::as_const(prs)) entries << p;
         int waiting = 0, drafts = 0;
@@ -682,6 +760,7 @@ QJsonArray overviewList(const QJsonObject& overview, qint64 nowMs) {
 
 QString overviewText(const QJsonObject& overview, qint64 nowMs) {
     const QJsonArray repos = overview.value(QStringLiteral("repos")).toArray();
+    const bool gh = overview.value(QStringLiteral("gh")).toBool(true);
     if (repos.isEmpty()) return QStringLiteral("Nothing is open in any repository's queue.\n");
     auto prText = [](const QJsonObject& pr) -> QString {
         if (pr.isEmpty()) return {};
@@ -709,7 +788,7 @@ QString overviewText(const QJsonObject& overview, qint64 nowMs) {
         QSet<QString> needing;
         for (const QJsonValue& r : repo.value(QStringLiteral("ready")).toArray()) needing.insert(str(r.toObject(), "id"));
         for (const QJsonValue& p : repo.value(QStringLiteral("prs")).toArray()) {
-            const QJsonObject e = prEntry(p.toObject(), overview.value(QStringLiteral("gh")).toBool(true), nowMs);
+            const QJsonObject e = prEntry(p.toObject(), gh, nowMs);
             const QString id = str(e, "id"), checked = str(e, "checked");
             out += QStringLiteral("  %1  %2\n         %3%4%5\n")
                        .arg(id, str(e, "title"), needing.contains(id) ? QStringLiteral("Needs you: ") : QString(), str(e, "status"),
@@ -719,7 +798,9 @@ QString overviewText(const QJsonObject& overview, qint64 nowMs) {
         for (const QJsonValue& r : repo.value(QStringLiteral("ready")).toArray())
             if (needing.contains(str(r.toObject(), "id"))) out += QStringLiteral("  %1  %2%3\n         Needs you: %4\n")
                        .arg(str(r.toObject(), "id"), str(r.toObject(), "title"),
-                            prText(r.toObject().value(QStringLiteral("pr")).toObject()), str(r.toObject(), "text"));
+                            prText(r.toObject().value(QStringLiteral("pr")).toObject()),
+                            r.toObject().contains(QStringLiteral("integration")) ? str(readyEntry(r.toObject(), gh), "status")
+                                                                                 : str(r.toObject(), "text"));
         for (const QJsonValue& i : repo.value(QStringLiteral("items")).toArray()) {
             const QJsonObject it = i.toObject(), phase = it.value(QStringLiteral("phase")).toObject();
             QString line = QStringLiteral("  %1  %2").arg(str(it, "id"), str(it, "title"));

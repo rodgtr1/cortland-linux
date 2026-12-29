@@ -1175,6 +1175,27 @@ struct NarrowRig {
 // (worker.sh) first tries to answer its own item, then asks (worker-mode:
 // a question, "prompt", "login" for a CLI not logged in, or "sandbox" for a denial) and logs what it's sent to
 // worker-got. The test sets q.rig.ipc (wire) before ready().
+// What a window has been told of every agent (`agent_work`), and says of a
+// pane: "Running tests | Working on qczcd · <title>".
+struct AgentWorkHeard {
+    QHash<QString, QJsonObject> panes;
+    QByteArray wire;
+    int repeats = 0;  // panes told again with nothing new
+    void take(const QJsonObject& e) {
+        if (e.value(QStringLiteral("kind")).toString() != QLatin1String("agent_work")) return;
+        wire += QJsonDocument(e).toJson();
+        const QJsonObject changed = e.value(QStringLiteral("panes")).toObject();
+        for (auto it = changed.begin(); it != changed.end(); ++it) {
+            if (panes.value(it.key()) == it.value().toObject()) ++repeats;
+            panes[it.key()] = it.value().toObject();
+        }
+    }
+    QString says(const QString& pane) const {
+        const QJsonObject work = panes.value(pane);
+        return queue::doingText(work.value(QStringLiteral("doing")).toObject(), 0) + QStringLiteral(" | ") + queue::workForText(work, 0);
+    }
+};
+
 struct LeadRig {
     QueueTabRig q;
     QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
@@ -12746,6 +12767,135 @@ private slots:
         QVERIFY(!QJsonDocument(r.show(id)).toJson().contains("hunter2"));
     }
 
+    // A worker, its lead and its reviewer: what each does and for what, to the
+    // windows; and tests a worker runs itself, on its row and in All.
+    void queueAgentsSayWhatTheyDoAndWhatFor() {
+        const QString helper = NestRig::helper("cortland-agent-status");
+        if (!QFileInfo(helper).isExecutable()) QSKIP("the agent helpers aren't built in build/tools");
+        if (QStandardPaths::findExecutable(QStringLiteral("setsid")).isEmpty()) QSKIP("setsid not installed");
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        const QString id = QStringLiteral("qwork"), lead = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QByteArray say = "say() { printf '%s' \"$2\" | setsid -w '" + helper.toUtf8() + "' \"$1\"; }\n";
+        const auto tool = [](const char* event, const char* name, const char* command) {
+            return QByteArray("'{\"cwd\":\"/tmp\",\"hook_event_name\":\"") + event + "\",\"tool_name\":\"" + name +
+                   "\",\"tool_use_id\":\"t1\",\"tool_input\":{\"command\":\"" + command + "\"}}'";
+        };
+        AgentWorkHeard work;
+        std::unique_ptr<DaemonPty> leads;
+        // Its lead's pane is there first; its item has a reviewer.
+        QVERIFY(toldWorkers(r, "", {id}, {}, false, [&] {
+            QObject::connect(&r.q.win, &DaemonControlClient::stateEvent, &r.q.window->context, [&](const QJsonObject& e) { work.take(e); });
+            r.q.rig.write(QStringLiteral("lead.sh"), "d=$(dirname \"$0\")\nwhile true; do\n  if [ -e \"$d/tell-lead\" ]; then\n"
+                                                     "    mv \"$d/tell-lead\" \"$d/told-lead\"\n    . \"$d/told-lead\"\n  fi\n  sleep 0.1\ndone\n");
+            leads = std::make_unique<DaemonPty>();
+            leads->setSpawnMetadata(QJsonObject{{"paneId", lead}, {"cwd", r.q.root}, {"argv", QJsonArray{"bash"}}});
+            leads->start(QStringLiteral("/bin/bash"), {r.q.rig.dir.filePath(QStringLiteral("lead.sh"))}, r.q.root,
+                         r.q.window->env + QStringList{QStringLiteral("CORTLAND_PANE_ID=") + lead}, 80, 24, 0, 0);
+        }));
+        queue::Item it = *r.item(id);
+        it.lead = lead;
+        it.review = QStringLiteral("suggest");
+        QVERIFY(queue::saveItem(r.q.qdir, it));
+        r.approve(it);
+        const QString pane = r.show(id).value(QStringLiteral("pane")).toString();
+        const QString works = QStringLiteral(" | Working on qwork · item qwork"), leading = QStringLiteral(" | Leads qwork · item qwork");
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(pane), works, 10000);  // it hasn't said
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(lead), leading, 10000);
+        QCOMPARE(stepSaid(r, id), QStringLiteral("Working"));
+
+        // The lead at its own turn: its own activity, and nothing of its worker's.
+        tell(r, QStringLiteral("lead"), say + "say busy " + tool("PreToolUse", "Edit", "x") + "\n");
+        tell(r, id, say + "say busy " + tool("PreToolUse", "Bash", "TOKEN=hunter2 bin/test daemon") + "\n");
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(pane), QStringLiteral("Running tests") + works, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(lead), QStringLiteral("Editing files") + leading, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Running tests"), 10000);
+        const QJsonObject step = r.show(id).value(QStringLiteral("step")).toObject();
+        QCOMPARE(step.value(QStringLiteral("since")), work.panes[pane].value(QStringLiteral("doing")).toObject().value(QStringLiteral("since")));
+        // Its turn over, its worker at it.
+        tell(r, QStringLiteral("lead"), say + "say done '{\"hook_event_name\":\"Stop\"}'\n");
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(lead), QStringLiteral(" | Leads qwork · its worker is running tests"), 10000);
+        QVERIFY(!work.panes[lead].contains(QStringLiteral("doing")));
+        // A window that comes now has it all in its snapshot.
+        DaemonControlClient second;
+        second.setMultiAttach(true);
+        QVERIFY2(second.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000), qPrintable(second.lastError()));
+        const QJsonObject snap = second.snapshot().value(QStringLiteral("agentWork")).toObject();
+        QCOMPARE(snap.value(pane).toObject(), work.panes[pane]);
+        QCOMPARE(snap.value(lead).toObject(), work.panes[lead]);
+        second.detach();
+
+        // Reading and editing: not on its row, which isn't asked for again.
+        tell(r, id, say + "say busy " + tool("PostToolUse", "Bash", "TOKEN=hunter2 bin/test daemon") + "\n");
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(pane), QStringLiteral("Thinking") + works, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Working"), 10000);
+        QTest::qWait(1500);
+        r.events.clear();
+        tell(r, id, say + "say busy " + tool("PreToolUse", "Read", "hunter2") + "\n");
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(pane), QStringLiteral("Reading the code") + works, 10000);
+        QTest::qWait(500);
+        QCOMPARE(stepSaid(r, id), QStringLiteral("Working"));
+        QVERIFY(r.events.isEmpty());
+        // In the background: its call returns at once, so nothing says it runs …
+        const auto behind = [](const char* event) {
+            return QByteArray("'{\"cwd\":\"/tmp\",\"hook_event_name\":\"") + event + "\",\"tool_name\":\"Bash\",\"tool_use_id\":\"b\","
+                   "\"tool_input\":{\"command\":\"npm test\",\"run_in_background\":true}}'";
+        };
+        tell(r, id, say + "say busy " + tool("PostToolUse", "Read", "hunter2") + "\nsay busy " + behind("PreToolUse") + "\nsay busy " +
+                        behind("PostToolUse") + "\n");
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(pane), QStringLiteral("Thinking") + works, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Working"), 10000);
+        // … until its turn stops, and lists what it left running (the helper
+        // finds Claude's background shell, and so says "busy" for that Stop).
+        tell(r, id, say + "say busy '{\"hook_event_name\":\"Stop\",\"background_tasks\":[{\"id\":\"b\",\"type\":\"shell\","
+                          "\"status\":\"running\",\"command\":\"npm test\"}]}'\n");
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(pane), QStringLiteral("Running tests") + works, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(stepSaid(r, id).startsWith(QStringLiteral("Running tests")), 10000);
+        tell(r, id, say + "say busy '{\"hook_event_name\":\"UserPromptSubmit\"}'\n");
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(pane), QStringLiteral("Thinking") + works, 10000);
+
+        // The turn ends in the middle of tests: every line of it goes.
+        tell(r, id, say + "say busy " + tool("PreToolUse", "Bash", "npm test") + "\n");
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Running tests"), 10000);
+        tell(r, id, say + "say done '{\"hook_event_name\":\"Stop\"}'\n");
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(pane), works, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(lead), leading, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Working"), 10000);
+
+        // A run over before it was announced, that All had read meanwhile.
+        QTest::qWait(1000);
+        r.events.clear();
+        tell(r, id, say + "say busy " + tool("PreToolUse", "Bash", "npm test") + "\nsay done '{\"hook_event_name\":\"Stop\"}'\n");
+        QTRY_VERIFY_WITH_TIMEOUT(!r.events.isEmpty(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Working"), 10000);
+
+        // It reports, and its reviewer reads.
+        r.q.rig.write(QStringLiteral("reviewer.sh"), say + "say busy " + tool("PreToolUse", "Read", "hunter2") + "\nsleep 60\n");
+        tell(r, id, "\"$CTL\" report 'Done.' >/dev/null 2>&1\n");
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.window->heldVerify.size(), 1, 30000);
+        r.q.window->releaseVerify();
+        const auto reviews = [&] {
+            for (auto p = work.panes.cbegin(); p != work.panes.cend(); ++p)
+                if (work.says(p.key()) == QStringLiteral("Reading the code | Reviewing qwork · item qwork")) return p.key() != pane;
+            return false;
+        };
+        const auto known = [&] {
+            const queue::Item now = *r.item(id);
+            QStringList out{queue::stateName(now.state), now.reviewer, now.reason};
+            for (auto p = work.panes.cbegin(); p != work.panes.cend(); ++p) out << work.says(p.key());
+            return out.join(QLatin1Char('\n')).toUtf8();
+        };
+        QTRY_VERIFY2_WITH_TIMEOUT(reviews(), known().constData(), 30000);
+        QCOMPARE(work.says(lead), leading);
+
+        // Its pane closes.
+        QVERIFY(DaemonPty::killSession(leads->sessionId(), r.q.rig.sock));
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(lead), QStringLiteral(" | "), 10000);
+        QCOMPARE(work.repeats, 0);
+        QVERIFY(!work.wire.contains("hunter2") && !work.wire.contains("npm"));
+    }
+
     // Dropped while its checks wait: they never run, and the next goes.
     // Dropped while they run: their result, when it comes, is dropped (the
     // item stays as you left it). No permit is left held.
@@ -23959,6 +24109,21 @@ private:
                 if (n["id"].toString() == unit) return n["next"].toObject();
             return {};
         }
+        // A pane with the agent `unit`'s fix was started with, open until the
+        // file stop-<unit> is there; its id.
+        QString openFix(const QString& root, const QString& unit, const QString& dir) {
+            DaemonPty::setSocketPathOverride(m.rig.sock);
+            const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            queue::FixBrief b;
+            b.unit = unit;
+            auto pty = std::make_unique<DaemonPty>();
+            pty->setSpawnMetadata(QJsonObject{{"paneId", pane}, {"cwd", dir}, {"argv", QJsonArray{"sh", queue::fixBrief(b)}}});
+            if (!pty->start("sh", {"-c", "while [ ! -e \"$1\" ]; do sleep 0.1; done", "sh", m.rig.dir.filePath("stop-" + unit)}, dir,
+                            {"CORTLAND_PANE_ID=" + pane}, 80, 24, 0, 0))
+                return {};
+            r.panes.push_back(std::move(pty));
+            return pane;
+        }
         // A new cortlandd, which reads the kept list: the others are on it
         // and nothing else of them was asked for.
         bool restart(double pace) {
@@ -24012,6 +24177,289 @@ private slots:
             for (const char* k : {"action", "label", "enabled", "expect_commit", "also", "update", "note", "pane"})
                 QCOMPARE(entry["next"][QLatin1String(k)], card[QLatin1String(k)]);
         }
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // Accepted work with no PR that conflicts with main: All says and offers
+    // what its card does, also as the fix's agent opens, commits and closes,
+    // which it hears of by itself. Answering runs no git.
+    void queueOverviewSaysAcceptedWorkAsItsCard() {
+        ManyPrs p;
+        QVERIFY(p.r.setUp());
+        MergeRig& m = p.m;
+        auto same = [&] {
+            const QJsonObject card = prNext(m, "ssixt"), next = p.entry(m.root, "ssixt")["next"].toObject();
+            for (const char* k : {"action", "label", "enabled", "expect_commit", "pane"})
+                if (next[QLatin1String(k)] != card[QLatin1String(k)]) return false;
+            return !card.isEmpty();
+        };
+        QVERIFY(!prNext(m, "ssixt").isEmpty());  // the queue is in use
+        QTRY_COMPARE_WITH_TIMEOUT(p.entry(m.root, "ssixt")["next"]["label"].toString(), QString("Open PR"), 15000);
+        QCOMPARE(p.status(m.root, "ssixt"), QString("Accepted, ready for a PR"));
+        QVERIFY(same());
+
+        p.r.elsewhere("main", "daemoncontrol.cpp", MergeRig::dispatch(MergeRig::unready()));
+        m.rig.git({"fetch", "-q", "origin"});
+        QVERIFY(same());  // origin was asked just now: neither knows yet
+        // The card's Refresh finds it, and All hears of it.
+        QCOMPARE(queue::nextStep(p.r.view("ssixt", true))["headline"].toString(), QString("Conflict with main · 1 file"));
+        QTRY_COMPARE_WITH_TIMEOUT(p.status(m.root, "ssixt"), QString("Conflict with main · 1 file"), 5000);
+        QCOMPARE(p.entry(m.root, "ssixt")["next"]["label"].toString(), QString("Fix with an agent"));
+        QVERIFY(same());
+        QCOMPARE(p.overview()["needs_you"].toInt(), 1);
+
+        const QJsonObject first = p.r.startFix()["result"].toObject();
+        const QString dir = first["worktree"].toString();
+        QVERIFY(!dir.isEmpty());
+        EventsFollower events;
+        QVERIFY(events.follow(m.rig.ctrl, {{"action", "events"}, {"type", "queue"}, {"backlog", false}}));
+        qsizetype heard = -1;
+        auto quiet = [&] {
+            for (int i = 0; i < 6 && heard != events.lines().size(); ++i) {
+                heard = events.lines().size();
+                QTest::qWait(2500);  // longer than the watch's pace
+            }
+            return heard == events.lines().size();
+        };
+        QVERIFY(quiet());
+        const QString pane = p.openFix(m.root, "ssixt", dir);
+        QVERIFY(!pane.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(events.lines().size() > heard, 8000);
+        QJsonObject e = p.entry(m.root, "ssixt");
+        QCOMPARE(e["status"].toString(), QString("Conflict with main · 1 file"));
+        QCOMPARE(e["next"].toObject()["label"].toString(), QString("Go to agent"));
+        QCOMPARE(e["next"].toObject()["pane"].toString(), pane);
+        QVERIFY(same());
+        QCOMPARE(p.overview()["needs_you"].toInt(), 1);
+
+        QVERIFY(quiet());
+        const QStringList gits{"rev-parse", "for-each-ref", "merge-base", "merge-tree", "rev-list", "diff", "symbolic-ref", "ls-remote",
+                               "config", "log", "status", "show-ref", "fetch", "cat-file"};
+        QList<int> ran;
+        for (const QString& g : gits) ran << cortlandd::DaemonServer::queueGitRunsForTest(g);
+        for (int i = 0; i < 3; ++i) QCOMPARE(p.status(m.root, "ssixt"), QString("Conflict with main · 1 file"));
+        for (int i = 0; i < gits.size(); ++i) QCOMPARE(cortlandd::DaemonServer::queueGitRunsForTest(gits[i]), ran[i]);
+
+        const QString tip = p.r.commitIn(dir, "code.txt", "fixed\n");
+        QTRY_VERIFY_WITH_TIMEOUT(events.lines().size() > heard, 8000);
+        e = p.entry(m.root, "ssixt");
+        QCOMPARE(e["status"].toString(), QString("1 new commit from your fix"));
+        QCOMPARE(e["next"].toObject()["label"].toString(), QString("Open PR"));
+        QCOMPARE(e["next"].toObject()["expect_commit"].toString(), tip);
+        QVERIFY(same());
+
+        // Taken back, and its pane closed: a fix can be started again.
+        p.r.gitIn(dir, {"reset", "-q", "--hard", m.a});
+        QTRY_COMPARE_WITH_TIMEOUT(p.entry(m.root, "ssixt")["next"]["label"].toString(), QString("Go to agent"), 8000);
+        QVERIFY(quiet());
+        m.rig.write("stop-ssixt", "");
+        QTRY_VERIFY_WITH_TIMEOUT(events.lines().size() > heard, 8000);
+        QCOMPARE(p.entry(m.root, "ssixt")["next"]["label"].toString(), QString("Fix with an agent"));
+        QVERIFY(same());
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // What a fix's agent is doing, on its card and in All, which say the same,
+    // and to the windows by itself, without git: each state, its own checks in
+    // line and running, and nothing once its pane closes. Never the command.
+    void queueSaysWhatAFixsAgentIsDoing() {
+        const QString helper = NestRig::helper("cortland-agent-status"), ctl = NestRig::helper("cortland-ctl");
+        if (!QFileInfo(helper).isExecutable() || !QFileInfo(ctl).isExecutable()) QSKIP("the helpers aren't built in build/tools");
+        if (QStandardPaths::findExecutable("setsid").isEmpty()) QSKIP("setsid not installed");
+        ManyPrs p;
+        QVERIFY(p.r.setUp());
+        MergeRig& m = p.m;
+        QVERIFY(p.r.openPr());
+        const QJsonObject first = p.r.startFix()["result"].toObject();
+        const QString dir = first["worktree"].toString();
+        QVERIFY(!dir.isEmpty());
+
+        // A window: it hears of changes, and runs the checks of the panes it shows.
+        DaemonControlClient win;
+        QVERIFY2(win.attach(m.rig.sock, m.rig.ctrl, false, 3000), qPrintable(win.lastError()));
+        QStringList heard;
+        QByteArray wire;
+        QList<int> held;
+        AgentWorkHeard work;
+        QObject::connect(&win, &DaemonControlClient::stateEvent, &win, [&](const QJsonObject& e) {
+            wire += QJsonDocument(e).toJson();
+            work.take(e);
+            if (e["kind"].toString() == "queue_activity" && e["unit"].toString() == "ssixt" && e["root"].toString() == m.root)
+                heard << queue::fixAgentLine(e["agent"].toObject(), false)["text"].toString();
+        });
+        QObject::connect(&win, &DaemonControlClient::forwardRequest, &win, [&](int id, bool, qint64, const QString&, const QJsonObject& req) {
+            if (req["action"].toString() == "verify_run") held << id;
+        });
+        const auto answer = [&] {
+            win.sendForwardResponse(held.takeFirst(), {{"ok", true}, {"result", QJsonObject{{"status", "passed"}}}});
+        };
+
+        // Panes that do what they're told: the fix's agent, and another in the
+        // repository.
+        m.rig.write("told.sh", "d=$(dirname \"$0\")\nwhile [ ! -e \"$d/stop-$1\" ]; do\n  if [ -e \"$d/tell-$1\" ]; then\n"
+                               "    mv \"$d/tell-$1\" \"$d/told-$1\"; . \"$d/told-$1\"\n  fi\n  sleep 0.05\ndone\n");
+        const auto open = [&](const QString& name, const QString& cwd, const QJsonValue& argv) {
+            DaemonPty::setSocketPathOverride(m.rig.sock);
+            const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            auto pty = std::make_unique<DaemonPty>();
+            pty->setSpawnMetadata(QJsonObject{{"paneId", pane}, {"cwd", cwd}, {"argv", argv}});
+            if (!pty->start("sh", {m.rig.dir.filePath("told.sh"), name}, cwd,
+                            {"CORTLAND_PANE_ID=" + pane, "CORTLAND_SOCKET_PATH=" + m.rig.ctrl}, 80, 24, 0, 0))
+                return QString();
+            p.r.panes.push_back(std::move(pty));
+            return pane;
+        };
+        const auto tell = [&](const QString& name, const QByteArray& script) {
+            m.rig.write("tell.tmp", script);
+            QFile::rename(m.rig.dir.filePath("tell.tmp"), m.rig.dir.filePath("tell-" + name));
+        };
+        const auto hook = [&](const char* status, const QByteArray& payload) {
+            tell("fix", "printf '%s' '" + payload + "' | setsid -w '" + helper.toUtf8() + "' " + status + "\n");
+        };
+        const auto tool = [](const char* event, const char* command) {
+            return QByteArray("{\"cwd\":\"/tmp\",\"hook_event_name\":\"") + event +
+                   "\",\"tool_name\":\"Bash\",\"tool_use_id\":\"t1\",\"tool_input\":{\"command\":\"" + command + "\"}}";
+        };
+        const QByteArray verify = "'" + ctl.toUtf8() + "' verify --wait >/dev/null 2>&1 &\n";
+        const auto says = [&] {
+            const QJsonObject card = prNext(m, "ssixt")["agent"].toObject(), all = p.entry(m.root, "ssixt")["next"]["agent"].toObject();
+            return card == all ? card["text"].toString() : card["text"].toString() + " | " + all["text"].toString();
+        };
+        const auto action = [&] { return prNext(m, "ssixt")["action"].toString(); };
+
+        QTRY_COMPARE_WITH_TIMEOUT(p.status(m.root, "ssixt"), QString("CI failed · build"), 15000);
+        QCOMPARE(says(), QString());  // no agent
+        const QString other = open("other", m.root, QJsonArray{"sh"}), fix = open("fix", dir, first["argv"]);
+        QVERIFY(!other.isEmpty() && !fix.isEmpty());
+        const QString isFor = " | Fixing ssixt · Unsent mail";
+
+        // No hook has said anything: open, and no more than that.
+        const QString unknown = "An agent is open on this fix", working = "An agent is fixing it · ", waiting = "The fix's agent is waiting for you";
+        QTRY_COMPARE_WITH_TIMEOUT(says(), unknown, 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(heard.value(heard.size() - 1), unknown, 5000);
+        QCOMPARE(action(), QString("go_to_agent"));
+        QVERIFY(!prNext(m, "ssixt")["agent"].toObject().contains("since"));
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(fix), isFor, 5000);
+        QCOMPARE(work.says(other), QString(" | "));  // no queue work, and it doesn't say
+
+        // Working, in its hooks' words where they have some.
+        hook("busy", "{}");
+        QTRY_COMPARE_WITH_TIMEOUT(says(), working + "Working", 10000);
+        QVERIFY(clockOf(prNext(m, "ssixt")["agent"].toObject()["since"].toString()).isValid());
+        const QStringList gits{"rev-parse", "for-each-ref", "merge-base", "merge-tree", "rev-list", "symbolic-ref"};
+        QTRY_COMPARE_WITH_TIMEOUT(heard.last(), working + "Working", 5000);
+        QTest::qWait(2500);  // what was asked for above is over
+        QList<int> ran;
+        for (const QString& g : gits) ran << cortlandd::DaemonServer::queueGitRunsForTest(g);
+        hook("busy", tool("PreToolUse", "TOKEN=hunter2 bin/test daemon"));
+        QTRY_COMPARE_WITH_TIMEOUT(heard.last(), working + "Running tests", 10000);
+        for (int i = 0; i < gits.size(); ++i) QCOMPARE(cortlandd::DaemonServer::queueGitRunsForTest(gits[i]), ran[i]);
+        QCOMPARE(says(), working + "Running tests");
+
+        // Its own checks: in line behind another pane's, then running.
+        tell("other", verify);
+        QTRY_COMPARE_WITH_TIMEOUT(held.size(), 1, 10000);
+        QCOMPARE(says(), working + "Running tests");  // not its own
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(other), QString("Running the checks | "), 5000);
+        QCOMPARE(work.says(fix), "Running tests" + isFor);
+        tell("fix", verify);
+        QTRY_COMPARE_WITH_TIMEOUT(heard.last(), working + "Waiting for a checks slot", 10000);
+        QCOMPARE(says(), working + "Waiting for a checks slot");
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(fix), "Waiting for a checks slot" + isFor, 5000);
+        answer();
+        QTRY_COMPARE_WITH_TIMEOUT(heard.last(), working + "Running the checks", 10000);
+        QCOMPARE(says(), working + "Running the checks");
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(fix), "Running the checks" + isFor, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(other), QString(" | "), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(held.size(), 1, 10000);
+        answer();
+        QTRY_COMPARE_WITH_TIMEOUT(heard.last(), working + "Running tests", 10000);
+
+        // It asked something, or ended its turn with nothing committed.
+        hook("ready", "{}");
+        QTRY_COMPARE_WITH_TIMEOUT(heard.last(), waiting, 10000);
+        QCOMPARE(says(), waiting);
+        hook("busy", "{}");
+        QTRY_COMPARE_WITH_TIMEOUT(heard.last(), working + "Working", 10000);
+        hook("done", "{\"hook_event_name\":\"Stop\"}");
+        QTRY_COMPARE_WITH_TIMEOUT(heard.last(), waiting, 10000);
+        QCOMPARE(says(), waiting);
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(fix), isFor, 5000);  // the turn is over
+        QCOMPARE(action(), QString("go_to_agent"));
+
+        // Commits, while it's still at work, then not.
+        hook("busy", tool("PreToolUse", "deploy hunter2"));
+        QTRY_COMPARE_WITH_TIMEOUT(heard.last(), working + "Running a command", 10000);
+        p.r.commitIn(dir, "code.txt", "fixed\n");
+        QTRY_COMPARE_WITH_TIMEOUT(action(), QString("push_to_pr"), 8000);
+        QTRY_COMPARE_WITH_TIMEOUT(says(), QString("The fix's agent is still working · Running a command"), 8000);
+        QCOMPARE(p.status(m.root, "ssixt"), QString("1 new commit from your fix"));
+        hook("done", "{\"hook_event_name\":\"Stop\"}");
+        QTRY_COMPARE_WITH_TIMEOUT(says(), QString(), 10000);
+        QCOMPARE(action(), QString("push_to_pr"));
+
+        // Taken back; then its pane closes, and the line goes.
+        p.r.gitIn(dir, {"reset", "-q", "--hard", m.a});
+        QTRY_COMPARE_WITH_TIMEOUT(says(), waiting, 8000);
+        hook("busy", "{}");
+        QTRY_COMPARE_WITH_TIMEOUT(heard.last(), working + "Working", 10000);
+        m.rig.write("stop-fix", "");
+        QTRY_COMPARE_WITH_TIMEOUT(heard.last(), QString(), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(action(), QString("start_fix"), 8000);
+        QCOMPARE(says(), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(work.says(fix), QString(" | "), 5000);
+        QCOMPARE(work.repeats, 0);
+
+        QVERIFY(!wire.contains("hunter2"));
+        for (const char* a : {"queue_list", "queue_overview"})
+            QVERIFY(!QJsonDocument(m.rig.ipc({{"action", a}, {"cwd", m.root}})).toJson().contains("hunter2"));
+        for (const QFileInfo& f : QDir(m.qdir).entryInfoList(QDir::Files)) {
+            QFile kept(f.absoluteFilePath());
+            QVERIFY(kept.open(QIODevice::ReadOnly) && !kept.readAll().contains("Running a command"));
+        }
+        m.rig.write("stop-other", "");
+        win.detach();
+        QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
+    }
+
+    // The same in repositories nobody has opened since cortlandd started,
+    // where the fix's agent went on: with an open PR and without one.
+    void queueOverviewHasAFixsAgentWhereOnlyListed() {
+        ManyPrs p;
+        QVERIFY(p.r.setUp());
+        const QString three = p.add("three", 9), four = p.add("four", 4);
+        const auto set = [](const QString& root, const QString& id, const std::function<void(queue::Item&)>& change) {
+            queue::Item it = queue::loadItem(queue::queueDir(root), id).value_or(queue::Item{});
+            change(it);
+            return queue::saveItem(queue::queueDir(root), it);
+        };
+        QVERIFY(set(three, "qpr9a", [](queue::Item& it) {
+            it.prUrl.clear();
+            it.prBranch.clear();
+            it.publishedCommit.clear();
+        }));
+        p.say(four, 4, {FakeGitHub::check("build", "SUCCESS")});
+        for (const auto& [root, unit] : {std::pair{three, "qpr9a"}, std::pair{four, "qpr4a"}}) {
+            QVERIFY(set(root, unit, [](queue::Item& it) { it.fixStarted = "2026-12-28T10:00:00Z"; }));
+            p.commit(QFileInfo(root).fileName(), root, "theirs\n", "Other work");
+            ManyPrs::git(root, {"push", "-q", "origin", "main"});
+        }
+        QVERIFY(p.restart(0.005));
+        for (const auto& [root, unit] : {std::pair{three, "qpr9a"}, std::pair{four, "qpr4a"}}) {
+            QTRY_COMPARE_WITH_TIMEOUT(p.status(root, unit), QString("Conflict with main · 1 file"), 15000);
+            QCOMPARE(p.entry(root, unit)["next"]["label"].toString(), QString("Fix with an agent"));
+            const QString pane = p.openFix(root, unit, root);
+            QVERIFY(!pane.isEmpty());
+            QTRY_COMPARE_WITH_TIMEOUT(p.entry(root, unit)["next"]["pane"].toString(), pane, 8000);
+            QCOMPARE(p.entry(root, unit)["next"]["label"].toString(), QString("Go to agent"));
+            QCOMPARE(p.status(root, unit), QString("Conflict with main · 1 file"));
+        }
+        // Its commit is noticed there too, and only then is it looked at again.
+        ManyPrs::git(three, {"checkout", "-q", p.branch(9)});
+        p.commit("three", three, "fixed\n", "Fix it");
+        QTRY_COMPARE_WITH_TIMEOUT(p.status(three, "qpr9a"), QString("1 new commit from your fix"), 8000);
+        p.m.rig.write("stop-qpr4a", "");
+        QTRY_COMPARE_WITH_TIMEOUT(p.entry(four, "qpr4a")["next"]["label"].toString(), QString("Fix with an agent"), 8000);
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 

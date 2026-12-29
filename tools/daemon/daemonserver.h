@@ -181,6 +181,7 @@ struct DaemonSession {
     // What its agent is doing, as its hooks say; not kept over a takeover.
     agentactivity::Tracker activity;
     QJsonObject activityPushed;  // what the windows have
+    bool activityOnRow = false;  // tests or a build since then, which a row may have read already
     QJsonObject progressPushed;  // its checks' progress, likewise (checksProgressed)
     // An agent's status report, from its hooks.
     void agentToken(const QString& token);
@@ -461,6 +462,31 @@ private:
     // What it does, as the windows are told: its own checks while they run.
     QJsonObject doingNow(const DaemonSession* s) const;
     void pushDoing(const QString& sid, const QString& root, const QString& id);
+    // What the agent of a fix (docs/queue.md, "Fix with an agent") is at:
+    // {state: "working", text, since}, {state: "waiting", since, ended? (its
+    // turn is over; else it asked something)}, or {state: "unknown"} when no
+    // hook has said. {} once its program ended. Never the command.
+    QJsonObject fixAgentNow(const DaemonSession* s) const;
+    // Something of this session changed: the windows hear what every agent is
+    // doing (agentWorkSoon) and, if it's a fix's, {kind: "queue_activity", root,
+    // unit, agent}, as noteActivity's do.
+    void agentChanged(const DaemonSession* s);
+    void pushFix(const QString& root, const QString& unit);
+    QSet<QString> m_fixesToPush;               // root and unit
+    QHash<QString, QJsonObject> m_fixPushed;   // by those, what the windows have
+    // Its own checks, running or waiting for a slot, as {text, since}; {} for none.
+    QJsonObject ownChecksNow(const DaemonSession* s) const;
+    // What any pane's agent is doing, {text, since}: {} once its turn ended, it
+    // needs the person or it doesn't say. Never the command.
+    QJsonObject agentDoing(const DaemonSession* s) const;
+    // What the Agents panel and the tooltips say of a pane's agent (docs/cortlandd.md,
+    // `agent_work`): {doing?, for? {as, id, title?, more?}, worker?}. `worker` is
+    // a lead's worker's `doing`, once the lead's own turn is over.
+    QJsonObject agentWork(const DaemonSession* s) const;
+    // Tells the windows, within 200 ms, of the panes whose agentWork changed.
+    void agentWorkSoon();
+    bool m_agentWorkDue = false;
+    QHash<QString, QJsonObject> m_agentWorkTold;  // by pane, what the windows have
     // By item, what the queue's workers are doing.
     QHash<QString, QJsonObject> queueDoing(const QString& root) const;
     QSet<QString> m_activityToPush;
@@ -747,27 +773,34 @@ private:
         // from its files, and whether they're being read, or must be again
         // once they are (queueReadLed).
         QJsonArray led;
+        // Every unfinished item's title, read with them.
+        QHash<QString, QString> titles;
         bool ledReading = false;
         bool ledAgain = false;
         // Each unit's integration status, as queue_list or queue_show last
         // read it (queueViewsRead).
         QHash<QString, QString> viewStatus;
-        // Fixes being started, by unit; and the branches with one started,
-        // each as last looked at (queueWatchFixes).
-        QSet<QString> fixStarting;
+        QSet<QString> fixStarting;  // units whose fix is being started
         QSet<QString> rerunning;  // units whose CI is being re-run (queueRerunCi)
         QSet<QString> branchUpdating;  // units whose PR's branch GitHub is asked to update (queueUpdateBranch)
-        struct FixWatch {
-            QString unit;
-            queue::Item item;  // whose branch it is
-            QString mark;      // its commit's
-            QString pane;      // the open one of the fix's agent
-        };
-        QHash<QString, FixWatch> fixBranches;
-        bool fixWatching = false;
     };
+    // The branches with a fix started, each as last looked at. Apart from
+    // m_queues: a repository that's only on the overview's list has them too.
+    struct FixWatch {
+        QString unit;
+        queue::Item item;  // whose branch it is
+        QString mark;      // its commit's
+        QString pane;      // the open one of the fix's agent
+        QString title;     // the unit's
+    };
+    struct Fixes {
+        QHash<QString, FixWatch> branches;
+        bool watching = false;
+    };
+    QHash<QString, Fixes> m_fixes;  // root → its
     // The unit's integration view (queue_list, queue_show) with `publishing`
-    // or `publish_error` from that, and `fix_pane`, its fix's agent's.
+    // or `publish_error` from that, and `fix_pane` and `fix_agent`, its fix's
+    // agent's pane and what it's at (fixAgentNow).
     QJsonObject withPublish(const QString& root, QJsonObject integration) const;
     static bool isQueueLead(const QString& leadPane);
     static QString queueRootOf(const QString& leadPane);
@@ -874,6 +907,9 @@ private:
     // agent's pane opening or closing, until their card is gone; and the next
     // look at them.
     void queueWatchFixes(const QString& root);
+    static QHash<QString, FixWatch> queueFixesStarted(const QString& qdir, const QList<queue::Item>& items);  // from its files alone
+    // Watches these, as they are now; whether one that was watched has moved.
+    bool queueKeepFixes(const QString& root, QHash<QString, FixWatch> fixes);
     void queueFixWatchNext(const QString& root);
     static constexpr int kQueueFixWatchMs = 2000;
     QTimer* m_prClock = nullptr;
@@ -1158,6 +1194,7 @@ private:
         bool tell = false;    // the windows haven't heard of this change
         bool looking = false;
         bool lookAgain = false;
+        bool looked = false;  // by this cortlandd
         bool unreadable = false;
         QJsonObject entry;    // queue::OverviewRepo's json; empty: nothing open
         QJsonObject facts;    // what git and GitHub last said (queue::overviewFact)
@@ -1371,9 +1408,12 @@ private:
         // `launch` needs no pane (a merge check: its work is accepted, so its
         // worker's is gone).
         bool paneless = false;
-        // Set for `verify` from a queue item's worker's own pane (OwnRun).
+        // `verify` from the pane whose checks they are (OwnRun).
+        bool own = false;
+        // … and that's a queue item's worker's.
         QString waiterRoot, waiterItem, waiterTask, waiterId;  // the queue, the item, its task and worker
         // … with --wait: its time in line isn't the item's running time (CheckWait).
+        // For any other pane's own it's kept too, for what a fix's agent does.
         bool waits = false;
         quint64 wait = 0;    // its CheckWait while it's in line (gateEnter)
         quint64 ownRun = 0;  // its OwnRun while its checks run
@@ -1426,9 +1466,10 @@ private:
     queue::CheckGate m_gate;
 
     // A queue item's worker in line for the permit (docs/queue.md, "Limits"):
-    // the time from sinceMs isn't out of the item's run clock yet.
+    // the time from sinceMs isn't out of the item's run clock yet. For any
+    // other pane's own, `item` is empty, and only what it does now is said.
     struct CheckWait {
-        QString root, item, task, worker;
+        QString root, item, task, worker, sid;  // sid: its pane's session
         qint64 sinceMs = 0;
         qint64 seenMs = 0;  // when its caller was last seen waiting
         std::function<bool()> alive;
@@ -1451,8 +1492,9 @@ private:
     // waits of those that went.
     void checkWaitsLook();
     // --- What the timeline says of the checks that run ---
-    // A queue item's worker's own `verify` whose checks run, with a permit or
-    // narrowed without one. In memory only: a run ends with its cortlandd.
+    // A pane's own `verify` whose checks run, with a permit or narrowed
+    // without one: a queue item's worker's, or (`item` empty) any other's,
+    // such as a fix's agent's. In memory only: a run ends with its cortlandd.
     struct OwnRun {
         QString root, item, task, worker, sid;  // sid: its pane's session
         qint64 sinceMs = 0;
@@ -1460,7 +1502,7 @@ private:
     };
     QHash<quint64, OwnRun> m_ownRuns;
     quint64 m_ownRunNext = 0;
-    // Its checks start (nothing for a call that isn't a worker's own), and end.
+    // Its checks start (nothing for a call that isn't its pane's own), and end.
     void ownRunBegin(GateCall& call, qint64 sinceMs);
     void ownRunEnd(const GateCall& call);
     // The windows hear that its words changed.
@@ -1473,6 +1515,7 @@ private:
         QHash<QString, qint64> waits;          // an item's worker's own, in line since
         QHash<QString, qint64> runs;           // a worker's own (key), running since
         QHash<QString, QJsonObject> progress;  // a worker's checkout's (key), how far
+        QHash<QString, QJsonObject> doing;     // an item's worker's (queueDoing)
         static QString key(const QString& task, const QString& worker) { return task + QLatin1Char('/') + worker; }
         // After its waitsForSlot and waitsForWindow are set.
         void fill(queue::TimelineLive& live, const queue::Item& it) const;

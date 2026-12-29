@@ -587,6 +587,13 @@ Item {
                 height: view.headerHeight
                 color: appTheme.mantle
                 readonly property var tag: view.tag || ({})
+                // What its agent is doing and for what, as its tab's tooltip
+                // has it when it's alone there; not over a part with its own.
+                readonly property string work: (automation.agentRows, automation.agentLines(entryId))
+                HoverHandler { id: headerHover }
+                ToolTip.visible: headerHover.hovered && work.length > 0 && !shortIdHover.hovered && !headerCloseHover.hovered
+                ToolTip.delay: 600
+                ToolTip.text: work
                 readonly property color toneColor: {
                     const tone = tag.tone
                     if (tone === "attention") return appTheme.error

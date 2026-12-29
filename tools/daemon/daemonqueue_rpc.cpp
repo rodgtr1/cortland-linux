@@ -521,13 +521,18 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
 }
 
 QJsonObject DaemonServer::withPublish(const QString& root, QJsonObject integration) const {
+    const QString unit = integration.value(QStringLiteral("unit")).toString();
+    if (const auto fixes = m_fixes.constFind(root); fixes != m_fixes.cend()) {
+        const auto fix = fixes->branches.constFind(
+            integration.value(QStringLiteral("accepted")).toObject().value(QStringLiteral("branch")).toString());
+        if (fix != fixes->branches.cend() && fix->unit == unit)
+            if (const QString pane = queueFixPane(root, unit, fix->item); !pane.isEmpty()) {
+                integration[QStringLiteral("fix_pane")] = pane;
+                integration[QStringLiteral("fix_agent")] = fixAgentNow(findSessionByPaneId(pane));
+            }
+    }
     const auto q = m_queues.constFind(root);
     if (q == m_queues.cend()) return integration;
-    const QString unit = integration.value(QStringLiteral("unit")).toString();
-    const auto fix = q->fixBranches.constFind(
-        integration.value(QStringLiteral("accepted")).toObject().value(QStringLiteral("branch")).toString());
-    if (fix != q->fixBranches.cend() && fix->unit == unit)
-        if (const QString pane = queueFixPane(root, unit, fix->item); !pane.isEmpty()) integration[QStringLiteral("fix_pane")] = pane;
     const auto p = q->publishes.constFind(unit);
     if (p == q->publishes.cend()) return integration;
     if (p->working) integration[QStringLiteral("publishing")] = true;
@@ -623,13 +628,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         // Its workers' own checks, waiting or running, and how far those that
         // run are; and the queue's tasks as they are now, for the timelines.
         const ChecksNow checks = checksNow(root);
-        const QHash<QString, QJsonObject> doing = show ? queueDoing(root) : QHash<QString, QJsonObject>();
         QHash<QString, taskboard::Task> tasks;
         for (auto t = m_tasks.cbegin(); t != m_tasks.cend(); ++t)
             if (!t->queueItem.isEmpty()) tasks.insert(t.key(), *t);
         inBackground(
             this,
-            [root, qdir, wantState, wantStack, id, show, refresh, cache, checkWaits, windowWaits, reviewWaits, checks, doing,
+            [root, qdir, wantState, wantStack, id, show, refresh, cache, checkWaits, windowWaits, reviewWaits, checks,
              tasks]() -> QJsonObject {
                 QStringList errors;
                 const QList<queue::Item> items = queue::loadItems(qdir, &errors);
@@ -682,7 +686,6 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     live.waitsForSlot = it.state == queue::State::Checking && checkWaits.contains(it.id) && !live.waitsForWindow;
                     live.reviewWaitsForWindow = queue::reviewing(it) && reviewWaits.contains(it.id);
                     checks.fill(live, it);
-                    if (it.state == queue::State::Running) live.doing = doing.value(it.id);
                     return queue::timeline(it, queue::timelineRecords(qdir, it, items, tasks, deep), live,
                                            QDateTime::currentMSecsSinceEpoch());
                 };
@@ -1091,7 +1094,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     res[QStringLiteral("stacks")] = led;
                     // Open PR at work and a fix's open pane, on each view and
                     // on its card's copy of it.
-                    if (!m_queues[root].publishes.isEmpty() || !m_queues[root].fixBranches.isEmpty()) {
+                    if (!m_queues[root].publishes.isEmpty() || !m_fixes.value(root).branches.isEmpty()) {
                         QJsonArray views, stacks;
                         for (const QJsonValue& v : res.value(QStringLiteral("integration")).toArray())
                             views << withPublish(root, v.toObject());

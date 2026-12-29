@@ -6,6 +6,7 @@
 #include "daemonserver.h"
 #include "daemonqueue_p.h"
 
+#include "agentstate.h"
 #include "config.h"
 #include "ipcserver.h"
 #include "taskboard.h"
@@ -67,9 +68,11 @@ void DaemonServer::gateEnter(GateCall call, const QString& worktree, const QStri
     const QString repo = queue::repositoryIdentity(checkout);
     const qint64 t = nowMs();
     const queue::CheckGate::Enter e = m_gate.enter(repo, checkout, label, joinRunning, t);
-    if (!e.granted && call.waits && !call.waiterItem.isEmpty()) {
+    if (!e.granted && call.waits && call.own) {
+        const DaemonSession* s = findSessionByPaneId(call.pane);
         call.wait = ++m_checkWaitNext;
-        m_checkWaits.insert(call.wait, {call.waiterRoot, call.waiterItem, call.waiterTask, call.waiterId, t, t, call.alive});
+        m_checkWaits.insert(call.wait, {call.waiterRoot, call.waiterItem, call.waiterTask, call.waiterId, s ? s->id : QString(), t, t, call.alive});
+        agentChanged(s);
     }
     GateTicket& ticket = m_gateTickets[e.ticket];
     ticket.calls << call;
@@ -380,6 +383,7 @@ QJsonObject DaemonServer::doingNow(const DaemonSession* s) const {
 }
 
 void DaemonServer::noteActivity(DaemonSession* s, const QList<agentactivity::Tracker::TestRun>& tests) {
+    agentChanged(s);
     QString root;
     const QString id = workedItem(s, &root);
     if (id.isEmpty()) return;
@@ -391,7 +395,9 @@ void DaemonServer::noteActivity(DaemonSession* s, const QList<agentactivity::Tra
         else e[QStringLiteral("unknown")] = true;
         queue::noteTimelineEvent(queue::queueDir(root), id, e);
     }
-    if (doingNow(s) != s->activityPushed) pushDoing(s->id, root, id);
+    const QJsonObject doing = doingNow(s);
+    s->activityOnRow |= agentactivity::forRows(doing);
+    if (doing != s->activityPushed) pushDoing(s->id, root, id);
 }
 
 void DaemonServer::pushDoing(const QString& sid, const QString& root, const QString& id) {
@@ -401,12 +407,170 @@ void DaemonServer::pushDoing(const QString& sid, const QString& root, const QStr
         m_activityToPush.remove(sid);
         DaemonSession* s = m_sessions.value(sid, nullptr);
         const QJsonObject doing = doingNow(s);
-        if (s && doing == s->activityPushed) return;
-        if (s) s->activityPushed = doing;
+        const bool told = s && doing == s->activityPushed;
+        // Its row says tests and builds too, and one that came and went since
+        // the last push may be on it; its own checks say so themselves.
+        const bool onRow = !told ? agentactivity::forRows(doing) || (s && (agentactivity::forRows(s->activityPushed) || s->activityOnRow))
+                                 : s->activityOnRow && !agentactivity::forRows(doing);
+        if (s) {
+            s->activityPushed = doing;
+            s->activityOnRow = false;
+        }
+        if (!told)
+            pushStateEvent({{QStringLiteral("kind"), QStringLiteral("queue_activity")},
+                            {QStringLiteral("root"), root},
+                            {QStringLiteral("id"), id},
+                            {QStringLiteral("doing"), doing}});
+        if (onRow) queueChanged(root);
+    });
+}
+
+// ---- What a fix's agent is doing ----
+
+QJsonObject DaemonServer::fixAgentNow(const DaemonSession* s) const {
+    if (!s || s->exited) return {};
+    const auto iso = [](qint64 ms) { return QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::UTC).toString(Qt::ISODateWithMs); };
+    const auto working = [](const QString& text, const QString& since) {
+        return QJsonObject{{QStringLiteral("state"), QStringLiteral("working")}, {QStringLiteral("text"), text}, {QStringLiteral("since"), since}};
+    };
+    const bool told = s->agent && s->agent->hookAuthoritative();
+    const AgentStateDetector::State state = s->agent ? s->agent->state() : AgentStateDetector::Idle;
+    // It needs the person, whatever still runs.
+    if (state == AgentStateDetector::Ready || (told && state == AgentStateDetector::Done)) {
+        QJsonObject o{{QStringLiteral("state"), QStringLiteral("waiting")},
+                      {QStringLiteral("since"), iso(s->agent->changedAt().toMSecsSinceEpoch())}};
+        if (state == AgentStateDetector::Done) o[QStringLiteral("ended")] = true;
+        return o;
+    }
+    // Its own checks are cortlandd's to know, with hooks or without.
+    if (const QJsonObject checks = ownChecksNow(s); !checks.isEmpty())
+        return working(checks.value(QStringLiteral("text")).toString(), checks.value(QStringLiteral("since")).toString());
+    if (!told || state != AgentStateDetector::Working) return {{QStringLiteral("state"), QStringLiteral("unknown")}};
+    if (const QJsonObject doing = s->activity.doing(); !doing.isEmpty())
+        return working(doing.value(QStringLiteral("text")).toString(), doing.value(QStringLiteral("since")).toString());
+    return working(QStringLiteral("Working"), iso(s->agent->changedAt().toMSecsSinceEpoch()));
+}
+
+QJsonObject DaemonServer::ownChecksNow(const DaemonSession* s) const {
+    const auto of = [](const QString& text, qint64 ms) {
+        return QJsonObject{{QStringLiteral("text"), text},
+                           {QStringLiteral("since"), QDateTime::fromMSecsSinceEpoch(ms, QTimeZone::UTC).toString(Qt::ISODateWithMs)}};
+    };
+    qint64 runs = 0, waits = 0;
+    for (const OwnRun& r : m_ownRuns)
+        if (r.sid == s->id && ownRunLive(r) && (!runs || r.sinceMs < runs)) runs = r.sinceMs;
+    if (runs) return of(queue::checksRunText(), runs);
+    for (const CheckWait& w : m_checkWaits)
+        if (w.sid == s->id && (!w.alive || w.alive()) && (!waits || w.sinceMs < waits)) waits = w.sinceMs;
+    return waits ? of(queue::checksWaitText(), waits) : QJsonObject();
+}
+
+// ---- What every agent is doing, and for what ----
+
+QJsonObject DaemonServer::agentDoing(const DaemonSession* s) const {
+    if (!s || s->exited) return {};
+    const bool told = s->agent && s->agent->hookAuthoritative();
+    const AgentStateDetector::State state = s->agent ? s->agent->state() : AgentStateDetector::Idle;
+    if (state == AgentStateDetector::Ready || (told && state != AgentStateDetector::Working)) return {};
+    if (const QJsonObject checks = ownChecksNow(s); !checks.isEmpty()) return checks;
+    return told ? s->activity.doing() : QJsonObject();
+}
+
+QJsonObject DaemonServer::agentWork(const DaemonSession* s) const {
+    if (!s || s->exited) return {};
+    const QString pane = s->paneId();
+    QJsonObject out;
+    if (const QJsonObject doing = agentDoing(s); !doing.isEmpty()) out[QStringLiteral("doing")] = doing;
+    const auto isFor = [&](const char* as, const QString& id, const QString& title, int more = 0) {
+        QJsonObject o{{QStringLiteral("as"), QLatin1String(as)}, {QStringLiteral("id"), id}};
+        if (!title.isEmpty()) o[QStringLiteral("title")] = title;
+        if (more > 0) o[QStringLiteral("more")] = more;
+        out[QStringLiteral("for")] = o;
+    };
+    for (const Fixes& f : m_fixes)
+        for (const FixWatch& w : f.branches)
+            if (!w.pane.isEmpty() && w.pane == pane) {
+                isFor("fixing", w.unit, w.title);
+                return out;
+            }
+    const taskboard::Worker* w = nullptr;
+    if (const taskboard::Task* t = taskOfWorkerConst(pane, &w); t && w && !t->done && isQueueLead(t->leadPane) && !t->queueItem.isEmpty()) {
+        const auto q = m_queues.constFind(queueRootOf(t->leadPane));
+        isFor(w->role == t->queueItem ? "working" : "reviewing", t->queueItem, q == m_queues.cend() ? QString() : q->titles.value(t->queueItem));
+        return out;
+    }
+    // Of the items it leads, the one furthest along: a worker at it, then
+    // under way, then to start, then a draft; the first in the queue's order.
+    const auto rank = [](const QString& state) {
+        if (state == QLatin1String("running")) return 0;
+        if (state == QLatin1String("checking") || state == QLatin1String("review") || state == QLatin1String("blocked")) return 1;
+        return state == QLatin1String("draft") ? 3 : 2;
+    };
+    QJsonObject lead;
+    int leads = 0;
+    for (const QJsonValue& v : m_queueLedTold) {
+        const QJsonObject o = v.toObject();
+        if (o.value(QStringLiteral("lead")).toString() != pane) continue;
+        if (!leads++ || rank(o.value(QStringLiteral("state")).toString()) < rank(lead.value(QStringLiteral("state")).toString())) lead = o;
+    }
+    if (!leads) return out;
+    isFor("leads", lead.value(QStringLiteral("id")).toString(), lead.value(QStringLiteral("title")).toString(), leads - 1);
+    const AgentStateDetector::State state = s->agent ? s->agent->state() : AgentStateDetector::Idle;
+    if (state != AgentStateDetector::Working && state != AgentStateDetector::Ready && lead.value(QStringLiteral("state")) == QLatin1String("running"))
+        if (const QJsonObject doing = agentDoing(findSessionByPaneId(lead.value(QStringLiteral("pane")).toString())); !doing.isEmpty())
+            out[QStringLiteral("worker")] = doing;
+    return out;
+}
+
+void DaemonServer::agentWorkSoon() {
+    if (m_agentWorkDue || m_shuttingDown || m_handedOver) return;
+    m_agentWorkDue = true;
+    QTimer::singleShot(200, this, [this] {
+        m_agentWorkDue = false;
+        if (m_shuttingDown || m_handedOver) return;  // after an upgrade, the new cortlandd says
+        QHash<QString, QJsonObject> now;
+        for (const DaemonSession* s : std::as_const(m_sessions))
+            if (const QJsonObject work = agentWork(s); !work.isEmpty()) now.insert(s->paneId(), work);
+        QJsonObject changed;
+        for (auto it = now.cbegin(); it != now.cend(); ++it)
+            if (m_agentWorkTold.value(it.key()) != it.value()) changed[it.key()] = it.value();
+        for (auto it = m_agentWorkTold.cbegin(); it != m_agentWorkTold.cend(); ++it)
+            if (!now.contains(it.key())) changed[it.key()] = QJsonObject();
+        if (changed.isEmpty()) return;
+        m_agentWorkTold = now;
+        pushStateEvent({{QStringLiteral("kind"), QStringLiteral("agent_work")}, {QStringLiteral("panes"), changed}});
+    });
+}
+
+void DaemonServer::agentChanged(const DaemonSession* s) {
+    agentWorkSoon();
+    if (!s) return;
+    const QString pane = s->paneId();
+    for (auto f = m_fixes.cbegin(); f != m_fixes.cend(); ++f)
+        for (const FixWatch& w : f->branches)
+            if (!w.pane.isEmpty() && w.pane == pane) pushFix(f.key(), w.unit);
+}
+
+void DaemonServer::pushFix(const QString& root, const QString& unit) {
+    if (m_shuttingDown || m_handedOver) return;  // after an upgrade, the new cortlandd says
+    const QString key = root + QLatin1Char('\n') + unit;
+    if (m_fixesToPush.contains(key)) return;
+    m_fixesToPush.insert(key);
+    QTimer::singleShot(200, this, [this, root, unit, key] {
+        m_fixesToPush.remove(key);
+        if (m_shuttingDown || m_handedOver) return;
+        QString pane;
+        if (const auto f = m_fixes.constFind(root); f != m_fixes.cend())
+            for (const FixWatch& w : f->branches)
+                if (w.unit == unit && !w.pane.isEmpty()) pane = w.pane;
+        const QJsonObject agent = pane.isEmpty() ? QJsonObject() : fixAgentNow(findSessionByPaneId(pane));
+        if (agent == m_fixPushed.value(key)) return;
+        if (agent.isEmpty()) m_fixPushed.remove(key);
+        else m_fixPushed.insert(key, agent);
         pushStateEvent({{QStringLiteral("kind"), QStringLiteral("queue_activity")},
                         {QStringLiteral("root"), root},
-                        {QStringLiteral("id"), id},
-                        {QStringLiteral("doing"), doing}});
+                        {QStringLiteral("unit"), unit},
+                        {QStringLiteral("agent"), agent}});
     });
 }
 
@@ -425,14 +589,14 @@ void DaemonServer::checkWaitsSave(const QString& root, const QString& id) {
 
 void DaemonServer::checkWaitEnd(const GateCall& call) {
     if (!call.wait || !m_checkWaits.contains(call.wait)) return;
-    checkWaitsSave(call.waiterRoot, call.waiterItem);
-    m_checkWaits.remove(call.wait);
+    if (!call.waiterItem.isEmpty()) checkWaitsSave(call.waiterRoot, call.waiterItem);
+    agentChanged(m_sessions.value(m_checkWaits.take(call.wait).sid, nullptr));
 }
 
 // ---- What the timeline says of the checks that run ----
 
 void DaemonServer::ownRunBegin(GateCall& call, qint64 sinceMs) {
-    if (call.waiterItem.isEmpty() || call.ownRun) return;
+    if (!call.own || call.ownRun) return;
     const DaemonSession* s = findSessionByPaneId(call.pane);
     if (!s) return;
     call.ownRun = ++m_ownRunNext;
@@ -441,12 +605,15 @@ void DaemonServer::ownRunBegin(GateCall& call, qint64 sinceMs) {
 }
 
 void DaemonServer::ownRunEnd(const GateCall& call) {
+    if (!m_ownRuns.contains(call.ownRun)) return;
     const OwnRun run = m_ownRuns.take(call.ownRun);
-    if (!run.item.isEmpty()) ownRunSay(run.root, run.item, run.sid);
+    ownRunSay(run.root, run.item, run.sid);
 }
 
 void DaemonServer::ownRunSay(const QString& root, const QString& item, const QString& sid) {
     if (m_shuttingDown || m_handedOver) return;  // after an upgrade, the new cortlandd says
+    agentChanged(m_sessions.value(sid, nullptr));
+    if (item.isEmpty()) return;
     pushDoing(sid, root, item);
     queueChanged(root);
 }
@@ -458,10 +625,12 @@ bool DaemonServer::ownRunLive(const OwnRun& run) const {
 
 DaemonServer::ChecksNow DaemonServer::checksNow(const QString& root) const {
     ChecksNow now;
+    now.doing = queueDoing(root);
     for (const CheckWait& w : m_checkWaits)
-        if (w.root == root && (!w.alive || w.alive()) && (!now.waits.contains(w.item) || w.sinceMs < now.waits.value(w.item)))
+        if (w.root == root && !w.item.isEmpty() && (!w.alive || w.alive()) && (!now.waits.contains(w.item) || w.sinceMs < now.waits.value(w.item)))
             now.waits.insert(w.item, w.sinceMs);
     for (const OwnRun& r : m_ownRuns) {
+        if (r.item.isEmpty()) continue;
         const QString key = ChecksNow::key(r.task, r.worker);
         if (r.root == root && ownRunLive(r) && (!now.runs.contains(key) || r.sinceMs < now.runs.value(key)))
             now.runs.insert(key, r.sinceMs);
@@ -482,6 +651,8 @@ void DaemonServer::ChecksNow::fill(queue::TimelineLive& live, const queue::Item&
     if (it.state == queue::State::Running) {
         live.ownWaitMs = waits.value(it.id);
         live.ownRunMs = runs.value(mine);
+        live.doing = doing.value(it.id);
+        live.doingOnRow = agentactivity::forRows(live.doing);
     }
     if (live.ownRunMs || (it.state == queue::State::Checking && !live.waitsForSlot && !live.waitsForWindow))
         live.progress = progress.value(mine);
@@ -511,9 +682,10 @@ void DaemonServer::checkWaitsLook() {
     for (quint64 id : std::as_const(gone)) {
         const auto w = m_checkWaits.constFind(id);
         if (w == m_checkWaits.cend()) continue;  // went with another of its item's
-        const QString root = w->root, item = w->item;
-        checkWaitsSave(root, item);
+        const QString root = w->root, item = w->item, sid = w->sid;
+        if (!item.isEmpty()) checkWaitsSave(root, item);
         m_checkWaits.remove(id);
+        agentChanged(m_sessions.value(sid, nullptr));
     }
 }
 

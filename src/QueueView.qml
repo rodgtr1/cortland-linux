@@ -543,6 +543,17 @@ Rectangle {
             if (branchProblems[n.id] && !n.next.update) branchProblems = withKey(branchProblems, n.id, "")
         }
     }
+    // What a fix's agent is doing, as nextStep says it, or `live` (the unit's in
+    // QueueModel's or QueueOverview's `fixes`), which is newer; null for nothing.
+    function agentLine(live, next) {
+        if (!next || !next.agent) return null
+        const commits = next.status === "fix_commits" && next.action !== "go_to_agent"
+        const line = live ? (commits ? live.commits : live.fixing) : next.agent
+        return line && line.text ? line : null
+    }
+    // It's at the fix, and nothing is the person's to do: going there is theirs
+    // to choose, so it isn't the filled button.
+    function agentAtWork(line, next) { return !!line && line.state === "working" && next.action === "go_to_agent" }
     // Its PR is there with everything accepted, however that does on GitHub.
     function prOpen(next) { return !!next && (next.status === "published" || next.action === "view_pr") }
     // A preview is over once its unit is held by a fix or another commit is
@@ -2159,7 +2170,9 @@ Rectangle {
                             id: card
                             required property var modelData
                             readonly property var n: modelData
-                            readonly property color t: view.tone(n.role)
+                            readonly property bool agentAtWork: n.role === "stack_ready"
+                                && view.agentAtWork(view.agentLine((qm.fixes || {})[n.id], n.next), n.next)
+                            readonly property color t: agentAtWork ? view.cRunning : view.tone(n.role)
                             width: needsGrid.cardWidth
                             height: cardCol.implicitHeight + 2 * cardCol.y
                             radius: view.px(14)
@@ -2678,7 +2691,7 @@ Rectangle {
                                         text: view.prLabel(card.n.id, nx ? nx.label
                                               : opened ? qsTr("View PR")
                                               : r.pr_url ? qsTr("Update PR") : qsTr("Open PR"), nx ? nx.action : "")
-                                        primary: true; size: 32
+                                        primary: !card.agentAtWork; size: 32
                                         onClicked: nx || unsure ? view.runNext(card.n.id, nx)
                                                       : opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id, {}, !!r.pr_url)
                                     }

@@ -163,7 +163,8 @@ needs from you, and its PR as last known.
   one alone, and the answer comes from what was read: no git, no `gh`. What
   git and GitHub say of accepted work and PRs is looked at apart, in the
   background and without the network, when work is accepted, a branch moves in a queue
-  that's in use, or a PR lookup finds something new; it's kept in the list. So
+  that's in use, a fix's agent commits, a PR lookup finds something new, or
+  `cortlandd` has just started; it's kept in the list. So
   work merged by hand in a repository nobody has open counts until its queue
   is next used.
 - **A folder that's gone** (deleted or moved) is forgotten. One that can't be
@@ -197,12 +198,19 @@ beside "Queue".
 
 - **An entry** is a title and one status line, with Answer… (a blocked one) or
   Review (anything else) only when it needs you: a review, a changed base,
-  accepted work that's ready for its PR, a proposed plan. A stack is one entry,
+  accepted work, a proposed plan. A stack is one entry,
   at the phase that needs you, else the one at work, with "2 of 5" after its
   title. `queue::overviewList` makes them from `queue_overview`.
 - **What isn't moving yet** (drafts, ready and waiting) is one line for each
   repository, "3 waiting · 1 draft", without the later phases of a stack that
   has an entry.
+- **Accepted work with no open PR** says and offers what its card does, from
+  the same `queue::nextStep`: "Conflict with main · 1 file" with Fix with an
+  agent, or Go to agent while that fix's agent is open, with what that agent is
+  doing under it ("Fix with an agent" below); "1 new commit from your
+  fix" with Open PR. With nothing in its way, or while a conflict isn't known
+  yet, it says "Accepted, ready for a PR". Where its card has no button, Review
+  opens its drawer. `cortland-ctl queue list --all` says the same status.
 - **An open PR** the queue made is an entry too, "PR #37 · Release notes", with
   the headline and button its card has in its own repository's queue (both from
   `queue::nextStep`; "While a PR is open" lists them), and View PR. A stack
@@ -750,6 +758,24 @@ somebody else pushed to the PR's branch: their commits are never built over.
 While the fix's agent is open and you haven't accepted its commits, the
 button reads **Go to agent** and goes to its tab; a request then answers with
 that pane instead of starting another.
+
+Under what it's fixing, the card, the drawer and All say what that agent is
+doing, and for how long (`queue::fixAgentLine`):
+
+    Conflict with main · 1 file
+    An agent is fixing it · Running the checks · 4m
+
+| line | when | Go to agent |
+|---|---|---|
+| `An agent is fixing it · Working` | its hooks say it's at work; with what they say of a tool in place of "Working", as a worker's line has it ("Running tests") | outlined |
+| `An agent is fixing it · Running the checks`, `… · Waiting for a checks slot` | its own `cortland-ctl verify` runs, or (with `--wait`) is in line | outlined |
+| `The fix's agent is waiting for you` | it asked something, or ended its turn with nothing committed | filled |
+| `An agent is open on this fix` | no hook has said what it's doing | filled |
+
+With commits ready the button is Open PR or Update PR, and the line stays while
+the agent isn't done: `The fix's agent is still working · Running tests`, or
+that it's waiting for you after a question. Once its turn ends there's no line.
+The commands it runs are never sent or kept.
 
 cortlandd then watches the branch (a look at its ref every 2 seconds, without
 git) and whether the agent's pane is open, until you accept the fix, the card
@@ -2669,8 +2695,12 @@ can see where the time went and why it went round again:
   `verify --wait` is stopped. The item stays `running`, and the
   worker's own checks are no step of their own: they're part of its turn, with a
   live line under it. This comes from cortlandd, which runs them, not from the
-  agent's hooks, so it's there for Codex too. Tests a worker runs directly are
-  still "Working".
+  agent's hooks, so it's there for Codex too.
+- **"Running tests" and "Building"** are said there too when a worker runs them
+  directly, as its agent's hooks tell: "Running tests · 6m", with that run's time,
+  and back to what they were when it ends. Reading, editing and the rest stay
+  "Working", so rows don't flicker. A run its agent put in the background isn't
+  seen until the agent's turn ends and it lists what still runs.
 - **How far the checks are** is in the drawer, under the step going on: "3 of 5
   passed", or "3 of 5 passed · 1 failed" once one has. On its own for the queue's
   run; for the worker's, "Running the checks · 3 of 5 passed · 4m". Rows and
@@ -2712,6 +2742,23 @@ can see where the time went and why it went round again:
   are the task files', the kept checks' and the reviews'. For an item from
   before that file, the steps come from those alone, and a time they don't have
   is left out.
+
+**The same words elsewhere.** The Agents panel says what every agent is doing,
+not only a queue's, on its row in place of "Working", and under that what it's for
+when Cortland knows. The tab's tooltip has the same two lines (the active pane's),
+and in a split tab so does each pane's header; tab titles don't change.
+
+| Line | Whose |
+|---|---|
+| `Fixing sswvc · <title>` | a fix's agent (the stack, or the loose item) |
+| `Working on qczcd · <title>` | a queue worker |
+| `Reviewing qczcd · <title>` | its reviewer |
+| `Leads qczcd · <title>` | the lead of an unfinished item; of several, the one furthest along, a worker at it first: `Leads qczcd and 2 more · <title>` |
+| `Leads qczcd · its worker is running tests · 6m` | a lead whose own turn is over, while its worker is at it |
+
+An agent that doesn't say (Codex, for now) shows its state, as before. The first
+line goes when the turn ends, the agent needs you or its pane closes. cortlandd tells
+the windows (`agent_work`, docs/cortlandd.md).
 
 ## Past runs and retention
 

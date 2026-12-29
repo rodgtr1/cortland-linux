@@ -37,7 +37,7 @@ QList<OverviewUnit> overviewUnits(const QString& dir, const QList<Item>& items);
 // state?, checks?}, view?, at?, known?: {view, at?}, error?}}, status and
 // next_action being the integration view's.
 // `view`: a unit's integration view; `settled`: a loose one with no card.
-// With a PR that's open the view is kept, for its next step. When it only
+// The view is kept for its next step, unless it's merged. When an open PR's only
 // says to ask again (GitHub or origin can't be asked, or wasn't yet), `known`
 // is the last one that said more, from `was` (the unit's fact before), and
 // when that was so. `asked`: this cortlandd has asked about the PR; `seenMs`:

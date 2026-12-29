@@ -61,6 +61,7 @@ struct Read {
     queue::OverviewRepo repo;
     QString paused;     // runner.json's
     QStringList watch;  // the queue folder and its item files
+    QList<queue::Item> items;
 };
 
 // When origin and GitHub last both answered about a PR, and whether what they
@@ -186,6 +187,7 @@ void DaemonServer::queueOverviewRead(const QString& root) {
                 return o;
             };
             r.repo = queue::overviewRepo(qdir, in);
+            r.items = in.items;
             r.paused = queue::loadRunner(qdir).paused;
             r.watch << qdir;
             for (const QFileInfo& f : QDir(qdir).entryInfoList({QStringLiteral("*.md")}, QDir::Files))
@@ -216,10 +218,15 @@ void DaemonServer::queueOverviewRead(const QString& root) {
                     qWarning("queue %s: still kept among the queues with open work: %s", qPrintable(root), qPrintable(error));
             }
             const bool changed = s->entry != was || s->listed != wasListed;
-            if (!r.repo.unknown.isEmpty()) queueOverviewLook(root);
+            // What was kept of accepted work may be from before a branch moved,
+            // or from a cortlandd that kept less of it.
+            if (!r.repo.unknown.isEmpty() || (!s->looked && s->entry.contains(QStringLiteral("ready")))) queueOverviewLook(root);
             // An open PR nobody watches yet.
             if (const PrWatch w = m_prWatch.value(root); s->entry.contains(QStringLiteral("prs")) && !w.working && !w.nextMs)
                 queuePrWatchSoon(root);
+            // Its fixes' agents and commits, which a queue in use watches itself.
+            const bool moved = !m_queues.contains(root) &&
+                               queueKeepFixes(root, s->listed ? queueFixesStarted(queue::queueDir(root), r.items) : QHash<QString, FixWatch>());
             // A queue in use has its own watcher (queueWatch).
             if (!m_queues.contains(root)) {
                 QFileSystemWatcher* w = queueWatcher();
@@ -238,7 +245,7 @@ void DaemonServer::queueOverviewRead(const QString& root) {
                     if (!again) m_overview.erase(s);
                 }
             }
-            if (tell && changed) pushStateEvent({{QStringLiteral("kind"), QStringLiteral("queue")}, {QStringLiteral("root"), root}});
+            if ((tell && changed) || moved) pushStateEvent({{QStringLiteral("kind"), QStringLiteral("queue")}, {QStringLiteral("root"), root}});
             if (again) queueOverviewReadDue();
             queueOverviewAnswer();
         });
@@ -252,7 +259,7 @@ void DaemonServer::queueOverviewLook(const QString& root) {
         s->lookAgain = true;
         return;
     }
-    s->looking = true;
+    s->looking = s->looked = true;
     inBackground(
         this, [root, was = s->facts, cache = queueIntegrationCache()] { return lookAt(root, was, *cache); },
         [this, root](const QJsonObject& facts) {
@@ -295,11 +302,15 @@ void DaemonServer::queueOverview(IpcConnection* conn) {
         const bool over = std::any_of(facts.begin(), facts.end(), [&](const QJsonValue& v) {
             const QJsonObject f = v.toObject(), view = f.value(QStringLiteral("view")).toObject();
             const QString status = view.value(QStringLiteral("status")).toString();
+            const QString pr = f.value(QStringLiteral("pr")).toObject().value(QStringLiteral("state")).toString();
+            // Nobody asks about work with no PR, or one that's closed.
+            if (!f.contains(QStringLiteral("pr")) || (!pr.isEmpty() && pr != QLatin1String("OPEN"))) return false;
             return !view.isEmpty() && status != QLatin1String("in_progress") &&
                    view.value(QStringLiteral("next_action")).toString() != QLatin1String("refresh") &&
                    !seenOf(root, f.value(QStringLiteral("pr")).toObject().value(QStringLiteral("url")).toString(), *queueIntegrationCache()).fresh;
         });
         if (over && m_overview.value(root).listed) queueOverviewLook(root);
+        queueFixWatchNext(root);  // it stops while the queue is off
     }
     // Nothing says so when a folder goes, or can be read again.
     QStringList roots;
@@ -368,14 +379,17 @@ QJsonObject DaemonServer::queueOverviewNow() const {
         if (const QString p = q != m_queues.cend() ? q->paused : s.paused; !p.isEmpty()) runner[QStringLiteral("paused_why")] = p;
         o[QStringLiteral("runner")] = runner;
         // Its push at work, and a fix's open pane, as queue_list has them.
-        if (const QJsonArray was = o.value(QStringLiteral("prs")).toArray(); !was.isEmpty()) {
-            QJsonArray prs;
+        for (const QString& k : {QStringLiteral("prs"), QStringLiteral("ready")}) {
+            const QJsonArray was = o.value(k).toArray();
+            if (was.isEmpty()) continue;
+            QJsonArray units;
             for (const QJsonValue& v : was) {
-                QJsonObject p = v.toObject();
-                p[QStringLiteral("integration")] = withPublish(root, p.value(QStringLiteral("integration")).toObject());
-                prs << p;
+                QJsonObject u = v.toObject();
+                if (const QJsonObject i = u.value(QStringLiteral("integration")).toObject(); !i.isEmpty())
+                    u[QStringLiteral("integration")] = withPublish(root, i);
+                units << u;
             }
-            o[QStringLiteral("prs")] = prs;
+            o[k] = units;
         }
         repos << o;
     }

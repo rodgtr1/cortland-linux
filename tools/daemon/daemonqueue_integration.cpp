@@ -10,6 +10,7 @@
 #include "daemonqueue_p.h"
 
 #include "queue.h"
+#include "queuenext.h"
 #include "queueoverlap.h"
 
 #include <QDateTime>
@@ -468,7 +469,8 @@ void DaemonServer::queueViewsRead(const QString& root, const QJsonArray& views) 
     QueueRunner& run = m_queues[root];
     QHash<QString, QString>& last = run.viewStatus;
     const QString merged = QStringLiteral("merged");
-    bool newlyMerged = false;
+    bool newlyMerged = false, other = false;
+    const QJsonObject facts = m_overview.value(root).facts;
     for (const QJsonValue& v : views) {
         const QString unit = v.toObject().value(QStringLiteral("unit")).toString();
         if (unit.isEmpty()) continue;
@@ -476,10 +478,17 @@ void DaemonServer::queueViewsRead(const QString& root, const QJsonArray& views) 
         const auto was = last.constFind(unit);
         if (status == merged && was != last.cend() && *was != merged) newlyMerged = true;
         last.insert(unit, status);
+        // The list of every repository says what the card does: a Refresh, or
+        // a branch moved where nothing saw it, may have changed that.
+        const QJsonObject kept = facts.value(unit).toObject().value(QStringLiteral("view")).toObject();
+        if (kept.isEmpty() || v.toObject().contains(QStringLiteral("pr"))) continue;
+        const QJsonObject said = queue::nextStep(kept), now = queue::nextStep(v.toObject());
+        for (const char* k : {"headline", "action", "expect_commit"})
+            other = other || said.value(QLatin1String(k)) != now.value(QLatin1String(k));
     }
     // The watcher saw something: its own event is about to go out.
     const bool coming = run.folderDebounce && run.folderDebounce->isActive();
-    if (newlyMerged) queueOverviewLook(root);
+    if (newlyMerged || other) queueOverviewLook(root);
     if (newlyMerged && !coming) queueChanged(root);
 }
 

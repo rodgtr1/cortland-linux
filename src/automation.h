@@ -232,6 +232,9 @@ public:
     void setAgentViewPane(const QString& paneId);
     QVariantMap sessionTotals() const;
     QVariantMap paneTags() const;
+    // For a pane's tooltips, as its row in the Agents panel says them: what its
+    // agent is doing and what it's for, a line each. "" when neither is known.
+    Q_INVOKABLE QString agentLines(const QString& paneId) const;
     QStringList queueLeadPanes() const;
     // What closing `panes` (one, or a tab's: `tab`) means when one of them runs
     // an agent that leads work: {title, text} for the close dialog. Empty when
@@ -470,6 +473,8 @@ private:
     // cortlandd's `queue_leads`: the queues' unfinished items whose lead's
     // pane is open, each with its lead and its worker's pane.
     QList<QJsonObject> m_queueLed;
+    // cortlandd's `agent_work` by pane: what its agent is doing, and for what.
+    QHash<QString, QJsonObject> m_agentWork;
     QHash<QString, QVariantMap> m_telemetry;
     telemetry::RateCard m_rates;
     QHash<QString, QString> m_tabTitles;

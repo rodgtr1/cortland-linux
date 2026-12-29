@@ -30,7 +30,8 @@ and building from source.
 - **Agents at a glance.** The Agents panel is an inbox sorted by what needs
   you, with a task's workers grouped under its lead (see [Agent
   inbox](#agent-inbox)). It shows each agent's state (working,
-  waiting for you, done), context usage, and cost, under a title for the
+  waiting for you, done), what it's doing ("Running tests · 6m", when it says)
+  and which queue work it's for, context usage, and cost, under a title for the
   session: the agent's own (Claude Code and Antigravity write one), or, when
   it has none, one made by your local Ollama (never a cloud model).
   `Ctrl+Shift+J` jumps to the next agent that needs you, and a desktop

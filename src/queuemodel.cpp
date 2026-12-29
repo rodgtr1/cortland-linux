@@ -597,6 +597,7 @@ QueueOverview::QueueOverview(QObject* parent) : QObject(parent) {
         // Not started over: a stream of changes would put it off for good.
         if (m_active && !m_debounce.isActive()) m_debounce.start();
     });
+    connect(QueueEvents::instance(), &QueueEvents::doingChanged, this, &QueueOverview::fixesChanged);
 }
 
 QueueOverview::~QueueOverview() {

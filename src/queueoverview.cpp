@@ -60,16 +60,21 @@ QJsonObject overviewFact(const OverviewUnit& unit, const QJsonObject& view, bool
             p[QStringLiteral("checks")] = ci;
         f[QStringLiteral("pr")] = p;
     }
-    if (unit.prUrl.isEmpty() || settled || merged) return f;
+    if (settled || merged) return f;
+    QJsonObject v = view;
+    // Not what changes with each look, nor what a next step doesn't go by.
+    for (const char* k : {"items", "evidence"}) v.remove(QLatin1String(k));
+    if (unit.prUrl.isEmpty()) {
+        if (!v.isEmpty()) f[QStringLiteral("view")] = v;
+        return f;
+    }
     // What it was, while nobody can say what it is.
     const QJsonObject before = str(was, "key") == unit.key() ? was : QJsonObject();
     if (str(pr, "state").isEmpty() && str(before.value(QStringLiteral("pr")).toObject(), "url") == unit.prUrl)
         f[QStringLiteral("pr")] = before.value(QStringLiteral("pr"));
-    if (str(view, "status") == QLatin1String("merged") || !openState(f.value(QStringLiteral("pr")).toObject())) return f;
-    QJsonObject v = view;
-    // Not what changes with each look, nor what a next step doesn't go by.
-    for (const char* k : {"items", "evidence"}) v.remove(QLatin1String(k));
-    f[QStringLiteral("view")] = v;
+    if (str(view, "status") == QLatin1String("merged")) return f;
+    if (!v.isEmpty()) f[QStringLiteral("view")] = v;
+    if (!openState(f.value(QStringLiteral("pr")).toObject())) return f;
     // ISO times: the later is the greater.
     const QString seen = seenMs > 0 ? QDateTime::fromMSecsSinceEpoch(seenMs).toUTC().toString(QStringLiteral("yyyy-MM-dd'T'HH:mm:ss'Z'"))
                                     : QString();
@@ -181,8 +186,13 @@ OverviewRepo overviewRepo(const QString& dir, const OverviewIn& in) {
             QJsonObject r{{QStringLiteral("id"), id}, {QStringLiteral("title"), str(card, "title")},
                           {QStringLiteral("loose"), card.value(QStringLiteral("loose")).toBool()},
                           {QStringLiteral("text"), str(card, "meta")}};
-            if (const OverviewUnit* u = unitById.value(id))
-                if (const QJsonObject pr = prOf(*u); openState(pr)) r[QStringLiteral("pr")] = pr;
+            if (const OverviewUnit* u = unitById.value(id)) {
+                const QJsonObject pr = prOf(*u), said = in.facts.value(id).toObject().value(QStringLiteral("view")).toObject();
+                if (openState(pr)) r[QStringLiteral("pr")] = pr;
+                // Not a view from before its PR was closed.
+                else if (!said.isEmpty() && str(said.value(QStringLiteral("pr")).toObject(), "state") == str(pr, "state"))
+                    r[QStringLiteral("integration")] = said;
+            }
             ready << r;
         } else if (role != QLatin1String("stack_held") && str(card, "kind") != QLatin1String("Unsent")) {
             QString kind = role;

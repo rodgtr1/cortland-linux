@@ -390,6 +390,33 @@ public:
         stacks[root] = a;
         say(root, id, says);
     }
+    // A stack of two phases, both accepted, with no PR, and what its view says.
+    void addAccepted(const QString& root, const QString& sid, const QString& title, const QJsonObject& says) {
+        const QStringList ids{"q" + sid.mid(1, 3) + "2", "q" + sid.mid(1, 3) + "3"}, names{"Read the file", "Show the rows"};
+        QJsonArray phases;
+        for (int i = 0; i < 2; ++i) {
+            items[root] << item(ids[i], names[i], "done", {{"stack", sid}});
+            phases << QJsonObject{{"id", ids[i]}, {"label", QString("%1 · %2").arg(i + 1).arg(names[i])}, {"accepted_by", "you"}};
+        }
+        QJsonArray a = stacks[root];
+        a << QJsonObject{{"id", sid}, {"title", title}, {"items", QJsonArray::fromStringList(ids)},
+                         {"integration", QJsonObject{{"unit", sid}, {"kind", "stack"}, {"title", title}, {"status", "not_published"}, {"next_action", "open_pr"},
+                                                     {"reason", "queue/x isn't on a PR yet"}, {"base", QJsonObject{{"onto", "main"}}},
+                                                     {"accepted", QJsonObject{{"commit", "f00dfeed"}, {"branch", "queue/x"}}}}},
+                         {"ready", QJsonObject{{"branch", "queue/x"}, {"base", "main"}, {"exists", true}, {"phases", phases}}}};
+        stacks[root] = a;
+        say(root, sid, says);
+    }
+    static QJsonObject conflict() {
+        queue::CandidateFacts f;
+        f.branch = "queue/x";
+        f.head = f.branchTip = "f00dfeed";
+        f.targetBranch = "main";
+        f.target = "beefcafe";
+        f.targetHere = f.trial.ok = true;
+        f.trial.files = {QJsonObject{{"path", "src/rows.cpp"}, {"kind", "contents"}, {"why", "both changed the same lines"}}};
+        return queue::candidateView(f);
+    }
     static QJsonObject pr(int n, const QString& check = {}, const QString& conclusion = {}) {
         QJsonObject o{{"url", QString("https://example.invalid/pull/%1").arg(n)}, {"number", n}, {"state", "OPEN"}, {"base", "main"},
                       {"head", "f00dfeed"}, {"branch", "queue/x"}, {"merge_state", "CLEAN"}, {"mergeable", "MERGEABLE"}};
@@ -451,18 +478,23 @@ private:
                 }
                 open << o;
             }
-            QJsonArray prs;
+            QJsonArray prs, ready;
             for (const QJsonValue& s : stacks[root]) {
                 const QJsonObject v = s["integration"].toObject();
-                if (v["pr"].toObject().isEmpty()) continue;
+                if (v["pr"].toObject().isEmpty()) {
+                    if (v.isEmpty()) continue;
+                    ++needs;
+                    ready << QJsonObject{{"id", s["id"]}, {"title", s["title"]}, {"loose", false}, {"text", "2 phases accepted"}, {"integration", v}};
+                    continue;
+                }
                 QJsonObject p{{"id", s["id"]}, {"title", s["title"]}, {"loose", s["loose"]}, {"pr", v["pr"]}, {"integration", v}};
                 if (known.contains(s["id"].toString())) p["known"] = known[s["id"].toString()];
                 prs << p;
             }
-            if (open.isEmpty() && prs.isEmpty()) continue;
+            if (open.isEmpty() && prs.isEmpty() && ready.isEmpty()) continue;
             all += needs;
             repos << QJsonObject{{"root", root}, {"name", QFileInfo(root).fileName()}, {"label", QFileInfo(root).fileName()},
-                                 {"needs_you", needs}, {"items", open}, {"prs", prs},
+                                 {"needs_you", needs}, {"items", open}, {"prs", prs}, {"ready", ready},
                                  {"runner", QJsonObject{{"running", true}}}};
         }
         return {{"repos", repos}, {"needs_you", all}, {"gh", true}};
@@ -2846,6 +2878,167 @@ private slots:
         e.daemon.stacks[e.docs] = QJsonArray{e.daemon.stacks[e.docs][0]};
         e.daemon.changed(e.docs);
         QTRY_VERIFY(!e.find("queueAllEntry:" + idx));
+    }
+
+    // Accepted work with no PR has its card's status and button: the fix is
+    // started in its own repository, then its agent is where to go.
+    void allSaysAcceptedWorkAsItsCard_data() { allListsEveryRepository_data(); }
+    void allSaysAcceptedWorkAsItsCard() {
+        QFETCH(int, width);
+        using M = ManyRepos;
+        Everywhere e;
+        e.threeRepos();
+        e.daemon.addAccepted(e.api, "simp1", "Import from CSV", {{"candidate", M::conflict()}});
+        e.daemon.addAccepted(e.docs, "sgls1", "Glossary", {});
+        e.config->setBool("queue", "all_repos", true);
+        e.open(width, 900);
+        const QString imp = e.api + ":simp1", gls = e.docs + ":sgls1", button = "queueAllAction:" + imp;
+        QTRY_COMPARE(e.text("queueAllStatus:" + imp), QString("Conflict with main · 1 file"));
+        QCOMPARE(e.text(button), QString("Fix with an agent"));
+        QCOMPARE(e.text("queueAllStatus:" + gls), QString("Accepted, ready for a PR"));
+        QCOMPARE(e.text("queueAllAction:" + gls), QString("Open PR"));
+        QVERIFY(!e.find("queueAllViewPr:" + imp));
+        QQuickItem* b = e.find(button);
+        QVERIFY(b->mapToItem(e.host, QPointF(b->width(), 0)).x() <= width);
+        e.settle();
+        e.shot(QString("all-conflict-%1").arg(width));
+
+        e.tap(button);
+        QTRY_COMPARE(e.daemon.asked.size(), 1);
+        QCOMPARE(e.daemon.asked[0]["action"].toString(), QString("queue_start_fix"));
+        QCOMPARE(e.daemon.asked[0]["id"].toString(), QString("simp1"));
+        QCOMPARE(e.daemon.asked[0]["cwd"].toString(), e.api);
+        e.daemon.ok(0, {{"existing", true}, {"pane", "p9"}});
+
+        e.daemon.say(e.api, "simp1", {{"fix_pane", "p9"}});
+        QTRY_COMPARE(e.text(button), QString("Go to agent"));
+        QCOMPARE(e.text("queueAllStatus:" + imp), QString("Conflict with main · 1 file"));
+        e.settle();
+        e.shot(QString("all-conflict-agent-%1").arg(width));
+        // The same stack's card, in its own queue.
+        e.tap("queueAllRepo:" + e.api);
+        QTRY_VERIFY(!e.find("queueAllList"));
+        e.settle();
+        e.shot(QString("card-conflict-agent-%1").arg(width));
+        e.daemon.say(e.api, "simp1", {{"fix_pane", QJsonValue()}});
+        e.settle();
+        e.shot(QString("card-conflict-%1").arg(width));
+    }
+
+    // What a fix's agent is doing, under what it's fixing, in All, on the card
+    // and in the drawer. At work, nothing there asks for you; waiting, Go to
+    // agent is the filled button. It changes with no answer from cortlandd.
+    void aFixsAgentSaysWhatItIsDoing_data() { allListsEveryRepository_data(); }
+    void aFixsAgentSaysWhatItIsDoing() {
+        QFETCH(int, width);
+        using M = ManyRepos;
+        Everywhere e;
+        e.threeRepos();
+        const auto agent = [](const char* state, const char* text, int minutes, bool ended = false) {
+            QJsonObject o{{"state", state}};
+            if (*text) o["text"] = text;
+            if (minutes >= 0) o["since"] = QDateTime::currentDateTimeUtc().addSecs(-60 * minutes - 5).toString(Qt::ISODateWithMs);
+            if (ended) o["ended"] = true;
+            return o;
+        };
+        const QJsonObject working = agent("working", "Working", 12), checks = agent("working", "Running the checks", 4),
+                          waiting = agent("waiting", "", 3, true), unknown = agent("unknown", "", -1);
+        e.daemon.addAccepted(e.api, "simp1", "Import from CSV", {{"candidate", M::conflict()}, {"fix_pane", "p9"}, {"fix_agent", unknown}});
+        e.daemon.addPr(e.web, "qrel1", "Release notes", 37,
+                       {{"pr", M::pr(37, "app-tests", "FAILURE")}, {"fix_pane", "p8"}, {"fix_agent", checks}});
+        e.config->setBool("queue", "all_repos", true);
+        e.open(width, 900);
+        const QString imp = e.api + ":simp1", rel = e.web + ":qrel1";
+        const auto filled = [&](const QString& button) { return e.find(button)->property("primary").toBool(); };
+        const auto now = [&](const QJsonObject& a) { QueueEvents::instance()->notifyFix(e.api, "simp1", a); };
+
+        QTRY_COMPARE(e.text("queueAllAgent:" + rel), QString("An agent is fixing it · Running the checks · 4m"));
+        QCOMPARE(e.text("queueAllStatus:" + rel), QString("CI failed · app-tests"));
+        QCOMPARE(e.text("queueAllAgent:" + imp), QString("An agent is open on this fix"));
+        const int asked = e.daemon.overviews;
+        struct Say { QJsonObject agent; QString text, name; bool fills; };
+        const QList<Say> all{{working, "An agent is fixing it · Working · 12m", "working", false},
+                             {checks, "An agent is fixing it · Running the checks · 4m", "checks", false},
+                             {waiting, "The fix's agent is waiting for you · 3m", "waiting", true},
+                             {unknown, "An agent is open on this fix", "unknown", true}};
+        for (const Say& s : all) {
+            now(s.agent);
+            QTRY_COMPARE(e.text("queueAllAgent:" + imp), s.text);
+            QCOMPARE(e.text("queueAllStatus:" + imp), QString("Conflict with main · 1 file"));
+            QCOMPARE(e.text("queueAllAction:" + imp), QString("Go to agent"));
+            QCOMPARE(filled("queueAllAction:" + imp), s.fills);
+            QQuickItem* line = e.find("queueAllAgent:" + imp);
+            QVERIFY(line->mapToItem(e.host, QPointF(line->width(), 0)).x() <= width);
+            e.settle();
+            e.shot(QString("all-%1-%2").arg(s.name).arg(width));
+        }
+        now({});  // its pane closed
+        QTRY_VERIFY(!e.find("queueAllAgent:" + imp));
+        QCOMPARE(e.daemon.overviews, asked);
+
+        // Its card, then the drawer.
+        e.tap("queueAllRepo:" + e.api);
+        QTRY_VERIFY(!e.find("queueAllList"));
+        for (const Say& s : all) {
+            now(s.agent);
+            QTRY_COMPARE(e.text("queueNextAgent:simp1"), s.text);
+            QCOMPARE(e.text("queueNextHeadline:simp1"), QString("Conflict with main · 1 file"));
+            QCOMPARE(filled("queueStackPr:simp1"), s.fills);
+            e.settle();
+            e.shot(QString("card-%1-%2").arg(s.name).arg(width));
+        }
+        // Commits, while it's still at it, and after.
+        now(checks);
+        e.daemon.say(e.api, "simp1", {{"candidate", QJsonValue()}, {"status", "fix_commits"},
+                                      {"fix", QJsonObject{{"tip", "beef"}, {"commits", 1}, {"text", "1 new commit from your fix"}}}});
+        QTRY_COMPARE(e.text("queueNextAgent:simp1"), QString("The fix's agent is still working · Running the checks · 4m"));
+        QCOMPARE(e.text("queueNextHeadline:simp1"), QString("1 new commit from your fix"));
+        QCOMPARE(e.text("queueStackPr:simp1"), QString("Open PR"));
+        e.settle();
+        e.shot(QString("card-commits-%1").arg(width));
+        now(waiting);
+        QTRY_VERIFY(e.text("queueNextAgent:simp1").isEmpty());
+
+        QMetaObject::invokeMethod(e.panel, "openItem", Q_ARG(QVariant, e.web), Q_ARG(QVariant, "qrel1"), Q_ARG(QVariant, ""));
+        QTRY_VERIFY(e.drawer());
+        for (const Say& s : {all[1], all[2]}) {
+            QueueEvents::instance()->notifyFix(e.web, "qrel1", s.agent);
+            QTRY_VERIFY(e.find("queueDrawerNext"));
+            QTRY_COMPARE(e.text("queueDrawerNext"), QString("Go to agent"));
+            QTRY_COMPARE(filled("queueDrawerNext"), s.fills);
+            QTRY_COMPARE(e.text("queueNextAgent:qrel1"), s.text);
+            e.settle();
+            e.shot(QString("drawer-%1-%2").arg(s.name).arg(width));
+        }
+    }
+
+    // A worker that runs tests itself says so on its row and in All, beside a
+    // fix's agent that runs the checks.
+    void rowsSayWhenAWorkerRunsTests_data() { allListsEveryRepository_data(); }
+    void rowsSayWhenAWorkerRunsTests() {
+        QFETCH(int, width);
+        using M = ManyRepos;
+        Everywhere e;
+        e.web = e.daemon.add("cortland-linux",
+            {M::item("qczcd", "Stop the remote helpers test timing out", "running", {{"task", "t1"}, {"pane", "p1"}, {"step", M::step("Running tests", 6)}}),
+             M::item("qread", "Shorter names", "running", {{"task", "t2"}, {"pane", "p2"}, {"step", M::step("Working", 12)}})});
+        const QJsonObject checks{{"state", "working"}, {"text", "Running the checks"},
+                                 {"since", QDateTime::currentDateTimeUtc().addSecs(-245).toString(Qt::ISODateWithMs)}};
+        e.daemon.addAccepted(e.web, "sswvc", "Import from CSV", {{"candidate", M::conflict()}, {"fix_pane", "p9"}, {"fix_agent", checks}});
+        e.open(width, 900);
+        // In the sidebar with its id, and the time in its tooltip, as any step's.
+        const bool wide = width >= 620;
+        const QString row = wide ? "queueStationStatus:" : "queueLooseStatus:";
+        QTRY_COMPARE(e.text(row + "qczcd"), QString("qczcd · Running tests") + (wide ? " · 6m" : ""));
+        QCOMPARE(e.text(row + "qread"), QString("qread · Working") + (wide ? " · 12m" : ""));
+        QCOMPARE(e.text("queueNextAgent:sswvc"), QString("An agent is fixing it · Running the checks · 4m"));
+        e.settle();
+        e.shot(QString("rows-tests-%1").arg(width));
+        e.config->setBool("queue", "all_repos", true);
+        QTRY_COMPARE(e.text("queueAllStatus:" + e.web + ":qczcd"), QString("Running tests · 6m"));
+        QCOMPARE(e.text("queueAllStatus:" + e.web + ":qread"), QString("Working · 12m"));
+        e.settle();
+        e.shot(QString("all-tests-%1").arg(width));
     }
 
     // Its button, in a repository that isn't the focused one: that queue is

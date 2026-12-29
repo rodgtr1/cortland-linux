@@ -2534,6 +2534,40 @@ private slots:
         QJsonObject ready = fixView(a);
         ready["fix_pane"] = "p1";
         QCOMPARE(nextStep(ready)["label"].toString(), QString("Update PR"));
+
+        // What the agent is doing, under each of those.
+        const QString at = "2026-12-29T10:00:00.000Z";
+        const QJsonObject working{{"state", "working"}, {"text", "Working"}, {"since", at}},
+            checks{{"state", "working"}, {"text", "Running the checks"}, {"since", at}}, asked{{"state", "waiting"}, {"since", at}},
+            ended{{"state", "waiting"}, {"since", at}, {"ended", true}}, unknown{{"state", "unknown"}};
+        const QString open = "An agent is open on this fix", waits = "The fix's agent is waiting for you";
+        const auto line = [](QJsonObject v, const QJsonObject& agent) {
+            if (!agent.isEmpty()) v["fix_agent"] = agent;
+            const QJsonObject n = nextStep(v)["agent"].toObject();
+            return n["text"].toString() + "|" + n["tone"].toString() + "|" + n["since"].toString();
+        };
+        for (const bool conflict : {true, false}) {
+            const QJsonObject v = broken(conflict, "p1");
+            QCOMPARE(line(v, working), "An agent is fixing it · Working|run|" + at);
+            QCOMPARE(line(v, checks), "An agent is fixing it · Running the checks|run|" + at);
+            QCOMPARE(line(v, asked), waits + "|needs|" + at);
+            QCOMPARE(line(v, ended), waits + "|needs|" + at);
+            QCOMPARE(line(v, unknown), open + "|sub|");
+            QCOMPARE(line(v, {}), open + "|sub|");  // an older cortlandd
+            QVERIFY(!nextStep(broken(conflict, {})).contains("agent"));  // closed
+        }
+        QCOMPARE(line(ready, working), "The fix's agent is still working|run|" + at);
+        QCOMPARE(line(ready, checks), "The fix's agent is still working · Running the checks|run|" + at);
+        QCOMPARE(line(ready, asked), waits + "|needs|" + at);
+        QCOMPARE(line(ready, ended), QString("||"));
+        QCOMPARE(line(ready, unknown), open + "|sub|");
+        // Nothing left to fix: nothing to say of it.
+        QJsonObject fine = broken(false, "p1");
+        QJsonObject pr = fine["pr"].toObject();
+        pr["ci"] = QJsonObject{{"state", "pass"}, {"checks", QJsonArray{}}};
+        fine["pr"] = pr;
+        fine["fix_agent"] = working;
+        QVERIFY(!nextStep(fine).contains("agent"));
     }
 
     // ---- Checks GitHub stopped, and Re-run CI (docs/queue.md, "A check GitHub stopped") ----
@@ -8780,6 +8814,12 @@ private slots:
         t.live.ownRunMs = 0;
         QCOMPARE(says(t, 20), QString("Working · 20m"));
         QCOMPARE(step(t, 20)["doing"].toObject()["text"].toString(), QString("Running tests"));
+        // Tests it runs directly are said the same way.
+        t.live.doingOnRow = true;
+        QCOMPARE(says(t, 20), QString("Running tests · 9m (20m in all)"));
+        QCOMPARE(t.tell(20)["headline"].toString(), QString("Running tests · 20m so far"));
+        QCOMPARE(t.lines(20), (QStringList{"now Worker is working on it", "next Checks", "next Review"}));
+        QCOMPARE(step(t, 20)["since"].toString(), Told::iso(0));
 
         // The queue's own.
         t.live = {};
@@ -8912,6 +8952,38 @@ private slots:
             QVERIFY(!sent.isEmpty());
             QVERIFY2(!QJsonDocument(sent).toJson().contains("hunter2"), QJsonDocument(sent).toJson().constData());
         }
+    }
+
+    // The words the Agents panel and the tooltips have (cortlandd's agent_work).
+    void activity_saysWhatAnAgentIsFor() {
+        const QDateTime at = QDateTime::fromString("2026-12-29T10:00:00.000Z", Qt::ISODateWithMs);
+        const qint64 now = at.addSecs(6 * 60 + 5).toMSecsSinceEpoch();
+        const auto doing = [&](const char* text) { return QJsonObject{{"text", text}, {"since", at.toString(Qt::ISODateWithMs)}}; };
+        QCOMPARE(doingText(doing("Running tests"), now), QString("Running tests · 6m"));
+        QCOMPARE(doingText(doing("Running tests"), at.addSecs(59).toMSecsSinceEpoch()), QString("Running tests"));
+        QCOMPARE(doingText({}, now), QString());
+        const auto line = [&](const char* as, QJsonObject more = {}, const QJsonObject& worker = {}) {
+            more["as"] = as;
+            more["id"] = "qczcd";
+            QJsonObject work{{"doing", doing("Building")}, {"for", more}};
+            if (!worker.isEmpty()) work["worker"] = worker;
+            return workForText(work, now);
+        };
+        const QJsonObject titled{{"title", "Stop the timeout"}};
+        QCOMPARE(line("fixing", titled), QString("Fixing qczcd · Stop the timeout"));
+        QCOMPARE(line("working", titled), QString("Working on qczcd · Stop the timeout"));
+        QCOMPARE(line("reviewing", titled), QString("Reviewing qczcd · Stop the timeout"));
+        QCOMPARE(line("reviewing"), QString("Reviewing qczcd"));
+        QCOMPARE(line("leads", titled), QString("Leads qczcd · Stop the timeout"));
+        QCOMPARE(line("leads", titled, doing("Running tests")), QString("Leads qczcd · its worker is running tests · 6m"));
+        QCOMPARE(line("leads", {{"title", "Stop the timeout"}, {"more", 2}}), QString("Leads qczcd and 2 more · Stop the timeout"));
+        QCOMPARE(line("else", titled), QString());
+        QCOMPARE(workForText({{"doing", doing("Building")}}, now), QString());
+
+        using agentactivity::Kind;
+        for (const Kind k : {Kind::Tests, Kind::Build, Kind::Read, Kind::Edit, Kind::Command, Kind::Tool, Kind::Thinking})
+            QCOMPARE(agentactivity::forRows({{"text", agentactivity::phrase(k)}}), k == Kind::Tests || k == Kind::Build);
+        QVERIFY(!agentactivity::forRows({}));
     }
 
     // The line follows the tools, and goes when that can't be told.
@@ -9118,6 +9190,107 @@ private slots:
         // Accepted again at another commit: what was known isn't about that.
         in.items[0].acceptedCommit = QString(40, 'b');
         QCOMPARE(overviewRepo(dir.path(), in).unknown, QStringList{"qrest"});
+    }
+
+    // Accepted work with no open PR in the list of every repository: what its
+    // card says and offers, and what it always said while that isn't known.
+    void overviewSaysAcceptedWorkAsItsCard() {
+        QTemporaryDir dir;
+        Item it = make("qrest", State::Done, {}, "queue/one");
+        it.title = "Release notes";
+        it.acceptedCommit = QString(40, 'a');
+        QVERIFY(createItem(dir.path(), it));
+        OverviewIn in;
+        in.items = loadItems(dir.path());
+        const OverviewUnit u = overviewUnits(dir.path(), in.items).first();
+        auto view = [&](const QJsonObject& candidate) {
+            QJsonObject v{{"unit", "qrest"}, {"kind", "loose"}, {"status", "not_published"}, {"next_action", "open_pr"}, {"reason", "It isn't on a PR yet"},
+                          {"accepted", QJsonObject{{"branch", "queue/one"}, {"commit", it.acceptedCommit}}}, {"base", QJsonObject{{"onto", "main"}}},
+                          {"evidence", QJsonObject{{"age_secs", 3}}}};
+            if (!candidate.isEmpty()) v["candidate"] = candidate;
+            return v;
+        };
+        QJsonObject repo;
+        QString pane, text;
+        auto entry = [&](const QJsonObject& v, bool gh = true) {
+            in.facts = {{"qrest", overviewFact(u, v, false, false)}};
+            repo = overviewRepo(dir.path(), in).json;
+            if (!pane.isEmpty()) {  // as cortlandd's answer has it
+                QJsonObject r = repo["ready"].toArray()[0].toObject(), i = r["integration"].toObject();
+                i["fix_pane"] = pane;
+                r["integration"] = i;
+                repo["ready"] = QJsonArray{r};
+            }
+            const QJsonObject all{{"repos", QJsonArray{repo}}, {"gh", gh}};
+            text = overviewText(all, 0);
+            return overviewList(all, 0)[0].toObject()["entries"].toArray()[0].toObject();
+        };
+        const QJsonObject clash{{"state", "conflict"}, {"headline", "Conflict with main · 1 file"}, {"action", "start_fix"}, {"label", "Fix with an agent"}};
+
+        QJsonObject e = entry(view(clash), false);  // needs no gh
+        QCOMPARE(e["status"].toString(), QString("Conflict with main · 1 file"));
+        QCOMPARE(e["role"].toString(), QString("blocked"));
+        QCOMPARE(e["next"].toObject()["label"].toString(), QString("Fix with an agent"));
+        QVERIFY(e["next"].toObject()["enabled"].toBool() && !e["next"].toObject().contains("merge"));
+        QVERIFY2(text.contains("Needs you: Conflict with main · 1 file\n"), qPrintable(text));
+        QCOMPARE(repo["needs_you"].toInt(), 1);
+        QVERIFY(!repo["ready"].toArray()[0].toObject()["integration"].toObject().contains("evidence"));
+
+        pane = "p1";
+        e = entry(view(clash));
+        QCOMPARE(e["status"].toString(), QString("Conflict with main · 1 file"));
+        QCOMPARE(e["next"].toObject()["label"].toString(), QString("Go to agent"));
+        QCOMPARE(e["next"].toObject()["pane"].toString(), pane);
+        QCOMPARE(repo["needs_you"].toInt(), 1);
+        pane.clear();
+
+        // Nothing in the way, and nobody can tell: the same words.
+        const QJsonObject unknown{{"state", "unknown"}, {"headline", "Can't tell whether it merges into main"}, {"action", "refresh"}, {"label", "Refresh"}};
+        for (const QJsonObject& c : {QJsonObject{{"state", "unchecked"}, {"headline", "Merges cleanly"}}, unknown, QJsonObject()}) {
+            e = entry(view(c));
+            QCOMPARE(e["status"].toString(), QString("Accepted, ready for a PR"));
+            QCOMPARE(e["role"].toString(), QString("needs"));
+            QCOMPARE(e["next"].toObject()["label"].toString(), QString("Open PR"));
+            QCOMPARE(e["next"].toObject()["expect_commit"].toString(), it.acceptedCommit);
+            QVERIFY2(text.contains("Needs you: Accepted, ready for a PR\n"), qPrintable(text));
+        }
+        // The fix's commits, and a card with no button.
+        QJsonObject v = view({});
+        v["status"] = "fix_commits";
+        v["fix"] = QJsonObject{{"tip", QString(40, 'b')}, {"text", "1 new commit from your fix"}};
+        e = entry(v);
+        QCOMPARE(e["status"].toString(), QString("1 new commit from your fix"));
+        QCOMPARE(e["next"].toObject()["expect_commit"].toString(), QString(40, 'b'));
+        v = view({});
+        v["status"] = "unknown";
+        v["next_action"] = "retry";
+        e = entry(v);
+        QCOMPARE(e["status"].toString(), QString("No record of what was accepted"));
+        QVERIFY(!e.contains("next"));
+        QCOMPARE(e["action"].toString(), QString("review"));
+
+        // An answer without the view, as from an older cortlandd.
+        entry(view(clash));
+        QJsonObject old = repo["ready"].toArray()[0].toObject();
+        old.remove("integration");
+        repo["ready"] = QJsonArray{old};
+        const QJsonObject all{{"repos", QJsonArray{repo}}};
+        e = overviewList(all, 0)[0].toObject()["entries"].toArray()[0].toObject();
+        QCOMPARE(e, (QJsonObject{{"id", "qrest"}, {"title", "Release notes"}, {"status", "Accepted, ready for a PR"}, {"role", "needs"}, {"action", "review"}}));
+        QVERIFY(overviewText(all, 0).contains("Needs you: " + old["text"].toString() + "\n"));
+
+        // Its PR closed: as its card. A view from before that isn't used.
+        in.items[0].prUrl = "https://github.com/a/b/pull/7";
+        const OverviewUnit on = overviewUnits(dir.path(), in.items).first();
+        auto ready = [&](const QString& status, const QString& state) {
+            in.facts = {{"qrest", overviewFact(on, {{"unit", "qrest"}, {"status", status}, {"next_action", "resolve"},
+                                                    {"pr", QJsonObject{{"url", on.prUrl}, {"number", 7}, {"state", state}}}}, false, false)}};
+            return overviewRepo(dir.path(), in).json;
+        };
+        QCOMPARE(overviewList({{"repos", QJsonArray{ready("closed", "CLOSED")}}}, 0)[0].toObject()["entries"].toArray()[0].toObject()["status"].toString(),
+                 QString("PR #7 was closed without merging"));
+        in.pr = [](const QString& url) { return QJsonObject{{"url", url}, {"number", 7}, {"state", "CLOSED"}}; };
+        QVERIFY(!ready("published", "OPEN")["ready"].toArray()[0].toObject().contains("integration"));
     }
 
     // An open PR in the list of every repository: what its view says, kept

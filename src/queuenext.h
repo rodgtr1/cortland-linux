@@ -13,7 +13,7 @@ namespace queue {
 // {status, headline, tone, reason, pr? {label ("PR #7"), url, branch?, onto?,
 //  state?}, onto?, remains: [{id, kind, title, in, why?, line}], action,
 //  label, enabled, note?, problem?, view_url?, expect_commit?, expect_base?,
-//  ci?, pane?, also?, update?}
+//  ci?, pane?, agent?, also?, update?}
 //
 // `action` is the one thing to do, never more (but for `also` and `update`):
 //   open_pr       Open PR (no PR yet): button "Open PR"
@@ -56,6 +56,8 @@ namespace queue {
 // `expect_commit` and `expect_base` are what an update must still find
 // (queue_stack_pr's expect_commit and expect_base): the accepted commit
 // (with a fix's commits, the tip shown, which it accepts) and the base the card showed, so it never publishes or aims elsewhere.
+// `agent`: while the fix's agent is open, and there's something to fix or
+// commits of it to accept, its line (fixAgentLine), {} when it has none.
 // `tone`: done, needs, blocked or sub, for the panel's colours.
 // `merge`: the view's `candidate` as it is (queuecandidate.h), when it has one:
 // whether the accepted commit merges into its target as both are now. Its
@@ -66,6 +68,22 @@ namespace queue {
 // accepted commit, or that with only its base merged in (the view's
 // `updated_head`). The headline says what they came to.
 QJsonObject nextStep(const QJsonObject& integration, bool gh = true);
+
+// What a fix's agent is doing, in words, from the view's `fix_agent` (or a
+// queue_activity event's `agent`): {state (working | waiting | unknown), text,
+// tone (run | needs | sub), since?}, or {} when there's nothing to say.
+// `commits`: it has some to accept, so a turn that ended isn't a wait.
+QJsonObject fixAgentLine(const QJsonObject& agent, bool commits);
+
+// What an agent is doing, wherever it's said: "Running tests · 6m", from
+// {text, since} (agentactivity.h); the time from a minute on. {} gives "".
+QString doingText(const QJsonObject& doing, qint64 nowMs);
+// What an agent's pane is for, from cortlandd's `agent_work` for it
+// (docs/cortlandd.md): "Fixing sswvc · <title>", "Working on …",
+// "Reviewing …" or "Leads …", or for a lead whose turn is over while its worker
+// is at it "Leads qczcd · its worker is running tests · 6m". "" when it's for
+// nothing Cortland knows.
+QString workForText(const QJsonObject& work, qint64 nowMs);
 
 // The view as text for a terminal: a heading line ("<title> (stack s…):
 // <headline>"), then PR, accepted, published, what remains, why, next and
@@ -94,6 +112,9 @@ QString overviewText(const QJsonObject& overview, qint64 nowMs);
 // a stack is one, at the phase that needs the person, else the one at work.
 // `id` is the item's, or the unit's of accepted work, or the plan's. `idle`:
 // "3 waiting · 1 draft", the items no entry stands for.
+// Accepted work with no open PR (action "review") has its card's headline, or
+// "Accepted, ready for a PR" with nothing in its way, and `next`, nextStep's,
+// when that has a button; `tip?`, as below.
 // An open PR's (action "pr") is "PR #37 · Release notes" with nextStep's
 // headline, and `next`, that step; `url`, the PR's; `tip?`, more about it. When
 // it can't be asked about now, the headline is the last known one, `checked`
