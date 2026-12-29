@@ -4,7 +4,8 @@ import QtQuick.Layouts
 import QtQuick.Window
 
 // The sidebar beside the icon rail: a 32px header with the panel's name in
-// capitals, and the panel below it.
+// capitals (the queue's has a second row, its This repo | All switch), and the
+// panel below it.
 Rectangle {
     id: sidebar
     color: appTheme.mantle
@@ -107,29 +108,21 @@ Rectangle {
             ToolTip.delay: 600
             ToolTip.text: tip
         }
-        // This repo | All, then the queue's repository (or in the All list how
-        // many things need you) and the way to the full-width view, in one row
-        // (docs/design/queue-empty-states-mock.html).
-        QueueScope {
-            id: queueScope
-            visible: sidebar.panel === "queue" && queuePanel.hasScope
-            panel: queuePanel
-            anchors.left: headerTitle.right
-            anchors.leftMargin: 6
-            anchors.verticalCenter: parent.verticalCenter
-        }
+        // The queue's repository (or in the All list how many things need you)
+        // and the way to the full-width view. This repo | All is below, in
+        // scopeRow.
         Text {
             objectName: "sidebarQueueRepo"
             readonly property bool list: queuePanel.all && !queuePanel.repo
             visible: sidebar.panel === "queue" && text.length > 0 && width > 16
-            anchors.left: queueScope.visible ? queueScope.right : headerTitle.right
-            anchors.leftMargin: 5
+            anchors.left: headerTitle.right
+            anchors.leftMargin: 8
             anchors.right: queueTools.visible ? queueTools.left : parent.right
             anchors.rightMargin: queueTools.visible ? 2 : 6
             anchors.verticalCenter: parent.verticalCenter
             horizontalAlignment: list ? Text.AlignRight : Text.AlignLeft
             elide: list ? Text.ElideRight : Text.ElideMiddle
-            text: list ? queuePanel.needsText : queuePanel.repoLabel ? "· " + queuePanel.repoLabel : ""
+            text: list ? queuePanel.needsText : queuePanel.repoLabel
             color: list ? queuePanel.here.cNeeds : appTheme.subtext0
             font.pixelSize: Math.round(11 * config.sidebarTextScale)
             HoverHandler { id: queueRepoHover }
@@ -172,8 +165,26 @@ Rectangle {
         }
     }
 
-    StackLayout {
+    // The queue's switch, right under the title row and one header with it: as
+    // high in both modes, so switching moves nothing. No height without it.
+    Rectangle {
+        id: scopeRow
+        visible: sidebar.panel === "queue" && queuePanel.hasScope
         anchors.top: header.bottom
+        width: parent.width
+        height: visible ? queueScope.height + Math.round(10 * config.sidebarTextScale) : 0
+        color: header.color
+        QueueScope {
+            id: queueScope
+            panel: queuePanel
+            halves: true
+            x: headerTitle.anchors.leftMargin
+            width: parent.width - 2 * x
+        }
+    }
+
+    StackLayout {
+        anchors.top: scopeRow.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
