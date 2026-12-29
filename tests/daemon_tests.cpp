@@ -12385,6 +12385,224 @@ private slots:
         QCOMPARE(r.q.rig.read(QStringLiteral("reviewers")).count("started"), 1);
     }
 
+    // Three checks that cortlandd runs for a queue's worktrees, each held
+    // while hold-<item>-<n> is there and failing while fail-<item>-<n> is.
+    static QByteArray heldChecks(HeadlessChecksRig& rig) {
+        const QByteArray script = rig.dir.filePath(QStringLiteral("held.sh")).toUtf8();
+        rig.write(QStringLiteral("held.sh"), "d=$(dirname \"$0\")\nid=$(basename \"$PWD\" | sed 's/^wt-queue-\\(q[a-z0-9]*\\)-.*/\\1/')\n"
+                                             "echo $$ > \"$d/step.tmp\"; mv \"$d/step.tmp\" \"$d/step-$id-$1\"\n"
+                                             "while [ -e \"$d/hold-$id-$1\" ]; do sleep 0.05; done\ntest ! -e \"$d/fail-$id-$1\"\n");
+        return "[verify]\ncommands = [\"sh " + script + " 1\", \"sh " + script + " 2\", \"sh " + script + " 3\"]\n";
+    }
+    static void hold(ReviewRig& r, const QString& id, bool on = true) {
+        for (const char* n : {"1", "2", "3"}) {
+            const QString name = QStringLiteral("hold-%1-%2").arg(id, QLatin1String(n));
+            if (on) r.q.rig.write(name, "");
+            else r.q.rig.remove(name);
+        }
+    }
+    // An item's step in queue_list and queue_overview, which say the same:
+    // "Running the checks 1/0/3" (passed, failed, of), or both when they don't.
+    static QString stepSaid(ReviewRig& r, const QString& id) {
+        const auto of = [&](const QJsonArray& items) {
+            for (const QJsonValue& v : items) {
+                if (v.toObject().value(QStringLiteral("id")).toString() != id) continue;
+                const QJsonObject step = v.toObject().value(QStringLiteral("step")).toObject();
+                const QJsonObject p = step.value(QStringLiteral("progress")).toObject();
+                QString out = step.value(QStringLiteral("text")).toString();
+                if (!p.isEmpty()) out += QStringLiteral(" %1/%2/%3").arg(p.value(QStringLiteral("passed")).toInt())
+                                             .arg(p.value(QStringLiteral("failed")).toInt()).arg(p.value(QStringLiteral("total")).toInt());
+                return out;
+            }
+            return QStringLiteral("(not there)");
+        };
+        const auto ask = [&](const char* action) {
+            return r.q.rig.ipc({{QStringLiteral("action"), QLatin1String(action)}, {QStringLiteral("cwd"), r.q.root}})
+                .value(QStringLiteral("result")).toObject();
+        };
+        const QString list = of(ask("queue_list").value(QStringLiteral("items")).toArray());
+        const QString all = of(ask("queue_overview").value(QStringLiteral("repos")).toArray().at(0).toObject()
+                                   .value(QStringLiteral("items")).toArray());
+        return list == all ? list : list + QStringLiteral(" | ") + all;
+    }
+
+    // A worker's own `cortland-ctl verify`: in line, then running, with how
+    // far it is, then back to work, whether it failed, passed, was killed or
+    // its check was, or nobody waited for it. The windows hear of each.
+    void queueSaysWhenAWorkersOwnChecksRun() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = false;
+        const QString first = QStringLiteral("qowna"), id = QStringLiteral("qownb");
+        QVERIFY(toldWorkers(r, heldChecks(r.q.rig), {first, id}));
+        // Files that passed aren't checked again: a change before each run.
+        const QByteArray change = "date +%N >> change.txt\n";
+        const QString working = QStringLiteral("Working"), run = QStringLiteral("Running the checks ");
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), working, 10000);
+        QStringList pushed;
+        QObject::connect(&r.q.win, &DaemonControlClient::stateEvent, &r.q.window->context, [&](const QJsonObject& e) {
+            if (e.value(QStringLiteral("kind")).toString() == QLatin1String("queue_activity") && e.value(QStringLiteral("id")).toString() == id)
+                pushed << e.value(QStringLiteral("doing")).toObject().value(QStringLiteral("text")).toString();
+        });
+        hold(r, first);
+        hold(r, id);
+        r.q.rig.write(QStringLiteral("fail-") + id + QStringLiteral("-2"), "");
+        tell(r, first, verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, first), run + QStringLiteral("0/0/3"), 15000);
+        const QDateTime asked = QDateTime::currentDateTimeUtc();
+        tell(r, id, change + verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Waiting for a checks slot"), 15000);
+        QTest::qWait(1500);
+
+        // The slot is free: from then on, not from when it asked.
+        hold(r, first, false);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), run + QStringLiteral("0/0/3"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, first), working, 10000);
+        QCOMPARE(r.item(id)->state, queue::State::Running);
+        QTRY_VERIFY_WITH_TIMEOUT(!pushed.isEmpty() && pushed.last() == QLatin1String("Running the checks"), 5000);
+        const QJsonObject tl = r.show(id).value(QStringLiteral("timeline")).toObject();
+        QVERIFY(clockOf(tl.value(QStringLiteral("now")).toObject().value(QStringLiteral("since")).toString()) >= asked.addMSecs(1400));
+        QVERIFY(stepsOf(tl).contains(QStringLiteral("now Worker is working on it")));
+        // Each check that ends is told, and counted.
+        QTest::qWait(500);
+        r.events.clear();
+        r.q.rig.remove(QStringLiteral("hold-") + id + QStringLiteral("-1"));
+        QTRY_VERIFY_WITH_TIMEOUT(!r.events.isEmpty(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), run + QStringLiteral("1/0/3"), 5000);
+        r.q.rig.remove(QStringLiteral("hold-") + id + QStringLiteral("-2"));
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), run + QStringLiteral("1/1/3"), 5000);
+        r.q.rig.remove(QStringLiteral("hold-") + id + QStringLiteral("-3"));
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), working, 5000);  // failed
+        QTRY_COMPARE_WITH_TIMEOUT(pushed.last(), QString(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("verify-") + id).contains("\"failed\""), 5000);
+        QCOMPARE(r.item(id)->state, queue::State::Running);
+
+        r.q.rig.remove(QStringLiteral("fail-") + id + QStringLiteral("-2"));
+        hold(r, id);
+        tell(r, id, change + verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), run + QStringLiteral("0/0/3"), 15000);
+        hold(r, id, false);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), working, 10000);  // passed
+
+        // A check's program is killed: that one failed, and the run goes on.
+        hold(r, id);
+        const QString step = QStringLiteral("step-") + id + QStringLiteral("-1");
+        r.q.rig.remove(step);
+        tell(r, id, change + verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), run + QStringLiteral("0/0/3"), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(step).trimmed().toInt() > 1, 10000);
+        QCOMPARE(::kill(pid_t(r.q.rig.read(step).trimmed().toInt()), SIGKILL), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), run + QStringLiteral("0/1/3"), 10000);
+        hold(r, id, false);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), working, 10000);
+
+        // Nobody waits for it: until it ends.
+        hold(r, id);
+        tell(r, id, change + "\"$CTL\" verify >/dev/null 2>&1\n");
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), run + QStringLiteral("0/0/3"), 15000);
+        hold(r, id, false);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), working, 10000);
+
+        // The worker's own cortland-ctl is killed: the windows hear by themselves.
+        hold(r, id);
+        r.q.rig.remove(QStringLiteral("pid-") + id);
+        tell(r, id, change + verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), run + QStringLiteral("0/0/3"), 15000);
+        QTest::qWait(500);
+        r.events.clear();
+        const int pid = r.q.rig.read(QStringLiteral("pid-") + id).trimmed().toInt();
+        QVERIFY(pid > 1);
+        QCOMPARE(::kill(pid_t(pid), SIGKILL), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!r.events.isEmpty(), 5000);
+        QCOMPARE(stepSaid(r, id), working);
+        QTRY_COMPARE_WITH_TIMEOUT(pushed.last(), QString(), 5000);
+        hold(r, id, false);
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.status().value(QStringLiteral("heavy_checks")).toObject().value(QStringLiteral("active")).toInt(), 0, 10000);
+
+        // Its pane closes in the middle of one.
+        hold(r, id);
+        tell(r, id, change + verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), run + QStringLiteral("0/0/3"), 15000);
+        const QString pane = r.show(id).value(QStringLiteral("pane")).toString();
+        QVERIFY(DaemonPty::killSession(r.q.window->byPane.value(pane)->sessionId(), r.q.rig.sock));
+        QTRY_VERIFY_WITH_TIMEOUT(!stepSaid(r, id).contains(QStringLiteral("Running the checks")), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(pushed.last(), QString(), 5000);
+    }
+
+    // A narrowed run takes no slot, and is one all the same. A newer
+    // cortlandd that takes over in the middle doesn't say it still runs.
+    void queueSaysWhenAWorkersNarrowedChecksRun() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = false;
+        const QString id = QStringLiteral("qownc");
+        r.q.rig.write(QStringLiteral("repo/demo/check"), "#!/bin/sh\nwhile [ -e '" + r.q.rig.dir.filePath(QStringLiteral("slow")).toUtf8() + "' ]; do sleep 0.05; done\n");
+        QFile::setPermissions(r.q.rig.dir.filePath(QStringLiteral("repo/demo/check")), QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        r.q.rig.git({QStringLiteral("add"), QStringLiteral("-A")});
+        r.q.rig.git({QStringLiteral("commit"), QStringLiteral("-qm"), QStringLiteral("demo")});
+        r.q.rig.write(QStringLiteral("repo/.cortland/verify.toml"),
+                      "commands = [\"true\", \"true\"]\nnarrow = [{ paths = [\"demo\"], check = \"demo/check\" }]\n");
+        QVERIFY(toldWorkers(r, "", {id}));
+        // Its worktree is where its pane is, not where cortlandd would put it.
+        queue::Item it = *r.item(id);
+        it.worktree = QFileInfo(r.q.rig.dir.filePath(QStringLiteral("wt-") + QString(it.branch).replace(QLatin1Char('/'), QLatin1Char('-')))).canonicalFilePath();
+        QVERIFY(!it.worktree.isEmpty());
+        QVERIFY(queue::saveItem(r.q.qdir, it));
+        // cortlandd learns the pane's repository from a full run: until then it narrows nothing.
+        tell(r, id, "\"$CTL\" verify --full --wait >\"$d/full\" 2>&1; echo done >\"$d/full-done\"\n");
+        QTRY_VERIFY_WITH_TIMEOUT(!r.q.rig.read(QStringLiteral("full-done")).isEmpty(), 15000);
+        r.q.rig.write(QStringLiteral("slow"), "");
+        tell(r, id, "echo more > demo/more.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm more\n" + verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Running the checks 0/0/1"), 15000);
+        QCOMPARE(r.q.status().value(QStringLiteral("heavy_checks")).toObject().value(QStringLiteral("active")).toInt(), 0);  // no slot
+        r.q.rig.remove(QStringLiteral("slow"));
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Working"), 10000);
+
+        r.q.rig.write(QStringLiteral("slow"), "");
+        tell(r, id, "date +%N >> demo/more.txt\n" + verifyAndWait());
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Running the checks 0/0/1"), 15000);
+        auto next = std::make_unique<TestDaemon>(r.q.rig.sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                                                 cortlandd::kMaxRetainedExitedSessions, r.q.rig.ctrl,
+                                                 r.q.rig.dir.filePath(QStringLiteral("config.toml")));
+        next->setBuildIdForTest(QStringLiteral("newer-build"));
+        bool ok = false;
+        QMetaObject::invokeMethod(next->server, [&] { ok = next->server->takeoverAndListen(); }, Qt::BlockingQueuedConnection);
+        r.q.rig.daemon = std::move(next);
+        QVERIFY(ok);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Working"), 10000);
+        QCOMPARE(r.item(id)->state, queue::State::Running);
+        r.q.rig.remove(QStringLiteral("slow"));
+    }
+
+    // The queue's own run says the same, and counts as it goes.
+    void queueSaysHowFarItsOwnChecksAre() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        r.q.olderWindow = false;
+        const QString id = QStringLiteral("qownd"), run = QStringLiteral("Running the checks ");
+        QVERIFY(toldWorkers(r, heldChecks(r.q.rig), {id}));
+        hold(r, id);
+        r.q.rig.write(QStringLiteral("fail-") + id + QStringLiteral("-2"), "");
+        tell(r, id, "echo work > work.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm work\n"
+                    "\"$CTL\" report done >/dev/null 2>&1\n");
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), run + QStringLiteral("0/0/3"), 20000);
+        QCOMPARE(r.item(id)->state, queue::State::Checking);
+        QTest::qWait(500);
+        r.events.clear();
+        r.q.rig.remove(QStringLiteral("hold-") + id + QStringLiteral("-1"));
+        QTRY_VERIFY_WITH_TIMEOUT(!r.events.isEmpty(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), run + QStringLiteral("1/0/3"), 5000);
+        r.q.rig.remove(QStringLiteral("hold-") + id + QStringLiteral("-2"));
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), run + QStringLiteral("1/1/3"), 5000);
+        QVERIFY(!r.show(id).value(QStringLiteral("timeline")).toObject().value(QStringLiteral("now")).toObject().contains(QStringLiteral("checks")));
+        hold(r, id, false);
+        QTRY_VERIFY_WITH_TIMEOUT(r.item(id)->state != queue::State::Checking, 20000);
+        QVERIFY(!stepSaid(r, id).contains(QLatin1Char('/')));
+    }
+
     // A wait that gives up (check_wait) comes out too.
     void queueTimeInLineThatGivesUpIsTakenOut() {
         ReviewRig r;
@@ -20296,7 +20514,7 @@ private slots:
         QCOMPARE(v.actions(), (QStringList{QStringLiteral("sent_back"), QStringLiteral("for_lead")}));
         // Its steps so far, in the same words, each done one with its time.
         QJsonObject told = v.r.show(v.id).value(QStringLiteral("timeline")).toObject();
-        QCOMPARE(stepsOf(told), (QStringList{QStringLiteral("done Worker wrote the code"), QStringLiteral("done Checks passed"),
+        QCOMPARE(stepsOf(told), (QStringList{QStringLiteral("done Worker finished its work"), QStringLiteral("done Checks passed"),
                                              QStringLiteral("failed Reviewer sent it back"), QStringLiteral("done Worker fixed it"),
                                              QStringLiteral("done Checks passed"), QStringLiteral("failed Reviewer sent it back"),
                                              QStringLiteral("now Waiting for the lead to decide")}));

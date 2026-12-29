@@ -64,20 +64,24 @@ struct TimelineLive {
     bool reviewWaitsForWindow = false;  // its review waits for a window to show its reviewer
     QJsonObject doing;            // what its worker is doing: {text, since} (agentactivity.h)
     qint64 ownWaitMs = 0;         // since when its worker's own checks wait for one; 0: they don't
+    qint64 ownRunMs = 0;          // since when its worker's own checks run; 0: they don't
+    QJsonObject progress;         // how far the checks that run are: {passed, failed, total}, {} when not known
 };
 
 // {headline, round, began?, ended?, total_ms?, now?, steps: [step…]}, or {}
 // for an item that never started and waits for nothing.
 //
 // `now`, the current step (none once it's done or dropped):
-//   {text, round, since?, less_ms?, began?}: it has gone on for now - since -
-//   less_ms, and the whole item for now - began.
+//   {text, round, since?, less_ms?, began?, progress?}: it has gone on for
+//   now - since - less_ms, and the whole item for now - began. `progress`,
+//   {passed, failed, total}, while checks run and that's known.
 // A step: {key, state, text, ms?, at?, reason?, body?, checks?, who?, note?}
 //   state   done, failed (sent back, failed, stopped), wait, now or next
 //   ms      how long it took; absent when that wasn't recorded
 //   since, less_ms   on the step going on now, as in `now`
 //   worker  true on the one going on now when its worker is at it; `doing`,
-//           {text, since}, is then what it's doing, if its agent says
+//           {text, since}, is then what it's doing, if its agent says, or
+//           its own checks while they run
 //   tests_ms  how much of a worker's turn it ran tests, from a minute on;
 //           absent when that isn't known
 //   reason  why, in a line; body: the whole text (feedback, report, question
@@ -88,6 +92,8 @@ QJsonObject timeline(const Item& it, const TimelineRecords& records, const Timel
 
 // ---- Its words ----
 
+// The step going on while checks run, whoever started them.
+QString checksRunText();
 // The first sentence of a text, without its markup, in one line of at most
 // `max` characters.
 QString firstSentence(const QString& text, int max = 180);

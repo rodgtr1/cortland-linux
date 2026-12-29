@@ -85,6 +85,7 @@ void DaemonServer::initChecks() {
         updateIdleTimer();
     });
     connect(m_verify, &VerifyModel::changed, this, &DaemonServer::updateChecks);
+    connect(m_verify, &VerifyModel::changed, this, &DaemonServer::checksProgressed);
     initRisk();
 }
 

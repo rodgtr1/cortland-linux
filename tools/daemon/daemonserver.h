@@ -47,6 +47,7 @@ class QSocketNotifier;
 class TurnCoordinator;
 class VerifyModel;
 namespace verify { class LineThrottle; }
+namespace queue { struct TimelineLive; }
 namespace gitwatch { class RepositoryWatcher; }
 
 namespace cortlandd {
@@ -180,6 +181,7 @@ struct DaemonSession {
     // What its agent is doing, as its hooks say; not kept over a takeover.
     agentactivity::Tracker activity;
     QJsonObject activityPushed;  // what the windows have
+    QJsonObject progressPushed;  // its checks' progress, likewise (checksProgressed)
     // An agent's status report, from its hooks.
     void agentToken(const QString& token);
     // bwrap's arguments, to run a sandboxed session's checks in its sandbox.
@@ -456,6 +458,9 @@ private:
     void noteActivity(DaemonSession* s, const QList<agentactivity::Tracker::TestRun>& tests);
     // The queue item it works on, and its queue's root; empty for any other.
     QString workedItem(const DaemonSession* s, QString* root) const;
+    // What it does, as the windows are told: its own checks while they run.
+    QJsonObject doingNow(const DaemonSession* s) const;
+    void pushDoing(const QString& sid, const QString& root, const QString& id);
     // By item, what the queue's workers are doing.
     QHash<QString, QJsonObject> queueDoing(const QString& root) const;
     QSet<QString> m_activityToPush;
@@ -1366,10 +1371,12 @@ private:
         // `launch` needs no pane (a merge check: its work is accepted, so its
         // worker's is gone).
         bool paneless = false;
-        // Set for `verify --wait` from a queue item's worker's own pane: its
-        // time in line isn't the item's running time (CheckWait).
+        // Set for `verify` from a queue item's worker's own pane (OwnRun).
         QString waiterRoot, waiterItem, waiterTask, waiterId;  // the queue, the item, its task and worker
-        quint64 wait = 0;  // its CheckWait while it's in line (gateEnter)
+        // … with --wait: its time in line isn't the item's running time (CheckWait).
+        bool waits = false;
+        quint64 wait = 0;    // its CheckWait while it's in line (gateEnter)
+        quint64 ownRun = 0;  // its OwnRun while its checks run
     };
     struct GateTicket {
         QList<GateCall> calls;  // waiting for the permit, or running
@@ -1443,6 +1450,36 @@ private:
     // From the queue's clock: notes the callers still waiting, and ends the
     // waits of those that went.
     void checkWaitsLook();
+    // --- What the timeline says of the checks that run ---
+    // A queue item's worker's own `verify` whose checks run, with a permit or
+    // narrowed without one. In memory only: a run ends with its cortlandd.
+    struct OwnRun {
+        QString root, item, task, worker, sid;  // sid: its pane's session
+        qint64 sinceMs = 0;
+        std::function<bool()> alive;  // unset: until it ends (no --wait)
+    };
+    QHash<quint64, OwnRun> m_ownRuns;
+    quint64 m_ownRunNext = 0;
+    // Its checks start (nothing for a call that isn't a worker's own), and end.
+    void ownRunBegin(GateCall& call, qint64 sinceMs);
+    void ownRunEnd(const GateCall& call);
+    // The windows hear that its words changed.
+    void ownRunSay(const QString& root, const QString& item, const QString& sid);
+    // Whether it still counts: its client and its pane's program are there.
+    bool ownRunLive(const OwnRun& run) const;
+    // The checks of a queue's items now, for TimelineLive. Taken here and
+    // read in the background.
+    struct ChecksNow {
+        QHash<QString, qint64> waits;          // an item's worker's own, in line since
+        QHash<QString, qint64> runs;           // a worker's own (key), running since
+        QHash<QString, QJsonObject> progress;  // a worker's checkout's (key), how far
+        static QString key(const QString& task, const QString& worker) { return task + QLatin1Char('/') + worker; }
+        // After its waitsForSlot and waitsForWindow are set.
+        void fill(queue::TimelineLive& live, const queue::Item& it) const;
+    };
+    ChecksNow checksNow(const QString& root) const;
+    // A queue worker's checks got further: its queue's windows hear of it.
+    void checksProgressed();
     // queue::apply, for an event that can take an item out of running: its
     // waits so far come out of its clock first. The caller saves the item.
     bool queueApply(const QString& root, queue::Item& item, queue::Event event, QString* error = nullptr,

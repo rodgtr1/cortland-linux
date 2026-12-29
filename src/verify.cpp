@@ -1504,6 +1504,17 @@ bool VerifyModel::isRunning(const QString& root) const {
     return r && r->run;
 }
 
+QJsonObject VerifyModel::progress(const QString& root) const {
+    const Root* r = root.isEmpty() ? nullptr : m_roots.value(QDir::cleanPath(root));
+    if (!r || !r->run) return {};
+    int passed = 0, failed = 0;
+    for (const CheckResult& c : r->checks) {
+        if (c.state == State::Passed) ++passed;
+        else if (failedState(c.state)) ++failed;
+    }
+    return {{QStringLiteral("passed"), passed}, {QStringLiteral("failed"), failed}, {QStringLiteral("total"), int(r->checks.size())}};
+}
+
 std::optional<VerifyModel::PaneInfo> VerifyModel::paneInfo(const QString& paneId) const {
     if (paneId.isEmpty() || !m_env.panes) return std::nullopt;
     for (const PaneInfo& p : m_env.panes())

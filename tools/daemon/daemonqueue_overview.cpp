@@ -148,16 +148,13 @@ void DaemonServer::queueOverviewRead(const QString& root) {
     // What only cortlandd knows of its items, as queue_list has it.
     const QStringList checkWaits = gateWaitReasons(root).keys();
     const QStringList windowWaits = m_queues.value(root).windowWaiting.keys();
-    QHash<QString, qint64> ownWaits;
-    for (const CheckWait& w : std::as_const(m_checkWaits))
-        if (w.root == root && (!w.alive || w.alive()) && (!ownWaits.contains(w.item) || w.sinceMs < ownWaits.value(w.item)))
-            ownWaits.insert(w.item, w.sinceMs);
+    const ChecksNow checks = checksNow(root);
     QHash<QString, taskboard::Task> tasks;
     for (auto t = m_tasks.cbegin(); t != m_tasks.cend(); ++t)
         if (!t->queueItem.isEmpty() && queueRootOf(t->leadPane) == root) tasks.insert(t.key(), *t);
     inBackground(
         this,
-        [root, facts = seen.facts, cache = queueIntegrationCache(), checkWaits, windowWaits, ownWaits, tasks]() -> Read {
+        [root, facts = seen.facts, cache = queueIntegrationCache(), checkWaits, windowWaits, checks, tasks]() -> Read {
             Read r;
             r.folder = folderOf(root);
             if (r.folder != Folder::There) return r;
@@ -173,7 +170,7 @@ void DaemonServer::queueOverviewRead(const QString& root) {
                 queue::TimelineLive live;
                 live.waitsForWindow = it.state == queue::State::Checking && windowWaits.contains(it.id);
                 live.waitsForSlot = it.state == queue::State::Checking && checkWaits.contains(it.id) && !live.waitsForWindow;
-                if (it.state == queue::State::Running) live.ownWaitMs = ownWaits.value(it.id);
+                checks.fill(live, it);
                 return queue::timeline(it, queue::timelineRecords(qdir, it, in.items, tasks, false), live, in.nowMs)
                     .value(QStringLiteral("now")).toObject();
             };

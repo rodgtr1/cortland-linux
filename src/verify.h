@@ -750,6 +750,10 @@ public:
     bool stopProofSite(const QString& paneId);
     bool proofSiteRunning(const QString& paneId) const;
 
+    // How far the run going in `root` is: {passed, failed, total}, or {} with
+    // none going. Counts only, never which checks.
+    QJsonObject progress(const QString& root) const;
+
     // For tests.
     bool isRunning(const QString& root) const;
     // How long screenshots and Try it wait for a verify.toml's lookup.

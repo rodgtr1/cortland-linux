@@ -24225,7 +24225,7 @@ private slots:
         const QVariantMap checks{{"checks", QVariantList{QVariantMap{{"name", "build"}, {"state", "passed"}, {"ms", 61000}},
                                                          QVariantMap{{"name", "daemon"}, {"state", "failed"}, {"ms", 5000}}}}};
         const QVariantList steps{
-            step("fold", "2 earlier rounds", 70 * min, {{"steps", QVariantList{step("done", "Worker wrote the code", 50 * min)}}}),
+            step("fold", "2 earlier rounds", 70 * min, {{"steps", QVariantList{step("done", "Worker finished its work", 50 * min)}}}),
             step("done", "Worker fixed it", 18 * min), step("failed", "Checks failed: daemon", 20000, checks),
             step("failed", "Reviewer sent it back", min, back), step("done", "Worker with no time"),
             step("now", "Worker is fixing it", -1, {{"since", since}}), step("next", "Checks"), step("next", "Review")};
@@ -24284,12 +24284,12 @@ private slots:
             QTRY_VERIFY(h.findText("✕ daemon"));
             QVERIFY(h.findText("1m 1s"));
             h.tapVisible(h.find("queueStepText:0"));
-            QTRY_COMPARE(words(1), QString("Worker wrote the code"));
+            QTRY_COMPARE(words(1), QString("Worker finished its work"));
             h.tapVisible(h.find("queueFoldSpecRow"));
             QTRY_VERIFY(h.find("queueSpec")->isVisible());
             // A refresh keeps what's open.
             h.view->setProperty("detail", QVariantMap(detail));
-            QTRY_COMPARE(words(1), QString("Worker wrote the code"));
+            QTRY_COMPARE(words(1), QString("Worker finished its work"));
             QVERIFY(h.find("queueSpec")->isVisible());
         }
 
@@ -24332,7 +24332,7 @@ private slots:
         const auto doing = [&](const char* text, int secs) { return QVariantMap{{"text", text}, {"since", ago(secs)}}; };
         QVariantMap now{{"key", "n"}, {"state", "now"}, {"text", "Worker is fixing it"}, {"since", ago(3600)}, {"worker", true},
                         {"doing", doing("Running tests", 390)}};
-        const QVariantMap done{{"key", "d"}, {"state", "done"}, {"text", "Worker wrote the code"}, {"ms", 50 * 60000.0}, {"tests_ms", 22 * 60000.0}};
+        const QVariantMap done{{"key", "d"}, {"state", "done"}, {"text", "Worker finished its work"}, {"ms", 50 * 60000.0}, {"tests_ms", 22 * 60000.0}};
         QVariantMap item{{"id", "q8"}, {"title", "Make the box"}, {"state", "running"}, {"status", "Fixing"}, {"role", "running"},
                          {"dot", "filled"}, {"where", "Loose item"}};
         FakeQueueModel::s_loose = {item};
