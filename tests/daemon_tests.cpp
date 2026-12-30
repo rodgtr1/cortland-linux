@@ -1519,6 +1519,49 @@ struct MailRig {
                                QStringLiteral("/../../tests/fixtures/fake-agent.py"));
     }
     QString dir(const QString& name) const { return r.q.rig.dir.filePath(name); }
+    static QString hook() {
+        return QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-agent-status"));
+    }
+    // `agent`, as Claude Code with a command running in the background: it
+    // reports through the real hook, and has just ended a turn ("go").
+    QString claude(const QString& name) {
+        const QString python = dir(QStringLiteral("claude"));
+        if (!QFileInfo::exists(python) && !QFile::link(QStringLiteral("/usr/bin/python3"), python)) return {};
+        const QString pane = agent(name, {}, QUuid::createUuid().toString(QUuid::WithoutBraces), python);
+        if (pane.isEmpty()) return {};
+        r.q.rig.write(name + QStringLiteral("/shell"), "");
+        if (!QTest::qWaitFor([&] { return !r.q.rig.read(name + QStringLiteral("/shell-pid")).isEmpty(); }, 5000)) return {};
+        r.q.rig.write(name + QStringLiteral("/hook"), hook().toUtf8());
+        type(pane, "go\r");
+        if (!QTest::qWaitFor([&] { return submitted(name).size() == 1; }, 5000)) return {};
+        QTest::qWait(1700);  // past their typing, and its Stop
+        return pane;
+    }
+    // A report of `claude`'s, as its hook sends it.
+    bool reported(const QString& pane, const QJsonObject& activity) {
+        return r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("agent_status")},
+                            {QStringLiteral("pane_id"), pane},
+                            {QStringLiteral("status"), QStringLiteral("busy")},
+                            {QStringLiteral("protocol_version"), 2},
+                            {QStringLiteral("activity"), activity}})
+            .value(QStringLiteral("ok"))
+            .toBool();
+    }
+    // What pane_message answers: why the message waits, or "".
+    QString waits(const QString& pane, const QString& text) {
+        return r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_message")},
+                            {QStringLiteral("pane_id"), pane},
+                            {QStringLiteral("text"), text}})
+            .value(QStringLiteral("result")).toObject().value(QStringLiteral("why")).toString();
+    }
+    QString state(const QString& pane) {
+        const QJsonArray panes = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}})
+                                     .value(QStringLiteral("result")).toObject().value(QStringLiteral("panes")).toArray();
+        for (const QJsonValue& v : panes)
+            if (v.toObject().value(QStringLiteral("pane_id")).toString() == pane)
+                return v.toObject().value(QStringLiteral("agent_status")).toString();
+        return QStringLiteral("gone");
+    }
     // A pane running the fake agent, its files in <name>/; `before`
     // runs first (as the agent's own tool calls would), `id` its pane id,
     // `python` what runs it (a link named for an agent).
@@ -19320,6 +19363,318 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("done"), 5000);
         // The shell was there all along.
         QCOMPARE(::kill(pid_t(n.m.r.q.rig.read(QStringLiteral("a/shell-pid")).toInt()), 0), 0);
+    }
+
+    // Claude at its prompt while a command runs in the background: a message,
+    // a lead's question and a lead's answer are each typed and confirmed,
+    // once, and it counts as working all along.
+    void agentMailReachesAPromptWithABackgroundShell() {
+        if (!QFileInfo(MailRig::hook()).isExecutable()) QSKIP("the agent helpers aren't built in build/tools");
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), id = QStringLiteral("qwtba"), two = QStringLiteral("qwtbb");
+        const QString pane = m.claude(a);
+        QVERIFY(!pane.isEmpty());
+        QCOMPARE(m.state(pane), QStringLiteral("working"));
+        QStringList states;
+        connect(&m.r.q.win, &DaemonControlClient::stateEvent, this, [&](const QJsonObject& e) {
+            if (e.value(QStringLiteral("kind")).toString() == QLatin1String("agent_state") &&
+                e.value(QStringLiteral("paneId")).toString() == pane)
+                states << e.value(QStringLiteral("agentState")).toObject().value(QStringLiteral("state")).toString();
+        });
+
+        QCOMPARE(m.waits(pane, QStringLiteral("a message")), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 2, 8000);
+        QVERIFY(m.submitted(a)[1].endsWith(QStringLiteral("a message</cortland>")));
+        m.ask(pane, id, QStringLiteral("which one?"));
+        QTRY_VERIFY_WITH_TIMEOUT(!m.r.item(id)->leadDelivered.isEmpty(), 8000);
+        m.item(two);
+        m.answer(pane, two, QStringLiteral("that one"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 4, 8000);
+        QTest::qWait(2000);  // past the wait for a turn: confirmed, or it'd say so by now
+        QVERIFY(m.r.item(id)->unsent.isEmpty() && m.r.item(id)->leadNote.isEmpty());
+        QVERIFY2(m.r.item(two)->unsent.isEmpty(), qPrintable(m.r.item(two)->unsentNote));
+        // Confirmed: its box holds nothing, so one more goes.
+        QCOMPARE(m.waits(pane, QStringLiteral("the last")), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 5, 8000);
+        for (const char* text : {"a message", "which one?", "that one", "the last"}) QCOMPARE(m.raw(a).count(text), 1);
+        QCOMPARE(m.raw(a).count('\r'), 5);
+        QVERIFY2(states.isEmpty(), qPrintable(states.join(u' ')));
+        QCOMPARE(m.state(pane), QStringLiteral("working"));
+        // The command runs on.
+        QCOMPARE(::kill(pid_t(m.r.q.rig.read(QStringLiteral("a/shell-pid")).toInt()), 0), 0);
+    }
+
+    // It still waits: in a turn that began after such a Stop (a prompt, a
+    // tool, one with nothing to say about itself), behind the person's text,
+    // at a permission prompt, and for agy. Then it goes.
+    void agentMailHeldWithABackgroundShell_data() {
+        QTest::addColumn<QString>("how");
+        for (const char* how : {"a turn", "a tool", "a bare report", "a draft", "a permission prompt", "agy"})
+            QTest::newRow(how) << QString::fromLatin1(how);
+    }
+    void agentMailHeldWithABackgroundShell() {
+        QFETCH(QString, how);
+        if (!QFileInfo(MailRig::hook()).isExecutable()) QSKIP("the agent helpers aren't built in build/tools");
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a");
+        const QString pane = m.claude(a);
+        QVERIFY(!pane.isEmpty());
+        const QJsonObject wait{{QStringLiteral("event"), QStringLiteral("wait")}};
+        QJsonObject atPrompt = wait;
+        atPrompt[QStringLiteral("at_prompt")] = true;
+        QString why = QStringLiteral("it is busy: the message goes once it finishes its turn");
+        if (how == QLatin1String("a turn")) {
+            QVERIFY(m.reported(pane, {{QStringLiteral("event"), QStringLiteral("turn")}}));
+        } else if (how == QLatin1String("a tool")) {
+            QVERIFY(m.reported(pane, {{QStringLiteral("event"), QStringLiteral("start")}, {QStringLiteral("kind"), QStringLiteral("read")}}));
+        } else if (how == QLatin1String("a bare report")) {
+            QVERIFY(m.status(pane, QStringLiteral("busy")));
+        } else if (how == QLatin1String("agy")) {
+            // As its hook sends it: the same, but for at_prompt.
+            QVERIFY(m.reported(pane, wait));
+        } else if (how == QLatin1String("a draft")) {
+            m.type(pane, "mine");
+            QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QStringLiteral("mine"), 5000);
+            why = QStringLiteral("its input box may hold text nobody sent");
+        } else {
+            m.mode(a, "menu");
+            QTRY_COMPARE_WITH_TIMEOUT(m.state(pane), QStringLiteral("ready"), 5000);
+            why = QStringLiteral("it waits at a prompt only you can answer");
+        }
+        QCOMPARE(m.waits(pane, QStringLiteral("held")), why);
+        QTest::qWait(2500);
+        QVERIFY2(!m.raw(a).contains("held"), m.raw(a).constData());
+        if (how == QLatin1String("a draft")) {
+            m.type(pane, "\x03");  // clears the box: it's at its prompt
+        } else {
+            if (how == QLatin1String("a permission prompt")) {
+                m.type(pane, "1");
+                QTRY_COMPARE_WITH_TIMEOUT(m.state(pane), QStringLiteral("working"), 5000);
+                QTest::qWait(2000);
+                QVERIFY(!m.raw(a).contains("held"));
+                m.mode(a, "");
+            }
+            QVERIFY(m.reported(pane, atPrompt));
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 2, 8000);
+        QVERIFY(m.submitted(a)[1].endsWith(QStringLiteral("held</cortland>")) && m.submitted(a)[1].startsWith(QStringLiteral("<cortland")));
+        QCOMPARE(m.raw(a).count("held"), 1);
+    }
+
+    // agy's Stop with work in the background, through the real hook: no
+    // at_prompt, so its mail waits.
+    void agentMailWaitsForAgyInTheBackground() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QVERIFY(n.outer());
+        QTest::qWait(1700);
+        QCOMPARE(n.tool("status done '{\"hookEventName\":\"Stop\",\"terminationReason\":\"DONE\",\"fullyIdle\":false}'"),
+                 QByteArray("[done 0]\n"));
+        QVERIFY(n.m.waits(n.pane, QStringLiteral("held")).contains(QStringLiteral("busy")));
+        QTest::qWait(1500);
+        QVERIFY(!n.m.raw(QStringLiteral("a")).contains("held"));
+    }
+
+    // Claude wakes by itself between the paste and Enter: no Enter. A message
+    // goes unconfirmed; a question stays the lead's, and gets its Enter when
+    // Claude is back at its prompt, with the command still running or not.
+    void agentMailWakesBeforeEnter_data() {
+        QTest::addColumn<bool>("question");
+        QTest::newRow("message") << false;
+        QTest::newRow("question") << true;
+    }
+    void agentMailWakesBeforeEnter() {
+        QFETCH(bool, question);
+        if (!QFileInfo(MailRig::hook()).isExecutable()) QSKIP("the agent helpers aren't built in build/tools");
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), id = QStringLiteral("qwtbc");
+        const QString pane = m.claude(a);
+        QVERIFY(!pane.isEmpty());
+        m.mode(a, "slow-echo 1");
+        if (question) {
+            m.ask(pane, id, QStringLiteral("which one?"));
+        } else {
+            m.item(id);
+            m.answer(pane, id, QStringLiteral("which one?"));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(m.raw(a).contains("which one?</cortland>"), 5000);
+        QVERIFY(m.reported(pane, {{QStringLiteral("event"), QStringLiteral("turn")}, {QStringLiteral("wake"), true}}));
+        QTest::qWait(3000);
+        QCOMPARE(m.raw(a).count('\r'), 1);  // "go"'s
+        m.mode(a, "");
+        if (!question) QCOMPARE(m.r.item(id)->unsent, QStringLiteral("answer"));
+        else QVERIFY(m.r.item(id)->unsent.isEmpty() && !m.r.item(id)->leadAsked.isEmpty());
+        QVERIFY(m.reported(pane, {{QStringLiteral("event"), QStringLiteral("wait")}, {QStringLiteral("at_prompt"), true}}));
+        if (question) {
+            QTRY_VERIFY_WITH_TIMEOUT(!m.r.item(id)->leadDelivered.isEmpty(), 8000);
+            QCOMPARE(m.submitted(a).size(), 2);
+        } else {
+            QTest::qWait(2000);
+            QCOMPARE(m.submitted(a).size(), 1);
+        }
+        QCOMPARE(m.raw(a).count("which one?"), 1);
+    }
+
+    // A question whose text the person cleared while Claude was awake again:
+    // back at its prompt, it's theirs, and never typed a second time.
+    void agentMailClearedWhileAwakeIsNotRetyped() {
+        if (!QFileInfo(MailRig::hook()).isExecutable()) QSKIP("the agent helpers aren't built in build/tools");
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), id = QStringLiteral("qwtbd");
+        const QString pane = m.claude(a);
+        QVERIFY(!pane.isEmpty());
+        m.mode(a, "slow-echo 1");
+        m.ask(pane, id, QStringLiteral("which one?"));
+        QTRY_VERIFY_WITH_TIMEOUT(m.raw(a).contains("which one?</cortland>"), 5000);
+        QVERIFY(m.reported(pane, {{QStringLiteral("event"), QStringLiteral("turn")}, {QStringLiteral("wake"), true}}));
+        QTest::qWait(500);
+        m.type(pane, "\r");  // they send it themselves
+        QTest::qWait(300);
+        QVERIFY(m.reported(pane, {{QStringLiteral("event"), QStringLiteral("wait")}, {QStringLiteral("at_prompt"), true}}));
+        QTRY_VERIFY_WITH_TIMEOUT(m.r.item(id)->leadAsked.isEmpty(), 8000);
+        QTest::qWait(2000);
+        QCOMPARE(m.raw(a).count("which one?"), 1);
+    }
+
+    // An Enter that's ignored is unconfirmed, though the state is working,
+    // and Claude waking by itself then doesn't confirm it. It's never pressed
+    // again, and the next message waits for that text.
+    void agentMailIgnoredEnterWithABackgroundShell_data() {
+        QTest::addColumn<bool>("wakes");
+        QTest::newRow("stays") << false;
+        QTest::newRow("wakes") << true;
+    }
+    void agentMailIgnoredEnterWithABackgroundShell() {
+        QFETCH(bool, wakes);
+        if (!QFileInfo(MailRig::hook()).isExecutable()) QSKIP("the agent helpers aren't built in build/tools");
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), id = QStringLiteral("qwtbe");
+        const QString pane = m.claude(a);
+        QVERIFY(!pane.isEmpty());
+        m.mode(a, "ignore-enter");
+        m.item(id);
+        m.answer(pane, id, QStringLiteral("one"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.raw(a).count('\r'), 2, 5000);
+        if (wakes) {
+            QVERIFY(m.reported(pane, {{QStringLiteral("event"), QStringLiteral("turn")}, {QStringLiteral("wake"), true}}));
+            QVERIFY(m.reported(pane, {{QStringLiteral("event"), QStringLiteral("wait")}, {QStringLiteral("at_prompt"), true}}));
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(m.r.item(id)->unsent, QStringLiteral("answer"), 5000);
+        QCOMPARE(queue::unsentStage(m.r.item(id)->unsentNote), QStringLiteral("unconfirmed"));
+        QVERIFY(m.waits(pane, QStringLiteral("two")).contains(QStringLiteral("input box")));
+        QTest::qWait(2500);
+        QCOMPARE(m.raw(a).count('\r'), 2);
+        QVERIFY(!m.raw(a).contains("two"));
+        QCOMPARE(m.raw(a).count("one</cortland>"), 1);
+    }
+
+    // A question behind such a leftover has it sent first (Clearing): the
+    // turn that takes it is told from the report, not from the state. An
+    // Enter ignored again isn't taken for one.
+    void agentMailLeftoverWithABackgroundShell_data() {
+        QTest::addColumn<bool>("again");
+        QTest::newRow("taken") << false;
+        QTest::newRow("ignored again") << true;
+    }
+    void agentMailLeftoverWithABackgroundShell() {
+        QFETCH(bool, again);
+        if (!QFileInfo(MailRig::hook()).isExecutable()) QSKIP("the agent helpers aren't built in build/tools");
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), one = QStringLiteral("qwtbf"), two = QStringLiteral("qwtbg");
+        const QString pane = m.claude(a);
+        QVERIFY(!pane.isEmpty());
+        m.mode(a, "ignore-enter");
+        m.ask(pane, one, QStringLiteral("earlier"));
+        QTRY_COMPARE_WITH_TIMEOUT(m.r.item(one)->unsent, QStringLiteral("question"), 8000);
+        if (!again) m.mode(a, "");
+        m.ask(pane, two, QStringLiteral("later"));
+        if (again) {
+            QTRY_VERIFY2_WITH_TIMEOUT(m.r.item(two)->leadNote.startsWith(QStringLiteral("Not sent to the lead")),
+                                      qPrintable(m.r.item(two)->leadNote), 10000);
+            QCOMPARE(m.raw(a).count('\r'), 3);
+            QVERIFY(!m.raw(a).contains("later"));
+            QCOMPARE(m.r.item(one)->unsent, QStringLiteral("question"));
+            return;
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!m.r.item(two)->leadDelivered.isEmpty(), 10000);
+        const QStringList got = m.submitted(a);
+        QCOMPARE(got.size(), 3);
+        QVERIFY(got[1].contains(QStringLiteral("earlier")) && !got[1].contains(QStringLiteral("later")));
+        QVERIFY(got[2].endsWith(QStringLiteral("later</cortland>")));
+        QTRY_VERIFY_WITH_TIMEOUT(m.r.item(one)->unsent.isEmpty(), 5000);
+    }
+
+    // A new cortlandd takes over. That Claude is at its prompt goes along, and
+    // no window hears of it: a message that waits there for the person's text
+    // goes once that is cleared. One being typed is unconfirmed, and never
+    // typed again. In a turn, it still waits.
+    void agentMailTakeoverWithABackgroundShell_data() {
+        QTest::addColumn<QString>("how");
+        for (const char* how : {"waits", "being typed", "in a turn"}) QTest::newRow(how) << QString::fromLatin1(how);
+    }
+    void agentMailTakeoverWithABackgroundShell() {
+        QFETCH(QString, how);
+        if (!QFileInfo(MailRig::hook()).isExecutable()) QSKIP("the agent helpers aren't built in build/tools");
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), id = QStringLiteral("qwtbh");
+        const QString pane = m.claude(a);
+        QVERIFY(!pane.isEmpty());
+        m.item(id);
+        const bool waits = how == QLatin1String("waits"), typing = how == QLatin1String("being typed");
+        if (waits) {
+            m.type(pane, "mine");
+            QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QStringLiteral("mine"), 5000);
+        } else if (typing) {
+            m.mode(a, "slow-echo 2");
+        } else {
+            QVERIFY(m.reported(pane, {{QStringLiteral("event"), QStringLiteral("turn")}}));
+        }
+        m.answer(pane, id, QStringLiteral("the answer"));
+        if (typing) QTRY_VERIFY_WITH_TIMEOUT(m.raw(a).contains("the answer</cortland>"), 5000);
+        DaemonControlClient other;
+        other.setMultiAttach(true);
+        QVERIFY(other.attach(m.r.q.rig.sock, m.r.q.rig.ctrl, false, 3000));
+        QVERIFY(!QJsonDocument(other.snapshot()).toJson(QJsonDocument::Compact).contains("waitsAtPrompt"));
+        other.detach();
+        m.r.q.rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        QVERIFY(takeOver(m.r.q.rig));
+        QCOMPARE(m.state(pane), QStringLiteral("working"));
+        if (typing) {
+            QTRY_COMPARE_WITH_TIMEOUT(m.r.item(id)->unsent, QStringLiteral("answer"), 8000);
+            QTest::qWait(3000);
+            QCOMPARE(m.raw(a).count("the answer"), 1);
+            QCOMPARE(m.raw(a).count('\r'), 1);
+            QVERIFY(m.waits(pane, QStringLiteral("two")).contains(QStringLiteral("input box")));
+            return;
+        }
+        QTest::qWait(2000);
+        QVERIFY(!m.raw(a).contains("the answer"));
+        if (waits) {
+            QVERIFY(m.r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_send_key")},
+                                   {QStringLiteral("pane_id"), pane},
+                                   {QStringLiteral("key"), QStringLiteral("ctrl-c")}}).value(QStringLiteral("ok")).toBool());
+        } else {
+            QVERIFY(m.reported(pane, {{QStringLiteral("event"), QStringLiteral("wait")}, {QStringLiteral("at_prompt"), true}}));
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 2, 8000);
+        QVERIFY(m.submitted(a)[1].startsWith(QStringLiteral("<cortland")));
+        QCOMPARE(m.raw(a).count("the answer"), 1);
     }
 
     // "Prove it", typed to an agent the person talks to: its prompt hook

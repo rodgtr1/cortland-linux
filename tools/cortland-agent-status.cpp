@@ -177,6 +177,7 @@ int runStatus(const QString& arg) {
     // subagent) the turn isn't over; agy resumes and stops again once that
     // work ends. A stop on an error or a limit needs the person, not a
     // "finished" notification.
+    bool atPrompt = false;
     if (status == "done" && payload.contains("terminationReason")) {
         const QString reason = payload.value("terminationReason").toString();
         if (payload.value("fullyIdle") == false) status = "busy";
@@ -184,6 +185,9 @@ int runStatus(const QString& arg) {
     } else if (status == "done" && payload.contains("transcript_path") &&
                payload.value("hook_event_name").toString() != "StopFailure" && claudeHasBackgroundShell()) {
         status = "busy";
+        // It sits at its prompt meanwhile, so a message can be typed there.
+        // (Whether agy, above, would take one isn't known.)
+        atPrompt = !payload.contains("agent_id");
     }
     // Claude Code's idle reminder ("waiting for your input") is a
     // Notification hook too, but it isn't a new question.
@@ -194,8 +198,9 @@ int runStatus(const QString& arg) {
         // answer, not the person's.
         if (qEnvironmentVariable("CORTLAND_ACTIVE_APPROVAL_REVIEWER") == "auto_review") status = "gated";
     }
-    const QJsonObject activity =
+    QJsonObject activity =
         status == "busy" ? agentactivity::fromPayload(payload, true, qEnvironmentVariable("HOME")) : QJsonObject();
+    if (atPrompt) activity["at_prompt"] = true;
     const bool told = reportOverTty(status);
     if (!told || !activity.isEmpty()) reportOverSocket(status, activity, told);
     if (status == "busy") noteProofAsk(payload);

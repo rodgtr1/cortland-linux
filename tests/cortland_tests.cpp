@@ -2415,8 +2415,18 @@ private slots:
         g.msSinceInput = 300;
         QVERIFY(agentmail::mailHold(g).why.contains("busy"));
         QVERIFY(!agentmail::mailHold(g).human);
+        // Working only on a background command: at its prompt, so mail goes,
+        // and the rest holds it as at any prompt.
+        g.waitsAtPrompt = true;
+        QVERIFY(agentmail::mailHold(g).human);
+        QVERIFY(agentmail::mailHold(g).why.contains("input box"));
         g.draft = false;
+        QVERIFY(agentmail::mailHold(g).why.contains("typing"));
         g.msSinceInput = 5000;
+        QVERIFY(agentmail::mailHold(g).why.isEmpty());
+        g.promptOnScreen = true;
+        QVERIFY(agentmail::mailHold(g).human);
+        g.promptOnScreen = g.waitsAtPrompt = false;
         // Ready from a hook with nothing on screen: an idle notice, at its prompt.
         g.state = "ready";
         QVERIFY(agentmail::mailHold(g).why.isEmpty());

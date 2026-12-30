@@ -185,6 +185,16 @@ struct DaemonSession {
     QJsonObject progressPushed;  // its checks' progress, likewise (checksProgressed)
     // An agent's status report, from its hooks.
     void agentToken(const QString& token);
+    // What came with one, or alone when its terminal had the status: what the
+    // agent is doing (docs/protocol.md, 7.6).
+    void agentActivity(const QJsonObject& activity);
+    // Counts its agent's reports: the state can stay the same over one.
+    quint64 reports = 0;
+    // The last of them: Claude Code's turn is over, and only a background
+    // command still runs. It counts as working, but it's at its prompt, where
+    // mail may be typed. Any later report or change of state ends it.
+    bool waitsAtPrompt = false;
+    void leavePrompt();  // a report came: it isn't known to wait there any more
     // bwrap's arguments, to run a sandboxed session's checks in its sandbox.
     QStringList sandboxArgs;
     qint64 createdAtMs = 0;
@@ -575,6 +585,9 @@ private:
     void deliverMail(const QString& paneId, const QString& envelope, const MailTag& tag = {},
                      const QJsonObject& event = {});
     void flushOutbox(const QString& paneId);
+    // An agent's report that a prompt was submitted: what confirms mail typed
+    // while it counted as working already (OutMail::whileWaiting).
+    void mailTurnBegan(const DaemonSession* s, const QJsonObject& activity);
     struct OutMail;
     // The pane as its outbox (not empty) finds it now; `own`: all its input box
     // holds is Cortland's earlier mail, which Enter may send.
@@ -1739,6 +1752,10 @@ private:
         QString held;           // why it waits
         bool heldReported = false;
         bool started = false;   // the agent started its turn after Enter
+        // Typed, or Enter pressed, while waitsAtPrompt: the state is working
+        // before and after, so the agent's reports say what changed.
+        bool whileWaiting = false;
+        quint64 reportsAt = 0;  // DaemonSession::reports then
         QJsonObject event;      // a worker's news: the lead's next wait takes it instead, until it's typed
     };
     QHash<QString, QList<OutMail>> m_outbox;

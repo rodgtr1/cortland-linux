@@ -26,10 +26,16 @@
 # Bash tool does (its command line names a shell snapshot); <out>/shell-pid
 # then holds its pid.
 #
+# Once <out>/hook exists, holding the path of cortland-agent-status, it reports
+# through that instead of OSC 666, as Claude Code's hooks do: with no terminal,
+# and a payload that names the event. With the shell above, its turns then end
+# with a command still running.
+#
 # Ctrl-C also comes as the kitty keyboard protocol sends it (CSI 99;5u), and
 # the terminal's own replies and reports (OSC, DCS, CSI) are never text.
 #
 #   fake-agent.py <out>
+import json
 import os
 import re
 import select
@@ -54,7 +60,20 @@ def mode():
         return ""
 
 
+EVENTS = {"busy": "UserPromptSubmit", "done": "Stop", "ready": "PermissionRequest"}
+
+
 def state(token):
+    try:
+        with open(path("hook")) as f:
+            hook = f.read().strip()
+    except OSError:
+        hook = ""
+    if hook:
+        payload = {"hook_event_name": EVENTS[token], "transcript_path": "/none"}
+        subprocess.run([hook, token], input=json.dumps(payload).encode(), stdout=subprocess.DEVNULL,
+                       start_new_session=True)
+        return
     sys.stdout.write("\033]666;vte.ext.cortland.agent=%s\033\\" % token)
     sys.stdout.flush()
 
