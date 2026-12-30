@@ -522,6 +522,7 @@ struct MainWindowRig {
             qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
             qmlRegisterType<FakeQueueModel>("Cortland", 1, 0, "QueueModel");
             qmlRegisterType<QueueOverview>("Cortland", 1, 0, "QueueOverview");
+            qmlRegisterType<QueueFolds>("Cortland", 1, 0, "QueueFolds");
             qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
             qmlRegisterType<EditorDocument>("Cortland", 1, 0, "EditorDocument");
             qmlRegisterType<LineGutter>("Cortland", 1, 0, "LineGutter");
@@ -992,6 +993,7 @@ struct QueueHarness {
         static const bool registered = [] {
             qmlRegisterType<FakeQueueModel>("Cortland", 1, 0, "QueueModel");
             qmlRegisterType<QueueOverview>("Cortland", 1, 0, "QueueOverview");
+            qmlRegisterType<QueueFolds>("Cortland", 1, 0, "QueueFolds");
             qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
             return true;
         }();

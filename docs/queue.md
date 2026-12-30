@@ -179,7 +179,7 @@ needs from you, and its PR as last known.
 Full width, the queue is one page for every repository with open work. The
 sidebar shows the focused pane's.
 
-    Queue                                      4 running · 3 need you
+    Queue                           4 running · 3 need you   Fold all
 
     NEEDS YOU
     [orchard-api · Review ]  [orchard-api · Blocked]  [cortland · PR #37   ]
@@ -200,6 +200,9 @@ sidebar shows the focused pane's.
 - **A section for each repository:** its runner and + Add, what stops things
   there (paused, no checks, files that couldn't be read), its tracks and its
   loose items. Dragging reorders within one repository.
+- **Folding:** a click on a repository's name, or its chevron, folds it to
+  compact rows (below). **Fold all**, with two or more repositories, folds
+  every one, and is **Open all** once all are.
 - **The order:** the repository the page was opened for, even with nothing
   open, then the others with open work by name. Work starting or ending
   doesn't reorder them. Two with the same folder name are told apart
@@ -226,6 +229,44 @@ sidebar shows the focused pane's.
 - **The rail's badge** counts every repository, whichever the sidebar shows.
 - **A remote window** has one repository on the page and no line in the
   sidebar: the other queues are this machine's.
+
+#### A folded repository
+
+    > cortland   2 running            Work    Checks   Review   Accept    PR
+      Queue drawer timeline            ●───────◉────────○────────○────────○
+      Running the checks · 4m
+      Sign-in message                  ◉───────○────────○────────○────────○
+      Fixing what the reviewer found · round 3
+      Search sort   2 of 3             ●───────●────────●────────◉────────○
+      Waiting for your review · checks pass
+      1 draft
+
+- **It hides nothing that needs you:** the cards at the top stay, as does what
+  stops its runner. Its runner button, + Add and the no-checks note are away
+  with its tracks.
+- **A row** is a loose item, a stack with the phase it's at (the first that
+  waits for you, else the first open), or accepted work that has a card. Its
+  status is its station's; a card's is the card's ("Ready for PR", "PR #37
+  open"). Its fixes are one line, as in the sidebar. A click opens the drawer.
+- **The steps** come from the item's state (`queue::workStep`), not its words.
+  Those done are filled; the one it's at has the item's own dot:
+
+  | Step | The item is |
+  |---|---|
+  | none | a draft, ready, or waiting |
+  | Work | running (sent back too), blocked, stale, or in review because its run was cut short: at its time limit, or its worker left without a report |
+  | Checks | checking |
+  | Review | with the reviewer agent, or its verdict is with the lead |
+  | Accept | waiting for your decision |
+  | PR | accepted, with a PR or without |
+
+- **Drafts** are one line: how many loose items and stacks have nothing but
+  drafts. A stack that has started has a row, also when its next phase is a
+  draft.
+- **Open is the default.** Which are folded is kept by repository in
+  `$XDG_STATE_HOME/cortland/queue-folded.json`, beside the window's session, so
+  it's there whether or not tabs are restored.
+- **Narrow,** the steps are under each row's title and status.
 
 ## "Add it to my queue"
 

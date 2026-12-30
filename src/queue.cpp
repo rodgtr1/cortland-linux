@@ -824,6 +824,28 @@ bool RunnerStore::setStarted(const QString& root, const QString& daemon, bool on
 
 RootStore::RootStore(const QString& path) : m_path(path.isEmpty() ? defaultPath() : path) {}
 
+FoldStore::FoldStore(const QString& path) : m_path(path.isEmpty() ? defaultPath() : path) {}
+
+QString FoldStore::defaultPath() { return statePath(QStringLiteral("queue-folded.json")); }
+
+QStringList FoldStore::folded() const {
+    QStringList out;
+    for (const QJsonValue& v : loadState(m_path).value(QStringLiteral("folded")).toArray())
+        if (const QString root = v.toString(); !root.isEmpty() && !out.contains(root)) out << root;
+    return out;
+}
+
+bool FoldStore::set(const QStringList& roots, bool on, QString* error) {
+    const QStringList before = folded();
+    QStringList now = before;
+    for (const QString& root : roots) {
+        if (!on) now.removeAll(root);
+        else if (!root.isEmpty() && !now.contains(root)) now << root;
+    }
+    if (now == before) return true;
+    return saveState(m_path, {{QStringLiteral("folded"), QJsonArray::fromStringList(now)}}, error);
+}
+
 QString RootStore::defaultPath() { return statePath(QStringLiteral("queue-roots.json")); }
 
 QHash<QString, QJsonObject> RootStore::load(const QString& daemon, const RunnerStore& runners) const {
@@ -4279,6 +4301,99 @@ int needsYou(const QJsonObject& counts, qsizetype proposals) {
     int n = int(proposals);
     for (const char* k : {"review", "blocked", "stale", "stack_ready"}) n += counts.value(QLatin1String(k)).toInt();
     return n;
+}
+
+WorkStep workStep(const QJsonObject& item) {
+    auto str = [&](const char* k) { return item.value(QLatin1String(k)).toString(); };
+    const auto state = stateFromName(str("state"));
+    if (!state) return WorkStep::None;
+    switch (*state) {
+    case State::Draft:
+    case State::Ready:
+    case State::Dropped: return WorkStep::None;
+    case State::Running:
+    case State::Blocked:
+    case State::Stale: return WorkStep::Work;
+    case State::Checking: return WorkStep::Checks;
+    case State::Done: return WorkStep::Pr;
+    case State::Review: break;
+    }
+    if (str("agent_review") == QLatin1String("reviewing") || !str("lead_asked").isEmpty()) return WorkStep::Review;
+    if (!str("timed_out").isEmpty()) return WorkStep::Work;
+    // Its worker went without a report: nothing was checked, and the reason
+    // isn't the checks' ("checks failed", "checks couldn't run: …").
+    const QString checks = str("checks"), reason = str("reason");
+    const bool checked = checks == QLatin1String("pass") || checks == QLatin1String("none");
+    if (!checked && !reason.isEmpty() && !reason.startsWith(QLatin1String("checks"))) return WorkStep::Work;
+    return WorkStep::Accept;
+}
+
+QJsonObject foldedRows(const QJsonObject& view) {
+    auto str = [](const QJsonObject& o, const char* k) { return o.value(QLatin1String(k)).toString(); };
+    // Every item of a piece, its fixes included.
+    auto onlyDrafts = [&](const QJsonArray& stations) {
+        auto draft = [&](const QJsonValue& v) { return str(v.toObject(), "state") == QLatin1String("draft"); };
+        for (const QJsonValue& s : stations) {
+            const QJsonArray fixes = s.toObject().value(QStringLiteral("fixes")).toArray();
+            if (!draft(s) || !std::all_of(fixes.begin(), fixes.end(), draft)) return false;
+        }
+        return true;
+    };
+    auto now = [&](const QJsonArray& stations) {
+        for (const QJsonValue& s : stations)
+            if (const QString r = str(s.toObject(), "role");
+                r == QLatin1String("review") || r == QLatin1String("blocked") || r == QLatin1String("stale"))
+                return s.toObject();
+        for (const QJsonValue& s : stations)
+            if (str(s.toObject(), "role") != QLatin1String("done")) return s.toObject();
+        return stations.last().toObject();
+    };
+    QJsonArray rows;
+    int drafts = 0;
+    QSet<QString> shown;
+    auto add = [&](QJsonObject row, const QJsonArray& stations) {
+        shown.insert(str(row, "id"));
+        if (onlyDrafts(stations)) {
+            ++drafts;
+            return;
+        }
+        const QJsonObject item = now(stations);
+        if (row.contains(QStringLiteral("stack")) && item.contains(QStringLiteral("number")))
+            row[QStringLiteral("phase")] = item.value(QStringLiteral("number"));
+        for (const char* k : {"role", "dot", "status"}) row[QLatin1String(k)] = item.value(QLatin1String(k));
+        row[QStringLiteral("step")] = int(workStep(item));
+        row[QStringLiteral("item")] = item;
+        row[QStringLiteral("stations")] = stations;
+        rows << row;
+    };
+    for (const QJsonValue& v : view.value(QStringLiteral("tracks")).toArray()) {
+        const QJsonObject t = v.toObject();
+        const QJsonArray stations = t.value(QStringLiteral("stations")).toArray();
+        if (stations.isEmpty()) continue;
+        add({{QStringLiteral("id"), str(t, "stack")}, {QStringLiteral("stack"), str(t, "stack")},
+             {QStringLiteral("title"), str(t, "title")}, {QStringLiteral("total"), t.value(QStringLiteral("total"))}},
+            stations);
+    }
+    for (const QJsonValue& v : view.value(QStringLiteral("loose")).toArray()) {
+        const QJsonObject o = v.toObject();
+        add({{QStringLiteral("id"), str(o, "id")}, {QStringLiteral("title"), str(o, "title")}}, {o});
+    }
+    // Accepted, with nothing open under it: only its card has it.
+    for (const QJsonValue& v : view.value(QStringLiteral("needs")).toArray()) {
+        const QJsonObject card = v.toObject();
+        const QString id = str(card, "id");
+        if (str(card, "role") != QLatin1String("stack_ready") || shown.contains(id)) continue;
+        // An open PR with everything accepted waits for nobody here.
+        const bool onPr = str(card.value(QStringLiteral("next")).toObject(), "status") == QLatin1String("published");
+        rows << QJsonObject{{QStringLiteral("id"), id},
+                            {QStringLiteral("title"), str(card, "title")},
+                            {QStringLiteral("accepted"), true},
+                            {QStringLiteral("step"), int(WorkStep::Pr)},
+                            {QStringLiteral("role"), onPr ? QStringLiteral("done") : QStringLiteral("stack_ready")},
+                            {QStringLiteral("dot"), onPr ? QStringLiteral("filled") : QStringLiteral("halo")},
+                            {QStringLiteral("status"), str(card, "kind")}};
+    }
+    return {{QStringLiteral("rows"), rows}, {QStringLiteral("drafts"), drafts}};
 }
 
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs, const QString& defaultWorker,

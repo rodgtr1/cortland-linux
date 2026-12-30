@@ -113,6 +113,12 @@ FocusScope {
     onDirectoryChanged: Qt.callLater(sync)
     Component.onCompleted: sync()
 
+    // --- folded to compact rows -----------------------------------------------------------------------
+    // By repository, kept over a restart. One not known yet is open.
+    QueueFolds { id: folds }
+    readonly property var foldable: views.filter(v => v.listed)
+    readonly property bool allFolded: foldable.length > 0 && foldable.every(v => v.folded)
+
     // One drawer or review box at a time.
     function only(v) { for (const x of views) if (x !== v && (x.selected || x.opening)) x.closeDrawer() }
     // An item (or a stack, or accepted work) of any repository, by its root.
@@ -252,9 +258,11 @@ FocusScope {
                 }
                 Text {
                     objectName: "queueTotals"
-                    anchors.right: parent.right
+                    anchors.right: foldAll.visible ? foldAll.left : parent.right
+                    anchors.rightMargin: foldAll.visible ? page.px(18) : 0
                     anchors.baseline: title.baseline
-                    width: Math.min(implicitWidth, parent.width - title.width - page.px(14))
+                    width: Math.min(implicitWidth, Math.max(0, parent.width - title.width - page.px(14)
+                                                               - (foldAll.visible ? foldAll.width + page.px(18) : 0)))
                     elide: Text.ElideRight
                     text: {
                         const parts = [], runs = page.counts.running || 0
@@ -264,6 +272,34 @@ FocusScope {
                     }
                     color: page.cSub
                     font.pixelSize: page.px(13)
+                }
+                Item {
+                    id: foldAll
+                    objectName: "queueFoldAll"
+                    visible: page.foldable.length > 1
+                    anchors.right: parent.right
+                    width: foldAllText.implicitWidth
+                    height: parent.height
+                    function toggle() { folds.set(page.foldable.map(v => v.at), !page.allFolded) }
+                    Accessible.role: Accessible.Button
+                    Accessible.name: foldAllText.text
+                    Accessible.onPressAction: toggle()
+                    Text {
+                        id: foldAllText
+                        objectName: "queueFoldAllText"
+                        y: title.baselineOffset - baselineOffset
+                        text: page.allFolded ? qsTr("Open all") : qsTr("Fold all")
+                        color: foldAllHover.hovered ? page.cText : page.cSub
+                        font.pixelSize: page.px(13)
+                        font.underline: foldAllHover.hovered
+                        Accessible.ignored: true
+                    }
+                    HoverHandler { id: foldAllHover; cursorShape: Qt.PointingHandCursor }
+                    TapHandler {  // as QueueView's Tap
+                        gesturePolicy: TapHandler.ReleaseWithinBounds
+                        onPressedChanged: page.press(pressed)
+                        onTapped: foldAll.toggle()
+                    }
                 }
             }
 
@@ -325,7 +361,7 @@ FocusScope {
 
             Column {
                 width: parent.width
-                spacing: page.px(page.narrow ? 24 : 32)
+                spacing: page.px(page.narrow || page.allFolded ? 24 : 32)
                 Repeater {
                     id: repeater
                     model: ListModel { id: parts }
@@ -340,8 +376,11 @@ FocusScope {
                         height: implicitHeight
                         // Opened outside of a repository: that's said only when there's
                         // nothing else.
-                        visible: (dir.length > 0 && !model.noRepository) || page.views.length < 2
+                        readonly property bool listed: (dir.length > 0 && !model.noRepository) || page.views.length < 2
+                        visible: listed
                         part: true
+                        folded: folds.folded.indexOf(at) >= 0
+                        onFoldToggled: folds.set([at], !folded)
                         overlay: above
                         noticeHost: notices
                         directory: dir
@@ -373,7 +412,7 @@ FocusScope {
             }
 
             Column {
-                visible: !page.narrow && page.views.some(v => v.tracks.length > 0 || v.loose.length > 0)
+                visible: !page.narrow && page.views.some(v => !v.folded && (v.tracks.length > 0 || v.loose.length > 0))
                 width: parent.width
                 Rectangle { width: parent.width; height: 1; color: page.cLine }
                 Loader {

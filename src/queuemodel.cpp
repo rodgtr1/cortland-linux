@@ -462,6 +462,7 @@ void QueueModel::reshape() {
         n = card;
     }
     v[QStringLiteral("needs")] = needs;
+    v[QStringLiteral("folded")] = queue::foldedRows(v);
     m_view = v.toVariantMap();
     setAttention(m_error.isEmpty() ? queue::needsYou(v.value(QStringLiteral("counts")).toObject(), m_proposals.size()) : 0);
     const bool running = v.value(QStringLiteral("counts")).toObject().value(QStringLiteral("running")).toInt() > 0;
@@ -673,4 +674,19 @@ QVariantMap QueueOverview::labels(const QStringList& roots) const {
     const QHash<QString, QString> names = queue::repoLabels(roots);
     for (auto it = names.cbegin(); it != names.cend(); ++it) out.insert(it.key(), it.value());
     return out;
+}
+
+QueueFolds::QueueFolds(QObject* parent) : QObject(parent), m_folded(queue::FoldStore().folded()) {}
+
+void QueueFolds::set(const QStringList& roots, bool on) {
+    QStringList now = m_folded;
+    for (const QString& root : roots) {
+        now.removeAll(root);
+        if (on) now << root;
+    }
+    QString error;
+    if (!queue::FoldStore().set(roots, on, &error)) qWarning("Folded repositories weren't saved: %s", qPrintable(error));
+    if (now == m_folded) return;
+    m_folded = now;
+    emit changed();
 }

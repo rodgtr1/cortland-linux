@@ -49,6 +49,9 @@ Rectangle {
     property string repoLabel: ""
     // In the page: nothing is open anywhere, so this one says how to start.
     property bool showEmpty: true
+    // In the page: folded to its name and a row for each piece of work, its
+    // steps in columns (docs/queue.md, "Every repository on one page").
+    property bool folded: false
     // In the page: a button is pressed in another section, so nothing moves.
     property bool hold: false
     property bool pressing: false
@@ -66,6 +69,8 @@ Rectangle {
     signal openDiff(string worktree, string base)
     // Plan work with an agent, Fix with an agent: a new agent pane in `directory` running `argv`.
     signal openAgent(string directory, var argv, string title)
+    // A click on its name, in the page: fold it, or open it.
+    signal foldToggled()
     // A press on one of its controls, which keep the press to themselves:
     // QueuePane makes itself the active pane on it.
     signal activated()
@@ -124,6 +129,9 @@ Rectangle {
     readonly property var loose: vd.loose || []
     readonly property var units: vd.units || []
     readonly property var counts: vd.counts || ({})
+    // Folded: its rows (queue::foldedRows), and its pieces that are only drafts.
+    readonly property var foldedRows: (folded && vd.folded && vd.folded.rows) || []
+    readonly property int foldedDrafts: (folded && vd.folded && vd.folded.drafts) || 0
     readonly property var status: qm.status || ({})
     readonly property bool runnerOn: !!status.running
     readonly property bool hasRoot: qm.root.length > 0
@@ -255,6 +263,11 @@ Rectangle {
             // A Stack ready card's items left with uncommitted changes.
             for (const u of (n.items || [])) if (u.id === id) return u
         }
+        // An accepted stack has no track: its phases are where its past run has them.
+        for (const n of needs)
+            if (n.role === "stack_ready" && ((n.ready || {}).phases || []).some(p => p.id === id))
+                for (const r of past)
+                    for (const st of (r.stations || [])) if (st.id === id) return st
         return null
     }
     // --- an item's row: a click opens its drawer, a double click its worker ----------------------
@@ -1503,17 +1516,18 @@ Rectangle {
         ToolTip.text: view.runnerOn ? qsTr("Pause: nothing new starts; workers at work carry on")
                                     : qsTr("Start ready items, up to %1 at once").arg(view.status.max_running || 2)
     }
+    // What holds a slot, by state (blocked and checking ones count towards
+    // max too). `always`: "0 running" too.
+    function runningText(always) {
+        const parts = []
+        if (counts.running || always) parts.push(qsTr("%1 running").arg(counts.running || 0))
+        if (counts.blocked) parts.push(qsTr("%1 blocked").arg(counts.blocked))
+        if (counts.checking) parts.push(qsTr("%1 checking").arg(counts.checking))
+        return parts.join(" · ")
+    }
     component RunningCount: Text {
         anchors.verticalCenter: parent ? parent.verticalCenter : undefined
-        // What holds a slot, by state (blocked and checking ones count
-        // towards max too), then the max.
-        text: {
-            const c = view.vd.counts || {}
-            let t = qsTr("%1 running").arg(c.running || 0)
-            if (c.blocked) t += " · " + qsTr("%1 blocked").arg(c.blocked)
-            if (c.checking) t += " · " + qsTr("%1 checking").arg(c.checking)
-            return t + " · " + qsTr("max %1").arg(view.status.max_running || config.queueMaxRunning)
-        }
+        text: view.runningText(true) + " · " + qsTr("max %1").arg(view.status.max_running || config.queueMaxRunning)
         color: view.cSub
         font.pixelSize: view.px(view.narrow ? 12 : 13)
     }
@@ -1864,7 +1878,9 @@ Rectangle {
         readonly property bool cardClickable: (card.n.role === "review" && !card.unsent)
                                               || card.n.role === "stack_ready" || card.n.role === "stack_held"
         HoverHandler { enabled: card.cardClickable; cursorShape: Qt.PointingHandCursor }
-        Tap { enabled: card.cardClickable; onTapped: card.open() }
+        // Not while its button is at work: it's disabled then, so a double
+        // click's second one lands here, and the drawer would cover the card.
+        Tap { enabled: card.cardClickable && !view.prBusy(card.n.id); onTapped: card.open() }
         Column {
             id: cardCol
             x: view.px(view.narrow ? 14 : 18)
@@ -2494,6 +2510,159 @@ Rectangle {
         }
     }
 
+    // --- a folded repository's rows ----------------------------------------------------------------
+    readonly property var stepNames: [qsTr("Work"), qsTr("Checks"), qsTr("Review"), qsTr("Accept"), qsTr("PR")]
+    // The steps' columns: at the same place in every section, as each is as
+    // wide as the page. Beside the title, or under it where they don't fit.
+    readonly property real rowIndent: px(20)
+    readonly property bool stepsBeside: mainCol.width - 5 * px(76) - px(24) >= px(240)
+    readonly property real stepWidth: stepsBeside ? px(76) : Math.min(px(76), (mainCol.width - rowIndent) / 5)
+    readonly property real stepsX: stepsBeside ? Math.min(px(480), mainCol.width - 5 * stepWidth) : rowIndent
+    component StepNames: Row {
+        objectName: "queueStepNames"
+        x: view.stepsX
+        Repeater {
+            model: view.stepNames
+            Text {
+                required property string modelData
+                width: view.stepWidth
+                horizontalAlignment: Text.AlignHCenter
+                elide: Text.ElideRight
+                text: modelData
+                color: view.cSub
+                font.pixelSize: view.px(11)
+            }
+        }
+    }
+    // The five steps: those done, the one it's at (-1: none yet) with the
+    // item's own dot, and the rest hollow.
+    component Steps: Item {
+        id: steps
+        property int step: -1
+        property string role: "waiting"
+        property string kind: "ring"
+        width: 5 * view.stepWidth
+        height: 22
+        Repeater {
+            model: 5
+            delegate: Item {
+                id: stepCol
+                required property int index
+                x: index * view.stepWidth
+                width: view.stepWidth
+                height: steps.height
+                Rectangle {
+                    visible: stepCol.index < 4
+                    x: (parent.width + stepDot.width) / 2
+                    y: parent.height / 2 - 1
+                    width: parent.width - stepDot.width; height: 2
+                    color: stepCol.index < steps.step ? view.cDone : view.cBorder
+                }
+                Dot {
+                    id: stepDot
+                    objectName: "queueStepDot"
+                    anchors.centerIn: parent
+                    role: stepCol.index < steps.step ? "done" : stepCol.index === steps.step ? steps.role : "waiting"
+                    kind: stepCol.index < steps.step ? "filled" : stepCol.index === steps.step ? steps.kind : "ring"
+                    scaleBy: 0.7
+                }
+            }
+        }
+    }
+    // One of queue::foldedRows' rows. A click opens the drawer.
+    component FoldedRow: Item {
+        id: fr
+        property var r: ({})
+        readonly property var item: r.item || null
+        readonly property int step: r.step === undefined ? -1 : r.step
+        readonly property string title: r.stack || !item ? r.title || "" : view.titleOf(item)
+        readonly property string place: r.phase ? qsTr("%1 of %2").arg(r.phase).arg(r.total) : ""
+        readonly property real textWidth: Math.max(0, (view.stepsBeside ? view.stepsX - view.px(16) : width) - view.rowIndent)
+        objectName: "queueRow:" + (r.id || "")
+        width: parent ? parent.width : 0
+        height: (rowFixes.visible ? rowFixes.y + rowFixes.height : rowFixes.y) + view.px(4)
+        function open() {
+            if (r.accepted) view.openFor(r.id)
+            else view.rowTapped(item)
+        }
+        Accessible.role: Accessible.Button
+        Accessible.name: [title, place, r.status || "",
+                          step < 0 ? qsTr("not started") : qsTr("step: %1").arg(view.stepNames[step])].filter(x => x).join(", ")
+        Accessible.onPressAction: open()
+        Rectangle {
+            anchors.fill: parent
+            visible: rowHover.hovered || (!!fr.item && view.selected === fr.item.id)
+            color: Qt.rgba(1, 1, 1, 0.04)
+        }
+        Text {
+            id: rowTitle
+            objectName: "queueRowTitle:" + (fr.r.id || "")
+            x: view.rowIndent
+            y: view.px(4)
+            width: Math.min(implicitWidth, Math.max(0, fr.textWidth - (rowPlace.visible ? rowPlace.implicitWidth + view.px(10) : 0)))
+            text: fr.title
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            color: view.cText
+            font.pixelSize: view.px(13)
+            font.weight: Font.Medium
+            Accessible.ignored: true  // the row says it
+            HoverHandler { id: rowTitleHover }
+            ToolTip.visible: rowTitleHover.hovered && (truncated || !!fr.r.phase)
+            ToolTip.delay: 600
+            ToolTip.text: text + (fr.r.phase ? "\n" + (fr.item.label || fr.item.title || "") : "")
+        }
+        Text {
+            id: rowPlace
+            objectName: "queueRowPhase:" + (fr.r.id || "")
+            visible: text.length > 0
+            x: rowTitle.x + rowTitle.width + view.px(10)
+            anchors.baseline: rowTitle.baseline
+            text: fr.place
+            color: view.cSub
+            font.pixelSize: view.px(12)
+            Accessible.ignored: true
+        }
+        Text {
+            id: rowStatus
+            objectName: "queueRowStatus:" + (fr.r.id || "")
+            x: view.rowIndent
+            y: rowTitle.y + rowTitle.height + view.px(2)
+            width: Math.min(implicitWidth, fr.textWidth)
+            text: fr.r.status || ""
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            color: view.tone(fr.r.role)
+            font.pixelSize: view.px(12)
+            Accessible.ignored: true
+            HoverHandler { id: rowStatusHover }
+            ToolTip.visible: rowStatusHover.hovered && truncated
+            ToolTip.delay: 600
+            ToolTip.text: text
+        }
+        Steps {
+            id: rowSteps
+            objectName: "queueRowSteps:" + (fr.r.id || "")
+            x: view.stepsX
+            y: view.stepsBeside ? rowTitle.y + (rowTitle.height - height) / 2 : rowStatus.y + rowStatus.height + view.px(4)
+            step: fr.step
+            role: fr.r.role || "waiting"
+            kind: fr.r.dot || "ring"
+        }
+        HoverHandler { id: rowHover; cursorShape: Qt.PointingHandCursor }
+        Tap { onTapped: fr.open() }
+        FixBadge {
+            id: rowFixes
+            objectName: "queueRowFixes:" + (fr.r.id || "")
+            readonly property var station: view.stationOfFix(fr.r, sum.first)
+            x: view.rowIndent
+            y: (view.stepsBeside ? rowStatus : rowSteps).y + (view.stepsBeside ? rowStatus : rowSteps).height
+            maxWidth: fr.textWidth
+            fixes: view.trackFixes(fr.r)
+            opens: station ? station.id : ""
+        }
+    }
+
     // What the tracks' marks mean.
     component Legend: Flow {
         width: parent ? parent.width : 0
@@ -2583,7 +2752,13 @@ Rectangle {
                 id: header
                 visible: view.part || !view.narrow || (view.hasRoot && view.hasItems)
                 width: parent.width
-                readonly property bool acts: view.hasRoot && (view.hasItems || (view.part && !emptyState.visible))
+                // Folded, its runner and + Add are away with its tracks.
+                readonly property bool acts: view.hasRoot && !view.folded && (view.hasItems || (view.part && !emptyState.visible))
+                // The steps' names over the rows: on this line where nothing
+                // comes between, else right above them.
+                readonly property bool namesSteps: view.foldedRows.length > 0 && view.stepsBeside && !notesCol.visible
+                readonly property real nameRoom: (namesSteps ? view.stepsX : width)
+                                                 - (foldedCount.visible ? foldedCount.implicitWidth + headLeft.spacing : 0)
                 readonly property bool stacked: !view.narrow && headRight.visible
                                                 && headLeft.width + headRight.width + view.px(16) > width
                 height: view.narrow ? (view.part ? headLeft.height : 0)
@@ -2597,10 +2772,11 @@ Rectangle {
                     spacing: view.px(14)
                     Text {
                         id: headTitle
+                        leftPadding: view.part ? view.rowIndent : 0  // the chevron's
                         objectName: view.part ? "queueSectionName" : ""
                         text: view.part ? view.repoLabel : qsTr("Queue")
                         textFormat: Text.PlainText
-                        width: view.part ? Math.min(implicitWidth, header.width) : implicitWidth
+                        width: view.part ? Math.min(implicitWidth, Math.max(view.px(80), header.nameRoom)) : implicitWidth
                         elide: Text.ElideMiddle
                         color: view.cText
                         HoverHandler { id: headTitleHover; enabled: view.part }
@@ -2611,6 +2787,16 @@ Rectangle {
                         font.weight: Font.DemiBold
                         font.letterSpacing: -0.2
                     }
+                    // Folded, what runs there; open, that's by its runner.
+                    Text {
+                        id: foldedCount
+                        objectName: "queueFoldedCount"
+                        visible: view.folded && text.length > 0
+                        anchors.baseline: headTitle.baseline
+                        text: view.runningText(false)
+                        color: view.cSub
+                        font.pixelSize: view.px(12)
+                    }
                     Text {
                         objectName: "queueRepoName"
                         visible: !view.part && qm.repoName.length > 0
@@ -2620,6 +2806,37 @@ Rectangle {
                         font.family: view.mono
                         font.pixelSize: view.px(13)
                     }
+                }
+                // Its name and chevron: a click folds it, or opens it.
+                Item {
+                    id: foldHit
+                    objectName: "queueFold"
+                    visible: view.part
+                    y: headLeft.y
+                    width: headTitle.width
+                    height: headLeft.height
+                    Accessible.role: Accessible.Button
+                    Accessible.name: (view.folded ? qsTr("Open %1") : qsTr("Fold %1")).arg(view.repoLabel)
+                    Accessible.onPressAction: view.foldToggled()
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: view.px(14)
+                        horizontalAlignment: Text.AlignHCenter
+                        text: "›"
+                        rotation: view.folded ? 0 : 90
+                        Behavior on rotation { NumberAnimation { duration: 150; easing.type: Easing.OutQuad } }
+                        color: foldHover.hovered ? view.cText : view.cSub
+                        font.pixelSize: view.px(17)
+                        font.weight: Font.DemiBold
+                        Accessible.ignored: true
+                    }
+                    HoverHandler { id: foldHover; cursorShape: Qt.PointingHandCursor }
+                    Tap { onTapped: view.foldToggled() }
+                }
+                StepNames {
+                    visible: header.namesSteps
+                    y: headLeft.y + headTitle.baselineOffset - baselineOffsetOfNames
+                    readonly property real baselineOffsetOfNames: children.length > 0 ? children[0].baselineOffset || 0 : 0
                 }
                 Row {
                     id: headRight
@@ -2688,14 +2905,14 @@ Rectangle {
                 spacing: view.px(8)
                 readonly property bool showPaused: view.hasItems && !view.runnerOn
                     && ((view.counts.startable || 0) > 0 || (view.status.paused_why || "").length > 0)
-                readonly property bool showMoving: view.narrow && view.hasItems && view.runnerOn
+                readonly property bool showMoving: !view.folded && view.narrow && view.hasItems && view.runnerOn
                     && (view.counts.running || 0) > 0
                 // Items waiting their turn say so on their stations, and with
                 // every worker busy the running count and its max say it.
                 readonly property bool showWhy: view.hasItems && view.runnerOn && (view.status.why || "").length > 0
                     && !view.status.why.startsWith("Max workers reached")
                     && !/^q[a-z0-9]{4} waits for [^;]*(; q[a-z0-9]{4} waits for [^;]*)*$/.test(view.status.why)
-                readonly property bool showChecks: view.noChecks && view.hasItems
+                readonly property bool showChecks: !view.folded && view.noChecks && view.hasItems
                 readonly property bool showNotice: !view.part && view.notice.length > 0 && !view.drawerOpen && !view.reviewOpen && !view.empty
                 // Its first answer takes long: said, while the others show.
                 readonly property bool showReading: view.part && !qm.loaded && slowTimer.late
@@ -2874,11 +3091,38 @@ Rectangle {
                 }
             }
 
+            // --- Folded: a row for each piece of work ------------------------------------------------------
+            Column {
+                objectName: "queueFoldedRows"
+                visible: view.hasRoot && (view.foldedRows.length > 0 || view.foldedDrafts > 0)
+                width: parent.width
+                spacing: view.px(2)
+                StepNames { visible: view.foldedRows.length > 0 && !header.namesSteps }
+                // By count, not the list: a refresh keeps each row, so what
+                // pulses goes on pulsing.
+                Repeater {
+                    model: view.foldedRows.length
+                    delegate: FoldedRow {
+                        required property int index
+                        r: view.foldedRows[index] || ({})
+                    }
+                }
+                Text {
+                    objectName: "queueFoldedDrafts"
+                    visible: view.foldedDrafts > 0
+                    x: view.rowIndent
+                    topPadding: view.px(4)
+                    text: view.foldedDrafts === 1 ? qsTr("1 draft") : qsTr("%1 drafts").arg(view.foldedDrafts)
+                    color: view.cSub
+                    font.pixelSize: view.px(12)
+                }
+            }
+
             // --- Tracks ----------------------------------------------------------------------------------
             Column {
                 id: tracksSection
                 objectName: "queueTracksSection"
-                visible: view.hasRoot && (view.tracks.length > 0 || view.loose.length > 0)
+                visible: view.hasRoot && !view.folded && (view.tracks.length > 0 || view.loose.length > 0)
                 width: parent.width
                 spacing: view.px(6)
                 SectionTitle {
@@ -2897,7 +3141,7 @@ Rectangle {
                     property int dropIndex: -1
                     Repeater {
                         id: trackRepeater
-                        model: view.narrow ? [] : view.tracks
+                        model: view.narrow || view.folded ? [] : view.tracks
                         delegate: Item {
                             id: track
                             required property var modelData
@@ -3060,7 +3304,7 @@ Rectangle {
                                 property int dropIndex: -1
                                 Repeater {
                                     id: looseRepeater
-                                    model: view.narrow ? [] : view.loose
+                                    model: view.narrow || view.folded ? [] : view.loose
                                     delegate: StationColumn {
                                         id: looseStation
                                         required property var modelData
@@ -3129,7 +3373,7 @@ Rectangle {
                     // Stacks then loose items, each a row: {kind, key, data}.
                     readonly property var rows: {
                         const out = []
-                        if (!view.narrow) return out
+                        if (!view.narrow || view.folded) return out
                         for (const t of view.tracks) out.push({ kind: "stack", key: "s:" + t.stack, t: t })
                         for (const l of view.loose) out.push({ kind: "item", key: "q:" + l.id, t: l })
                         return out

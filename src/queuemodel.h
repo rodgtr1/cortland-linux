@@ -108,7 +108,8 @@ class QueueModel : public QObject {
     Q_PROPERTY(QString root READ root NOTIFY changed)
     Q_PROPERTY(QString repoName READ repoName NOTIFY changed)
     Q_PROPERTY(QString defaultBranch READ defaultBranch NOTIFY changed)
-    // queue::panelView: needs, tracks, loose, units, counts. A ready card also
+    // queue::panelView: needs, tracks, loose, units, counts, and `folded`
+    // (queue::foldedRows). A ready card also
     // has `at_target` once its work is known to have all of its PR's target.
     Q_PROPERTY(QVariantMap view READ view NOTIFY changed)
     // queue_status: running, busy, max_running, has_checks, why, default_worker.
@@ -385,4 +386,22 @@ private:
     QVariantList m_repos;
     QString m_error;
     QTimer m_debounce;
+};
+
+// Which repositories are folded on the full-width page (docs/queue.md, "Every
+// repository on one page"), by root. Kept over a restart (queue::FoldStore).
+class QueueFolds : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QStringList folded READ folded NOTIFY changed)
+
+public:
+    explicit QueueFolds(QObject* parent = nullptr);
+    QStringList folded() const { return m_folded; }
+    Q_INVOKABLE void set(const QStringList& roots, bool on);
+
+signals:
+    void changed();
+
+private:
+    QStringList m_folded;
 };

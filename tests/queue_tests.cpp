@@ -4174,6 +4174,185 @@ private slots:
         QCOMPARE(f["waiting"], QJsonValue(true));  // a verdict
     }
 
+    // Which of the five steps each state is at, for a loose item and for a
+    // stack's phase after an accepted one.
+    void foldedRows_stepOfEachState_data() {
+        QTest::addColumn<QJsonObject>("says");
+        QTest::addColumn<int>("step");
+        QTest::addColumn<QString>("role");
+        QTest::addColumn<QString>("dot");
+        auto row = [](const char* name, QJsonObject says, WorkStep step, const char* role, const char* dot) {
+            QTest::newRow(name) << says << int(step) << role << dot;
+        };
+        row("draft", {{"state", "draft"}}, WorkStep::None, "draft", "dashed");
+        row("ready", {{"state", "ready"}}, WorkStep::None, "waiting", "ring");
+        row("waiting", {{"state", "ready"}, {"waiting", "waits for qbase"}}, WorkStep::None, "waiting", "ring");
+        row("running", {{"state", "running"}}, WorkStep::Work, "running", "filled");
+        row("running its own checks", {{"state", "running"}, {"step", QJsonObject{{"text", "Running the checks"}, {"round", 1}}}},
+            WorkStep::Work, "running", "filled");
+        row("question", {{"state", "blocked"}, {"blocked_kind", "question"}}, WorkStep::Work, "blocked", "halo");
+        row("question with its lead", {{"state", "blocked"}, {"blocked_kind", "question"}, {"lead_asked", "2026-12-30T10:00:00Z"}},
+            WorkStep::Work, "blocked", "halo");
+        row("usage limit", {{"state", "blocked"}, {"blocked_kind", "limit"}}, WorkStep::Work, "blocked", "halo");
+        row("checking", {{"state", "checking"}}, WorkStep::Checks, "running", "filled");
+        row("agent's review", {{"state", "review"}, {"checks", "pass"}, {"agent_review", "reviewing"}}, WorkStep::Review, "review", "filled");
+        row("verdict with its lead", {{"state", "review"}, {"checks", "pass"}, {"verdict", "send_back"}, {"lead_asked", "2026-12-30T10:00:00Z"}},
+            WorkStep::Review, "review", "filled");
+        row("your review", {{"state", "review"}, {"checks", "pass"}, {"verdict", "accept"}}, WorkStep::Accept, "review", "halo");
+        row("your review, no reviewer", {{"state", "review"}, {"checks", "pass"}, {"reason", "no agent review: its CLI is missing"}},
+            WorkStep::Accept, "review", "halo");
+        row("your review, no checks", {{"state", "review"}, {"checks", "none"}}, WorkStep::Accept, "review", "halo");
+        row("your review, checks failed", {{"state", "review"}, {"checks", "fail"}, {"reason", "checks failed"}}, WorkStep::Accept, "review", "halo");
+        row("sent back", {{"state", "running"}, {"review_round", 2}, {"step", QJsonObject{{"text", "Fixing what the reviewer found"}, {"round", 3}}}},
+            WorkStep::Work, "running", "filled");
+        row("checks failed, at it again", {{"state", "running"}, {"checks", "fail"}, {"auto_rounds", 1}}, WorkStep::Work, "running", "filled");
+        row("base changed", {{"state", "stale"}, {"checks", "pass"}, {"reason", "base changed: qbase was retried or dropped"}},
+            WorkStep::Work, "stale", "halo");
+        row("time limit", {{"state", "review"}, {"timed_out", "3h"}, {"reason", "timed out after 3h"}}, WorkStep::Work, "review", "halo");
+        row("its worker exited", {{"state", "review"}, {"reason", "worker exited without reporting"}}, WorkStep::Work, "review", "halo");
+    }
+    void foldedRows_stepOfEachState() {
+        QFETCH(QJsonObject, says);
+        QFETCH(int, step);
+        QFETCH(QString, role);
+        QFETCH(QString, dot);
+        says["id"] = "qitem";
+        says["title"] = "The item";
+        QCOMPARE(int(workStep(says)), step);
+        const bool draft = says["state"] == "draft";
+
+        // Loose: a draft is only counted.
+        const QJsonObject open = panelView({says}, {}, 0), loose = foldedRows(open);
+        QCOMPARE(loose["drafts"].toInt(), draft ? 1 : 0);
+        QCOMPARE(loose["rows"].toArray().size(), draft ? 0 : 1);
+        if (!draft) {
+            const QJsonObject r = loose["rows"].toArray()[0].toObject(), station = open["loose"].toArray()[0].toObject();
+            QCOMPARE(r["id"].toString(), QString("qitem"));
+            QCOMPARE(r["step"].toInt(-9), step);
+            QCOMPARE(r["role"].toString(), role);
+            QCOMPARE(r["dot"].toString(), dot);
+            QCOMPARE(r["status"], station["status"]);  // the station's own words
+            QVERIFY(!r.contains("phase") && !r.contains("stack"));
+        }
+
+        // The second of three phases, the first accepted: a row, a draft too.
+        says["stack"] = "sabcd";
+        const QJsonObject one{{"id", "qone1"}, {"title", "One"}, {"state", "done"}, {"stack", "sabcd"}},
+            three{{"id", "qthr1"}, {"title", "Three"}, {"state", "draft"}, {"stack", "sabcd"}},
+            stack{{"id", "sabcd"}, {"title", "Search sort"}, {"items", QJsonArray{"qone1", "qitem", "qthr1"}}};
+        const QJsonObject track = panelView({one, says, three}, {stack}, 0), folded = foldedRows(track);
+        QCOMPARE(folded["drafts"].toInt(), 0);
+        QCOMPARE(folded["rows"].toArray().size(), 1);
+        const QJsonObject r = folded["rows"].toArray()[0].toObject();
+        QCOMPARE(r["title"].toString(), QString("Search sort"));
+        QCOMPARE(r["phase"].toInt(), 2);
+        QCOMPARE(r["total"].toInt(), 3);
+        QCOMPARE(r["item"]["id"].toString(), QString("qitem"));
+        QCOMPARE(r["step"].toInt(-9), step);
+        QCOMPARE(r["role"].toString(), role);
+        QCOMPARE(r["dot"].toString(), dot);
+        QCOMPARE(r["status"], track["tracks"][0]["stations"][1]["status"]);
+    }
+
+    // Accepted work is at PR: ready for one, with one open, waiting for its
+    // base's, or held by an open fix. Merged or dismissed, it's gone.
+    void foldedRows_acceptedWork() {
+        for (const bool loose : {true, false}) {
+            const QString id = loose ? "qdone" : "sdone";
+            QJsonObject it{{"id", "qdone"}, {"title", "Rate limits"}, {"state", "done"}, {"checks", "pass"}};
+            if (!loose) it["stack"] = id;
+            QJsonObject integ{{"unit", id}, {"kind", loose ? "loose" : "stack"}, {"title", "Rate limits"}, {"status", "not_published"},
+                              {"next_action", "open_pr"}, {"accepted", QJsonObject{{"commit", "f00dfeed"}}},
+                              {"base", QJsonObject{{"onto", "main"}}}};
+            QJsonObject ready{{"branch", "queue/qdone"}, {"base", "main"}, {"exists", true},
+                              {"phases", QJsonArray{QJsonObject{{"id", "qdone"}, {"label", "Rate limits"}}}}};
+            auto rows = [&] {
+                const QJsonObject st{{"id", id}, {"title", "Rate limits"}, {"items", QJsonArray{"qdone"}}, {"loose", loose},
+                                     {"integration", integ}, {"ready", ready}};
+                return foldedRows(panelView({it}, {st}, 0))["rows"].toArray();
+            };
+            QCOMPARE(rows().size(), 1);
+            QJsonObject r = rows()[0].toObject();
+            QCOMPARE(r["id"].toString(), id);
+            QCOMPARE(r["title"].toString(), QString("Rate limits"));
+            QCOMPARE(r["step"].toInt(-9), int(WorkStep::Pr));
+            QCOMPARE(r["dot"].toString(), QString("halo"));  // yours to open
+            QCOMPARE(r["status"].toString(), QString(loose ? "Ready for PR" : "Stack ready"));
+
+            QJsonObject published = integ;
+            published["status"] = "published";
+            published["next_action"] = "none";
+            published["pr"] = QJsonObject{{"url", "https://example.invalid/pull/9"}, {"number", 9}, {"state", "OPEN"}};
+            const QJsonObject unpublished = std::exchange(integ, published);
+            QCOMPARE(rows().size(), 1);
+            r = rows()[0].toObject();
+            QCOMPARE(r["step"].toInt(-9), int(WorkStep::Pr));
+            QCOMPARE(r["dot"].toString(), QString("filled"));
+            QCOMPARE(r["status"].toString(), QString("PR #9 open"));
+
+            integ["status"] = "merged";
+            QVERIFY(rows().isEmpty());
+            integ = unpublished;
+            ready["dismissed"] = true;
+            QVERIFY(rows().isEmpty());
+        }
+        // It waits for its base's PR: under Loose items, accepted.
+        const QJsonObject waits{{"id", "qwait"}, {"title", "Rate limits"}, {"items", QJsonArray{"qwait"}}, {"loose", true},
+                                {"ready", QJsonObject{{"base", ""}, {"phases", QJsonArray{QJsonObject{{"id", "qwait"}}}}}},
+                                {"integration", QJsonObject{{"status", "not_published"}, {"next_action", "wait"},
+                                                            {"base", QJsonObject{{"waits", "Waits for PR #8"}}}}}};
+        const QJsonObject base = panelView({QJsonObject{{"id", "qwait"}, {"title", "Rate limits"}, {"state", "done"}}}, {waits}, 0);
+        const QJsonObject r = foldedRows(base)["rows"][0].toObject();
+        QCOMPARE(r["step"].toInt(-9), int(WorkStep::Pr));
+        QCOMPARE(foldedRows(base)["rows"].toArray().size(), 1);
+        // Accepted, with a fix still open under it.
+        const QJsonObject fixed = foldedRows(panelView({QJsonObject{{"id", "qdone"}, {"title", "Rate limits"}, {"state", "done"}},
+                                                        QJsonObject{{"id", "qfix1"}, {"title", "Fix"}, {"state", "running"}, {"fix_of", "qdone"}}},
+                                                       {}, 0));
+        QCOMPARE(fixed["rows"].toArray().size(), 1);
+        QCOMPARE(fixed["rows"][0]["step"].toInt(-9), int(WorkStep::Pr));
+        QCOMPARE(fixed["rows"][0]["stations"][0]["fixes"].toArray().size(), 1);
+    }
+
+    // The phase a stack is at: the first that waits for you, else the first
+    // open. A stack of nothing but drafts is one draft.
+    void foldedRows_stacksAndDrafts() {
+        auto phase = [](const char* id, const char* state) { return QJsonObject{{"id", id}, {"title", id}, {"state", state}, {"stack", "sabcd"}}; };
+        const QJsonObject st{{"id", "sabcd"}, {"title", "S"}, {"items", QJsonArray{"qaaaa", "qbbbb", "qcccc"}}};
+        auto folded = [&](const char* a, const char* b, const char* c) {
+            return foldedRows(panelView({phase("qaaaa", a), phase("qbbbb", b), phase("qcccc", c)}, {st}, 0));
+        };
+        QCOMPARE(folded("done", "running", "ready")["rows"][0]["phase"].toInt(), 2);
+        QCOMPARE(folded("running", "blocked", "ready")["rows"][0]["phase"].toInt(), 2);
+        QCOMPARE(folded("ready", "draft", "draft")["rows"][0]["phase"].toInt(), 1);
+        QVERIFY(folded("draft", "draft", "draft")["rows"].toArray().isEmpty());
+        QCOMPARE(folded("draft", "draft", "draft")["drafts"].toInt(), 1);
+        QVERIFY(folded("done", "done", "done")["rows"].toArray().isEmpty());
+        // A draft with a fix at work isn't only a draft.
+        const QJsonObject o = foldedRows(panelView({QJsonObject{{"id", "qdraf"}, {"state", "draft"}},
+                                                    QJsonObject{{"id", "qfix1"}, {"state", "running"}, {"fix_of", "qdraf"}}}, {}, 0));
+        QCOMPARE(o["rows"].toArray().size(), 1);
+        QCOMPARE(o["drafts"].toInt(), 0);
+    }
+
+    void foldStore_keepsEachRepository() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/state/queue-folded.json";
+        QVERIFY(FoldStore(path).folded().isEmpty());
+        QVERIFY(FoldStore(path).set({"/a", "/b"}, true));
+        QVERIFY(FoldStore(path).set({"/c"}, true));
+        QVERIFY(FoldStore(path).set({"/a"}, false));
+        QCOMPARE(FoldStore(path).folded(), (QStringList{"/b", "/c"}));
+        QCOMPARE(QFile::permissions(path) & (QFile::ReadGroup | QFile::ReadOther), QFile::Permissions());
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("not json");
+        f.close();
+        QVERIFY(FoldStore(path).folded().isEmpty());
+        QVERIFY(FoldStore(path).set({"/a"}, true));
+        QCOMPARE(FoldStore(path).folded(), QStringList{"/a"});
+    }
+
     void panelView_startingReviewIsNotYours() {
         Item it = make(QStringLiteral("qstrt"), State::Review);
         it.checks = QStringLiteral("pass");

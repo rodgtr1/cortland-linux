@@ -13,6 +13,7 @@
 #include "queueverification.h"
 #include "theme.h"
 
+#include <QAccessible>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QElapsedTimer>
@@ -701,6 +702,7 @@ struct Everywhere {
         remote.insert("isRemote", false);
         remote.insert("fsSupported", true);
         config = std::make_unique<Config>(dir.filePath("config.toml"));
+        qputenv("XDG_STATE_HOME", dir.filePath("state").toUtf8());  // what's folded
     }
     ~Everywhere() {
         window.reset();
@@ -844,6 +846,7 @@ private slots:
     void initTestCase() {
         qmlRegisterType<QueueModel>("Cortland", 1, 0, "QueueModel");
         qmlRegisterType<QueueOverview>("Cortland", 1, 0, "QueueOverview");
+        qmlRegisterType<QueueFolds>("Cortland", 1, 0, "QueueFolds");
         qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
     }
 
@@ -3436,6 +3439,315 @@ private slots:
         e.openItem(idle, "qold9");
         QTRY_COMPARE(e.text("queueNoticeText"), QString("idle: That isn't open any more."));
         QCOMPARE(e.sections().first(), e.web);
+    }
+
+    // --- folded repositories ---------------------------------------------------------------------------
+
+    // Its dots as they show: "d" done, "o" hollow, else the role it's at.
+    static QStringList dots(Everywhere& e, const QString& id) {
+        QMap<qreal, QString> at;
+        std::function<void(QQuickItem*)> look = [&](QQuickItem* in) {
+            if (in->objectName() == "queueStepDot") {
+                const QString role = in->property("role").toString(), kind = in->property("kind").toString();
+                at[in->mapToScene({0, 0}).x()] = role == "done" ? "d" : role == "waiting" && kind == "ring" ? "o" : role;
+            }
+            for (QQuickItem* c : in->childItems()) look(c);
+        };
+        if (QQuickItem* steps = e.find("queueRowSteps:" + id)) look(steps);
+        return at.values();
+    }
+    static QString spoken(QQuickItem* i) {
+        QAccessibleInterface* a = i ? QAccessible::queryAccessibleInterface(i) : nullptr;
+        return a ? a->text(QAccessible::Name) : QString();
+    }
+
+    void pageFoldsARepository_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("pane") << 1100;
+        QTest::newRow("narrow pane") << 480;
+        QTest::newRow("thin pane") << 300;
+    }
+    void pageFoldsARepository() {
+        QFETCH(int, width);
+        const bool wide = width >= 620;
+        Everywhere e;
+        e.threeRepos();
+        e.daemon.set(e.web, "qtim1", "title", "Queue drawer timeline, with a title that is much longer than any row has room for beside its steps");
+        e.daemon.items[e.web] << ManyRepos::item("qfix1", "Shorter", "running", {{"fix_of", "qsig1"}, {"task", "t7"}});
+        e.daemon.addPr(e.web, "qrel1", "Release notes", 37, {});
+        e.openPage(width, 1900);
+        QTRY_VERIFY(e.section(e.web) && e.section(e.docs) && e.section(e.api));
+        e.settle();
+        // Open is the default.
+        QVERIFY(!e.find("queueFoldedRows"));
+        QVERIFY(e.find("queueTracksSection", e.section(e.web)));
+        QCOMPARE(spoken(e.find("queueFold", e.section(e.web))), QString("Fold cortland-linux"));
+        e.tap("queueFold", e.section(e.web));
+        QTRY_VERIFY(e.find("queueFoldedRows", e.section(e.web)));
+        e.settle();
+        // Only that one, its runner and + Add away with its tracks; the cards stay.
+        QVERIFY(!e.find("queueTracksSection", e.section(e.web)));
+        QVERIFY(!e.find("queueAdd", e.section(e.web)) && !e.find("queueNarrowAdd", e.section(e.web)));
+        QVERIFY(e.find("queueTracksSection", e.section(e.api)) && e.find("queueTracksSection", e.section(e.docs)));
+        for (const char* card : {"queueNeedsCard:qexp1", "queueNeedsCard:qlim1", "queueNeedsCard:qrel1"}) QVERIFY(e.find(card));
+        QCOMPARE(e.text("queueFoldedCount"), QString("3 running"));
+        QCOMPARE(e.text("queueFoldedDrafts"), QString("1 draft"));
+        QVERIFY(!e.find("queueRow:qdra1"));
+        // Each row's words, dots and what's read out.
+        QCOMPARE(dots(e, "qtim1"), (QStringList{"running", "o", "o", "o", "o"}));
+        QCOMPARE(dots(e, "qrea1"), (QStringList{"o", "o", "o", "o", "o"}));
+        QCOMPARE(dots(e, "qrel1"), (QStringList{"d", "d", "d", "d", "d"}));
+        QCOMPARE(e.text("queueRowStatus:qrel1"), QString("PR #37 open"));
+        QVERIFY(e.text("queueRowStatus:qsig1").startsWith("Fixing what the reviewer found · round 3"));
+        QCOMPARE(e.text("queueRowFixes:qsig1:text"), QString("1 fix open"));
+        QCOMPARE(spoken(e.find("queueRow:qsig1")), "Sign-in message, " + e.text("queueRowStatus:qsig1") + ", step: Work");
+        QCOMPARE(spoken(e.find("queueRow:qrea1")), "Shorter names, " + e.text("queueRowStatus:qrea1") + ", not started");
+        // The steps are named once, over their dots, and nothing runs into them.
+        QQuickItem* names = e.find("queueStepNames", e.section(e.web));
+        QVERIFY(names);
+        QQuickItem* title = e.find("queueRowTitle:qtim1");
+        QVERIFY(title->property("truncated").toBool());
+        QVERIFY(spoken(e.find("queueRow:qtim1")).contains("any row has room for"));
+        for (const char* id : {"qtim1", "qsig1", "qrea1", "qrel1"}) {
+            QQuickItem* steps = e.find(QString("queueRowSteps:") + id);
+            QCOMPARE(steps->mapToScene({0, 0}).x(), names->mapToScene({0, 0}).x());
+            QVERIFY(steps->mapToScene({steps->width(), 0}).x() <= width);
+            QVERIFY(steps->mapToScene({0, 0}).y() > names->mapToScene({0, 0}).y());
+            for (const char* part : {"queueRowTitle:", "queueRowStatus:"}) {
+                QQuickItem* t = e.find(QLatin1String(part) + QLatin1String(id));
+                const QRectF a = t->mapRectToScene({0, 0, t->width(), t->height()}), b = steps->mapRectToScene({0, 0, steps->width(), steps->height()});
+                QVERIFY2(!a.intersects(b), part);
+            }
+        }
+        e.shot(QString("fold-one-%1").arg(width));
+        // A stack with its phase, in the same columns.
+        e.tap("queueFold", e.section(e.docs));
+        QTRY_COMPARE(e.text("queueRowPhase:sbook"), QString("2 of 5"));
+        e.settle();
+        QCOMPARE(e.text("queueRowTitle:sbook"), QString("The handbook"));
+        QCOMPARE(dots(e, "sbook"), (QStringList{"running", "o", "o", "o", "o"}));
+        QCOMPARE(e.find("queueRowSteps:sbook")->mapToScene({0, 0}).x(), names->mapToScene({0, 0}).x());
+        QVERIFY(spoken(e.find("queueRow:sbook")).startsWith("The handbook, 2 of 5, Working"));
+        QVERIFY(!e.find("queueFoldedDrafts", e.section(e.docs)));  // its later phases aren't pieces of their own
+        e.shot(QString("fold-two-of-three-%1").arg(width));
+        // And open again.
+        e.tap("queueFold", e.section(e.web));
+        QTRY_VERIFY(e.find("queueTracksSection", e.section(e.web)));
+        QVERIFY(e.find(wide ? "queueStation:qtim1" : "queueLooseLine:qtim1", e.section(e.web)));
+        QVERIFY(e.find("queueFoldedRows", e.section(e.docs)));
+        QCOMPARE(e.daemon.asked.size(), 0);
+    }
+
+    // Fold all, then Open all; and each repository as it was left, in a page
+    // made anew as after a restart.
+    void pageFoldsAllAndRemembers() {
+        Everywhere e;
+        e.threeRepos();
+        e.openPage(1100, 1100);
+        QTRY_VERIFY(e.section(e.docs) && e.section(e.api));
+        e.settle();
+        const QStringList all{e.web, e.docs, e.api};
+        auto settings = [&] {
+            QFile f(e.dir.filePath("config.toml"));
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        const QByteArray before = settings();
+        auto folded = [&] {
+            QStringList out;
+            for (const QString& r : all)
+                if (e.section(r) && e.section(r)->property("folded").toBool()) out << r;
+            return out;
+        };
+        QCOMPARE(e.text("queueFoldAllText"), QString("Fold all"));
+        e.tap("queueFold", e.section(e.docs));
+        QTRY_COMPARE(folded(), QStringList{e.docs});
+        QCOMPARE(e.text("queueFoldAllText"), QString("Fold all"));  // not all yet
+        e.tap("queueFoldAll");
+        QTRY_COMPARE(folded(), all);
+        QCOMPARE(e.text("queueFoldAllText"), QString("Open all"));
+        QVERIFY(e.find("queueNeedsCard:qexp1") && e.find("queueNeedsCard:qlim1"));
+        QCOMPARE(dots(e, "qexp1"), (QStringList{"blocked", "o", "o", "o", "o"}));
+        QCOMPARE(dots(e, "qlim1"), (QStringList{"d", "d", "d", "review", "o"}));
+        e.settle();
+        e.shot("fold-all");
+        e.tap("queueFold", e.section(e.api));
+        QTRY_COMPARE(folded(), (QStringList{e.web, e.docs}));
+
+        // Restarted: as they were, and a new one is open.
+        e.window.reset();
+        const QString fresh = e.daemon.add("brand-new", {ManyRepos::item("qnew1", "First", "ready")});
+        e.openPage(1100, 1100);
+        QTRY_VERIFY(e.section(fresh) && e.find("queueStation:qnew1"));
+        QTRY_COMPARE(folded(), (QStringList{e.web, e.docs}));
+        QVERIFY(e.find("queueStation:qlim1", e.section(e.api)));
+        e.tap("queueFoldAll");
+        QTRY_COMPARE(e.text("queueFoldAllText"), QString("Open all"));
+        e.tap("queueFoldAll");
+        QTRY_VERIFY(folded().isEmpty());
+        QCOMPARE(e.text("queueFoldAllText"), QString("Fold all"));
+        e.window.reset();
+        e.openPage(1100, 1100);
+        QTRY_VERIFY(e.section(e.docs));
+        QVERIFY(folded().isEmpty());
+        QCOMPARE(settings(), before);  // it isn't one
+
+        // With one repository there's nothing to fold all of.
+        Everywhere one;
+        one.web = one.daemon.add("only", {ManyRepos::item("qaaa1", "One", "ready")});
+        one.openPage();
+        QTRY_VERIFY(one.find("queueStation:qaaa1"));
+        QVERIFY(!one.find("queueFoldAll"));
+        one.tap("queueFold");
+        QTRY_VERIFY(one.find("queueRow:qaaa1"));
+    }
+
+    // Folded, a card's Accept and a row's drawer are still its own
+    // repository's, and accepted work opens as its card does.
+    void foldedRowsActInTheirOwnRepository() {
+        Everywhere e;
+        e.threeRepos();
+        // The same id in two repositories.
+        e.daemon.items[e.web] << ManyRepos::item("qlim1", "Another repository's", "running", {{"task", "t9"}});
+        e.daemon.addPr(e.docs, "qrel1", "Release notes", 37, {});
+        e.daemon.addAccepted(e.docs, "sgls1", "Glossary", {});
+        e.openPage(1100, 1300);
+        QTRY_VERIFY(e.section(e.docs) && e.section(e.api));
+        e.tap("queueFoldAll");
+        QTRY_VERIFY(e.find("queueRow:qlim1", e.section(e.api)));
+        e.settle();
+        e.tap("queueNeedsAccept:qlim1");
+        QTRY_COMPARE(e.daemon.asked.size(), 1);
+        QCOMPARE(e.daemon.asked[0]["action"].toString(), QString("queue_accept"));
+        QCOMPARE(e.daemon.asked[0]["id"].toString(), QString("qlim1"));
+        QCOMPARE(e.daemon.asked[0]["cwd"].toString(), e.api);
+        e.daemon.ok(0);
+        e.settle();
+        auto opens = [&](const QString& row, const QString& root, const QString& id) {
+            e.tap(row, e.section(root));
+            QTRY_VERIFY(e.drawer());
+            QCOMPARE(e.view()->property("directory").toString(), root);
+            QCOMPARE(e.view()->property("selected").toString(), id);
+            QTest::qWait(300);
+            QVERIFY(e.section(root)->property("folded").toBool());
+            e.tap("queueDrawerClose");
+            QTRY_VERIFY(!e.drawer());
+            QTest::qWait(300);
+        };
+        opens("queueRowTitle:qlim1", e.api, "qlim1");
+        opens("queueRowTitle:qlim1", e.web, "qlim1");
+        opens("queueRowStatus:sbook", e.docs, "qtwo1");  // its current phase
+        opens("queueRowTitle:qrel1", e.docs, "qrel1");
+        // An accepted stack's last phase, from its card and from its row.
+        e.tap("queueNeedsWhere:sgls1");
+        QTRY_VERIFY(e.drawer());
+        QCOMPARE(e.view()->property("selected").toString(), QString("qgls3"));
+        QTest::qWait(300);
+        e.tap("queueDrawerClose");
+        QTRY_VERIFY(!e.drawer());
+        QTest::qWait(300);
+        opens("queueRowTitle:sgls1", e.docs, "qgls3");
+        // It answers from its drawer, to its own worker.
+        e.tap("queueRowTitle:qexp1");
+        QTRY_VERIFY(e.drawer());
+        QTest::qWait(300);
+        e.tap("queueAnswer");
+        e.type("commas");
+        e.tap("queueSendAnswer");
+        QTRY_COMPARE(e.daemon.asked.size(), 2);
+        QCOMPARE(e.daemon.asked[1]["pane_id"].toString(), QString("p3"));
+        e.tap("queueDrawerClose");
+        QTRY_VERIFY(!e.drawer());
+        QTest::qWait(300);
+        // A double click on a card's button is one push, and opens nothing.
+        e.tap("queueStackPr:sgls1");
+        e.tap("queueStackPr:sgls1");
+        QTRY_COMPARE(e.daemon.asked.size(), 3);
+        QCOMPARE(e.daemon.asked[2]["cwd"].toString(), e.docs);
+        e.settle();
+        QVERIFY(!e.drawer());
+        QCOMPARE(e.daemon.asked.size(), 3);
+    }
+
+    // Its work moves on while it's folded: the same row, with its dots and
+    // status, from the first turn to its PR.
+    void foldedRowsFollowTheirItems() {
+        using M = ManyRepos;
+        Everywhere e;
+        e.threeRepos();
+        e.openPage(1100, 1300);
+        QTRY_VERIFY(e.section(e.docs));
+        e.tap("queueFoldAll");
+        QTRY_VERIFY(e.find("queueRow:qrea1"));
+        e.settle();
+        QCOMPARE(dots(e, "qrea1"), (QStringList{"o", "o", "o", "o", "o"}));
+        const QJsonObject working = M::step("Working", 3);
+        e.daemon.set(e.web, "qrea1", "step", working);
+        e.daemon.set(e.web, "qrea1", "state", "running");
+        QTRY_COMPARE(dots(e, "qrea1"), (QStringList{"running", "o", "o", "o", "o"}));
+        QPointer<QQuickItem> row = e.find("queueRow:qrea1");
+        QVERIFY(e.text("queueRowStatus:qrea1").startsWith("Working · 3m"));
+        QCOMPARE(e.text("queueFoldedCount", e.section(e.web)), QString("3 running"));
+        e.daemon.set(e.web, "qrea1", "step", M::step("Running the checks", 1));
+        e.daemon.set(e.web, "qrea1", "state", "checking");
+        QTRY_COMPARE(dots(e, "qrea1"), (QStringList{"d", "running", "o", "o", "o"}));
+        QVERIFY(e.text("queueRowStatus:qrea1").startsWith("Running the checks · 1m"));
+        e.daemon.set(e.web, "qrea1", "agent_review", "reviewing");
+        e.daemon.set(e.web, "qrea1", "checks", "pass");
+        e.daemon.set(e.web, "qrea1", "state", "review");
+        QTRY_COMPARE(dots(e, "qrea1"), (QStringList{"d", "d", "review", "o", "o"}));
+        e.daemon.set(e.web, "qrea1", "step", M::step("Fixing what the reviewer found", 2, 2));
+        e.daemon.set(e.web, "qrea1", "agent_review", "");
+        e.daemon.set(e.web, "qrea1", "state", "running");
+        QTRY_COMPARE(dots(e, "qrea1"), (QStringList{"running", "o", "o", "o", "o"}));
+        QVERIFY(e.text("queueRowStatus:qrea1").contains("round 2"));
+        e.daemon.set(e.web, "qrea1", "step", M::step("Waiting for your review", 1, 2));
+        e.daemon.set(e.web, "qrea1", "state", "review");
+        QTRY_COMPARE(dots(e, "qrea1"), (QStringList{"d", "d", "d", "review", "o"}));
+        QVERIFY(e.find("queueNeedsCard:qrea1"));
+        QVERIFY(row);  // one row all along
+        // A stack goes on to its next phase.
+        e.daemon.set(e.docs, "qtwo1", "state", "done");
+        QTRY_COMPARE(e.text("queueRowPhase:sbook"), QString("3 of 5"));
+        QCOMPARE(dots(e, "sbook"), (QStringList{"o", "o", "o", "o", "o"}));
+    }
+
+    // Folding, that repository or all of them, leaves an open drawer and the
+    // answer being typed in it.
+    void foldingKeepsADraft() {
+        Everywhere e;
+        e.threeRepos();
+        e.openPage(1100, 1300);
+        QTRY_VERIFY(e.section(e.docs) && e.section(e.api));
+        e.settle();
+        e.openItem(e.api, "qexp1");
+        QTRY_VERIFY(e.drawer());
+        QTest::qWait(300);
+        e.tap("queueAnswer");
+        e.type("semi");
+        QPointer<QQuickItem> focus = e.window->activeFocusItem();
+        auto same = [&] {
+            return e.drawer() && e.view()->property("selected").toString() == "qexp1" && e.text("queueAnswer") == "semi"
+                   && e.window->activeFocusItem() == focus;
+        };
+        QVERIFY(focus && same());
+        e.tap("queueFold", e.section(e.api));
+        QTRY_VERIFY(e.find("queueRow:qexp1"));
+        e.settle();
+        QVERIFY(same());
+        e.shot("fold-drawer");
+        e.tap("queueFoldAll");
+        QTRY_VERIFY(e.find("queueRow:qtim1"));
+        e.settle();
+        QVERIFY(same());
+        e.tap("queueFoldAll");
+        QTRY_VERIFY(e.find("queueStation:qexp1"));
+        e.settle();
+        QVERIFY(same());
+        e.type("colons");
+        e.tap("queueSendAnswer");
+        QTRY_COMPARE(e.daemon.asked.size(), 1);
+        QCOMPARE(e.daemon.asked[0]["text"].toString(), QString("semicolons"));
+        QCOMPARE(e.daemon.asked[0]["pane_id"].toString(), QString("p3"));
     }
 
     // The sidebar is the focused pane's queue, with one line when others need
