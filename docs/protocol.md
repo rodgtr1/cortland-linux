@@ -1637,7 +1637,7 @@ added for it. `cortland-agent-status busy` turns the payload into a **kind** and
 sends that as `agent_status`'s `activity` (`src/agentactivity.h`). The command,
 the file's path and the prompt never leave the hook.
 
-`{event, kind?, id?, agent?, background?, async_ms?, ms?}`:
+`{event, kind?, id?, agent?, at_prompt?, wake?, background?, async_ms?, ms?}`:
 
 - `event`: `turn` (a prompt, or agy's next model call: thinking), `start` or
   `end` (a tool), `wait` (the turn ended, but a background command still runs).
@@ -1646,6 +1646,11 @@ the file's path and the prompt never leave the hook.
   "Reading the code", "Editing files", "Running a command", "Using a tool", and
   between tools "Thinking".
 - `id`, `agent`: the agent's own opaque ids for the call and its subagent.
+- `at_prompt`: on `wait`, from Claude Code alone: it sits at its prompt
+  meanwhile, so messages can be typed there (§13.2, "Delivery"). It counts as
+  `working` all the same. The agent's next report of any kind ends it.
+- `wake`: on `turn`, when Claude Code began it by itself because a background
+  command ended (the same hook, with a `<task-notification>` for a prompt).
 - `background`, `async_ms`, `ms`: the command went to the background, would
   after so long, or took so long by the agent's own count.
 
@@ -2108,7 +2113,9 @@ only into an agent at its prompt with nothing unsent in its input box: it waits
 while the agent works, while the box may hold text nobody sent (the person's,
 or an earlier message the agent never took), while someone has pressed a key
 there within the last 1.5 s, and while a permission prompt or menu is on
-screen. docs/cortlandd.md, "Outbox delivery", has the whole of it.
+screen. Claude Code whose turn ended with a command still running in the
+background is at its prompt, though its state is `working`: messages are typed
+there too. docs/cortlandd.md, "Outbox delivery", has the whole of it.
 
 A message that waits for one of these when the reply is written has `held:
 true` and `why` in it, such as "it is busy: the message goes once it finishes

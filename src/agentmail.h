@@ -135,6 +135,7 @@ struct MailGate {
     bool agent = false;             // an agent runs there (DaemonSession::runsAgent)
     QString state;                  // its state: idle, working, ready, done
     bool hookAuthoritative = false; // its hooks report that state
+    bool waitsAtPrompt = false;     // working, but only on a background command: it's at its prompt
     bool promptOnScreen = false;    // a question (permission, menu) shows on screen
     bool draft = false;             // its input box may hold unsent text
     qint64 msSinceInput = -1;       // since the person last typed there (-1: never)
@@ -148,6 +149,8 @@ struct MailHold {
     bool human = false;
 };
 MailHold mailHold(const MailGate& gate);
+// Whether its agent is in the middle of a turn.
+inline bool midTurn(const MailGate& g) { return g.state == QLatin1String("working") && !g.waitsAtPrompt; }
 
 // The bytes that type `envelope` into an agent: inside bracketed paste when
 // the agent asked for it, so none of its newlines can submit early.

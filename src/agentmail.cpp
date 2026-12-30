@@ -383,13 +383,13 @@ MailHold mailHold(const MailGate& g) {
     if (!g.agent) return {QStringLiteral("no agent runs there"), false};
     // First: a busy agent isn't an absent one. Whatever else is in the way
     // counts once the turn is over.
-    if (g.state == QLatin1String("working"))
+    if (midTurn(g))
         return {QStringLiteral("it is busy: the message goes once it finishes its turn"), false};
     if (g.draft)
         return {QStringLiteral("its input box may hold text nobody sent"), true};
     if (g.msSinceInput >= 0 && g.msSinceInput < 1500) return {QStringLiteral("someone is typing there"), true};
     if (g.state == QLatin1String("done")) return {};
-    if (g.state == QLatin1String("ready")) {
+    if (g.state == QLatin1String("ready") || g.waitsAtPrompt) {
         // Ready from a hook: at its prompt (an idle notice) unless the
         // screen shows a question, which typed text would answer.
         if (g.hookAuthoritative && !g.promptOnScreen) return {};

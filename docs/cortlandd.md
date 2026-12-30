@@ -800,9 +800,9 @@ frames (`kProtocolVersion` remains `2`):
   1. **Typed** only when the pane runs an agent (never a shell prompt or a
      program such as `python` or `psql`, which would run it line by line),
      that agent is at its prompt (`done`, or `ready` from a hook with no
-     permission prompt or menu on screen: typed text would answer one), no
-     one typed there in the last 1.5 s, and its input box holds nothing
-     unsent. The last is `DaemonSession::inputBox` (`agentmail::InputBox`),
+     permission prompt or menu on screen: typed text would answer one; or
+     `working` only on a background command, below), no one typed there in the
+     last 1.5 s, and its input box holds nothing unsent. The last is `DaemonSession::inputBox` (`agentmail::InputBox`),
      told from the keys `handleInput` and `pane_send_text`/`pane_run`/
      `pane_send_key` pass on; Cortland never reads the box itself. Text leaves
      a draft. Enter clears it, and so do Ctrl-C (unless the agent is working,
@@ -821,6 +821,14 @@ frames (`kProtocolVersion` remains `2`):
      works it waits: it goes when the turn ends. That comes before anything
      else in the way, so a draft or typing there counts as waiting on the
      person only from the end of the turn.
+     Claude Code whose turn ended with a command still running in the
+     background counts as `working`, since it wakes when that command ends, but
+     it's at its prompt and takes a message. Its Stop hook says so (`at_prompt`,
+     docs/protocol.md §7.6), and `DaemonSession::waitsAtPrompt` holds until its
+     next report of any kind or a change of state. Mail is then typed as for
+     `done`, and everything else that holds mail still does. It's kept across
+     `--takeover` and never told to a window. agy's Stop doesn't say it, so mail
+     for agy waits.
   2. **Enter** only once the pane has printed since the paste and gone quiet
      (120 ms), within 3 s, and only if nothing changed meanwhile: the same
      session, the same agent state, no keys typed, and (a lead's question)
@@ -832,6 +840,10 @@ frames (`kProtocolVersion` remains `2`):
   3. **Confirmed** when the agent starts its turn (`working`, from its
      `UserPromptSubmit` hook or the detector) within 5 s of Enter, before
      anyone types there.
+  Typed while `waitsAtPrompt`, the state is `working` before and after, so the
+  agent's reports stand in for it (`OutMail::whileWaiting`): any report between
+  the paste and Enter counts as a changed state, and only a submitted prompt
+  (`turn`, not a subagent's nor Claude's own `wake`) confirms the message.
   Nothing is typed twice. A paste never pressed or an Enter never confirmed may
   sit in the box, so the pane goes on holding a draft (no more mail goes
   until someone presses Enter or Ctrl-C there, or says it's empty from the
