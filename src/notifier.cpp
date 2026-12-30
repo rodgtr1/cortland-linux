@@ -48,11 +48,12 @@ Notifier::Notifier(Automation* automation, Config* config, QObject* parent)
         if (!inForeground()) emit wantAttention();
         if (!allowed("needs_input", false)) return;
         const QString kind = n.value("kind").toString();
+        const QueueItem item{n.value("root").toString(), n.value("id").toString()};
         // A stack whose phases are all accepted: one notification, for its PR.
         if (kind == "stack_ready") {
             send(QStringLiteral("queue:") + n.value("stack").toString(), Kind::NeedsInput,
                  tr("Queue: stack %1 is ready for a PR").arg(n.value("title").toString()),
-                 n.value("reason").toString());
+                 n.value("reason").toString(), {n.value("root").toString(), n.value("stack").toString()});
             return;
         }
         // A loose item's Ready for PR card, ready again at a new commit (a
@@ -62,7 +63,7 @@ Notifier::Notifier(Automation* automation, Config* config, QObject* parent)
                  n.value("pr_url").toString().isEmpty()
                      ? tr("Queue: %1 is ready for a PR").arg(n.value("title").toString())
                      : tr("Queue: %1 has a fix to push to its PR").arg(n.value("title").toString()),
-                 n.value("reason").toString());
+                 n.value("reason").toString(), item);
             return;
         }
         const QString title = kind == "question" ? tr("Queue: %1 asks you").arg(n.value("id").toString())
@@ -73,8 +74,8 @@ Notifier::Notifier(Automation* automation, Config* config, QObject* parent)
                               : n.value("state") == "review" ? tr("Queue: %1 was stopped").arg(n.value("id").toString())
                                                              : tr("Queue: %1 needs you").arg(n.value("id").toString());
         const QString body = n.value("title").toString() + QStringLiteral("\n") + n.value("reason").toString();
-        // Keyed by the worker's pane, so clicking it shows the pane.
-        send(pane.isEmpty() ? QStringLiteral("queue:") + n.value("id").toString() : pane, Kind::NeedsInput, title, body);
+        // Keyed by the worker's pane, so its own notification isn't a second one.
+        send(pane.isEmpty() ? QStringLiteral("queue:") + n.value("id").toString() : pane, Kind::NeedsInput, title, body, item);
     });
 
     auto bus = QDBusConnection::sessionBus();
@@ -193,7 +194,7 @@ QString Notifier::showingName(const QString& paneId) const {
     return {};
 }
 
-void Notifier::send(const QString& paneId, Kind kind, const QString& title, const QString& body) {
+void Notifier::send(const QString& paneId, Kind kind, const QString& title, const QString& body, const QueueItem& item) {
     // Recorded even when no notification service answers, so the rules can
     // be followed (and tested) without one.
     const uint previous = m_delivered.value(paneId).id;
@@ -209,6 +210,8 @@ void Notifier::send(const QString& paneId, Kind kind, const QString& title, cons
     if (!reply.isValid()) return;
     m_paneForNotification.remove(previous);
     m_paneForNotification.insert(reply.value(), paneId);
+    m_itemForNotification.remove(previous);
+    if (!item.root.isEmpty()) m_itemForNotification.insert(reply.value(), item);
     m_delivered[paneId].id = reply.value();
 }
 
@@ -219,6 +222,7 @@ void Notifier::withdraw(const QString& paneId) {
     m_delivered.remove(paneId);
     if (id == 0) return;
     m_paneForNotification.remove(id);
+    m_itemForNotification.remove(id);
     m_tokens.remove(id);
     QDBusInterface iface(kService, kPath, kService, QDBusConnection::sessionBus());
     if (iface.isValid()) iface.asyncCall("CloseNotification", id);
@@ -240,5 +244,6 @@ void Notifier::onActionInvoked(uint id, const QString& action) {
     if (!token.isEmpty()) qputenv("XDG_ACTIVATION_TOKEN", token.toUtf8());
     const QString paneId = m_paneForNotification.take(id);
     m_delivered.remove(paneId);
-    emit activatePane(paneId, token);
+    if (const QueueItem item = m_itemForNotification.take(id); !item.root.isEmpty()) emit activateQueueItem(item.root, item.id, token);
+    else emit activatePane(paneId, token);
 }

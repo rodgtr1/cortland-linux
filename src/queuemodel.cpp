@@ -350,6 +350,7 @@ void QueueModel::finish(const QJsonObject& list, const QJsonObject& status) {
         // the folder asked about is gone or isn't one.
         else if (m_error.startsWith(QLatin1String("Invalid arguments")))
             m_error = tr("This pane's folder is gone. Focus a pane in a git repository to see its queue.");
+        m_noRepository = !QFileInfo::exists(m_directory) || m_error.startsWith(QLatin1String("Not in a git repository"));
         m_items = {};
         m_stacks = {};
         m_status.clear();
@@ -363,6 +364,7 @@ void QueueModel::finish(const QJsonObject& list, const QJsonObject& status) {
     }
     const QJsonObject res = list.value(QStringLiteral("result")).toObject();
     m_error.clear();
+    m_noRepository = false;
     m_root = res.value(QStringLiteral("root")).toString();
     m_defaultBranch = res.value(QStringLiteral("default_branch")).toString();
     m_items = res.value(QStringLiteral("items")).toArray();
@@ -600,14 +602,11 @@ QueueOverview::QueueOverview(QObject* parent) : QObject(parent) {
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(120);
     connect(&m_debounce, &QTimer::timeout, this, &QueueOverview::refresh);
-    m_clock.setInterval(30000);
-    connect(&m_clock, &QTimer::timeout, this, &QueueOverview::show);
     connect(QueueEvents::instance(), &QueueEvents::changed, this, [this] {
         m_dirty = true;
         // Not started over: a stream of changes would put it off for good.
         if (m_active && !m_debounce.isActive()) m_debounce.start();
     });
-    connect(QueueEvents::instance(), &QueueEvents::doingChanged, this, &QueueOverview::fixesChanged);
 }
 
 QueueOverview::~QueueOverview() {
@@ -622,10 +621,7 @@ void QueueOverview::setActive(bool on) {
     if (on == m_active) return;
     m_active = on;
     emit activeChanged();
-    if (!m_active) return m_clock.stop();
-    m_clock.start();
-    show();  // the times, as they are by now
-    if (m_dirty) refresh();
+    if (m_active && m_dirty) refresh();
 }
 
 void QueueOverview::setHeld(bool on) {
@@ -657,7 +653,10 @@ void QueueOverview::refresh() {
 
 void QueueOverview::show() {
     if (m_held) return;
-    const QVariantList repos = queue::overviewList(m_answer, QDateTime::currentMSecsSinceEpoch()).toVariantList();
+    QVariantList repos;
+    for (const QJsonValue& r : m_answer.value(QStringLiteral("repos")).toArray())
+        repos << QVariantMap{{QStringLiteral("root"), r[QStringLiteral("root")].toString()},
+                             {QStringLiteral("needsYou"), r[QStringLiteral("needs_you")].toInt()}};
     const int needs = m_answer.value(QStringLiteral("needs_you")).toInt();
     const bool other = repos != m_repos;
     const bool more = needs != m_needsYou || m_error != m_failed || m_loaded != m_answered;
@@ -667,4 +666,11 @@ void QueueOverview::show() {
     m_loaded = m_answered;
     if (other) emit reposChanged();
     if (more) emit changed();
+}
+
+QVariantMap QueueOverview::labels(const QStringList& roots) const {
+    QVariantMap out;
+    const QHash<QString, QString> names = queue::repoLabels(roots);
+    for (auto it = names.cbegin(); it != names.cend(); ++it) out.insert(it.key(), it.value());
+    return out;
 }

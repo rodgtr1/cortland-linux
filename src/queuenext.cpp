@@ -5,6 +5,7 @@
 #include "queuenext.h"
 
 #include <QDateTime>
+#include <QDir>
 #include <QHash>
 #include <QJsonArray>
 #include <QList>
@@ -585,34 +586,6 @@ QString stepHeadline(const QJsonObject& now, qint64 nowMs) {
 }
 
 namespace {
-// An open item in its one line: what the person has to do, else its step.
-QString entryStatus(const QJsonObject& item, qint64 nowMs) {
-    if (const QJsonObject needs = item.value(QStringLiteral("needs")).toObject(); !needs.isEmpty()) {
-        const QString kind = str(needs, "kind");
-        if (kind == QLatin1String("review")) return QStringLiteral("Needs your review");
-        if (kind == QLatin1String("stale")) return QStringLiteral("Its base changed");
-        if (kind == QLatin1String("prompt")) return QStringLiteral("Stopped at a prompt");
-        if (kind == QLatin1String("sandbox")) return QStringLiteral("The sandbox denied something");
-        if (kind == QLatin1String("limit")) return QStringLiteral("Stopped by a usage limit");
-        if (kind == QLatin1String("api_error")) return QStringLiteral("Stopped by an API error");
-        if (kind == QLatin1String("login")) return QStringLiteral("Not logged in");
-        if (kind == QLatin1String("idle")) return QStringLiteral("Went idle without reporting");
-        return QStringLiteral("Needs your answer");
-    }
-    if (item.contains(QStringLiteral("unsent"))) return QStringLiteral("A message to its agent wasn't confirmed");
-    if (const QJsonObject now = item.value(QStringLiteral("step")).toObject(); !str(now, "text").isEmpty()) {
-        const qint64 own = ownTime(now, nowMs);
-        // A round says more than its time, and there's one line.
-        return now.value(QStringLiteral("round")).toInt() > 1 || own < 0 ? stepName(now)
-                                                                        : stepName(now) + QStringLiteral(" · ") + stepTime(own);
-    }
-    const QString state = str(item, "state");
-    if (state == QLatin1String("checking")) return QStringLiteral("Checking");
-    if (state == QLatin1String("review")) return QStringLiteral("Being reviewed");
-    if (state == QLatin1String("blocked")) return QStringLiteral("With its lead");
-    return QStringLiteral("Running");
-}
-
 // "less than a minute ago", "12m ago", "3h ago", "2 days ago".
 QString agoText(qint64 ms) {
     const qint64 mins = qMax<qint64>(0, ms) / (60 * 1000);
@@ -622,138 +595,53 @@ QString agoText(qint64 ms) {
     return QStringLiteral("%1 days ago").arg(mins / (24 * 60));
 }
 
-// More about an entry's next step than its status and button say.
-QStringList moreAbout(const QJsonObject& next) {
-    QStringList out;
-    for (const char* k : {"reason", "note"})
-        if (const QString s = str(next, k); !s.isEmpty()) out << s;
-    return out;
-}
-// An entry's next step, without what the drawer has.
-QJsonObject entryStep(QJsonObject next) {
-    for (const char* k : {"merge", "remains", "ci"}) next.remove(QLatin1String(k));
-    return next;
-}
+}  // namespace
 
-// Accepted work that waits for its PR, or needs the person on it
-// (queue_overview's `ready`), as its entry in overviewList.
-QJsonObject readyEntry(const QJsonObject& r, bool gh) {
+QJsonObject overviewReady(const QJsonObject& r, bool gh) {
     QJsonObject e{{QStringLiteral("id"), r[QStringLiteral("id")]}, {QStringLiteral("title"), r[QStringLiteral("title")]},
                   {QStringLiteral("status"), r.contains(QStringLiteral("pr")) ? QStringLiteral("Accepted, and its PR needs you")
-                                                                              : QStringLiteral("Accepted, ready for a PR")},
-                  {QStringLiteral("role"), QStringLiteral("needs")}, {QStringLiteral("action"), QStringLiteral("review")}};
+                                                                              : QStringLiteral("Accepted, ready for a PR")}};
     const QJsonObject integration = r.value(QStringLiteral("integration")).toObject();
     if (integration.isEmpty()) return e;  // not looked at yet, or an older cortlandd
     const QJsonObject next = nextStep(integration, gh), merge = next.value(QStringLiteral("merge")).toObject();
     if (str(next, "status") != QLatin1String("not_published")) e[QStringLiteral("status")] = str(next, "headline");
     else if (str(merge, "state") == QLatin1String("conflict")) e[QStringLiteral("status")] = str(merge, "headline");
-    e[QStringLiteral("role")] = str(next, "tone");
-    if (const QStringList tip = moreAbout(next); !tip.isEmpty()) e[QStringLiteral("tip")] = tip.join(QLatin1Char('\n'));
-    // With no button on its card, Review opens it.
-    if (!str(next, "label").isEmpty()) e[QStringLiteral("next")] = entryStep(next);
     return e;
 }
 
-// An open PR (queue_overview's `prs`) as its entry in overviewList.
-QJsonObject prEntry(const QJsonObject& p, bool gh, qint64 nowMs) {
+QJsonObject overviewPr(const QJsonObject& p, bool gh, qint64 nowMs) {
     const QJsonObject integration = p.value(QStringLiteral("integration")).toObject(), pr = p.value(QStringLiteral("pr")).toObject(),
                       known = p.value(QStringLiteral("known")).toObject();
     const int number = pr.value(QStringLiteral("number")).toInt();
     const QString label = number ? QStringLiteral("PR #%1").arg(number) : QStringLiteral("PR");
-    const QJsonObject next = nextStep(integration, gh);
-    // Known from before while it can't be asked about: what it said then,
-    // with the step there is now.
-    const QJsonObject said = known.isEmpty() ? next : nextStep(known.value(QStringLiteral("integration")).toObject(), gh);
+    // Known from before while it can't be asked about: what it said then.
+    const QJsonObject said = nextStep(known.isEmpty() ? integration : known.value(QStringLiteral("integration")).toObject(), gh);
     // The title has the number, as a card's first line does.
     QString status = str(said, "headline");
     if (number && status.startsWith(label + QLatin1Char(' '))) status = QStringLiteral("PR") + status.mid(label.size());
-    const QString tone = str(said, "tone");
-    QJsonObject about = next;
-    if (const QString e = str(p, "error"); !e.isEmpty()) about[QStringLiteral("reason")] = QStringLiteral("Couldn't be checked: %1").arg(e);
-    const QStringList tip = moreAbout(about);
     QJsonObject e{{QStringLiteral("id"), p[QStringLiteral("id")]},
                   {QStringLiteral("title"), QStringLiteral("%1 · %2").arg(label, str(p, "title"))},
-                  {QStringLiteral("status"), status},
-                  {QStringLiteral("role"), tone == QLatin1String("run") ? QStringLiteral("running") : tone},
-                  {QStringLiteral("action"), QStringLiteral("pr")},
-                  {QStringLiteral("next"), entryStep(next)},
-                  {QStringLiteral("url"), str(pr, "url")}};
-    if (!tip.isEmpty()) e[QStringLiteral("tip")] = tip.join(QLatin1Char('\n'));
+                  {QStringLiteral("status"), status}};
     if (const qint64 at = msOf(str(known, "at"))) e[QStringLiteral("checked")] = QStringLiteral("Last checked %1").arg(agoText(nowMs - at));
     else if (!known.isEmpty()) e[QStringLiteral("checked")] = QStringLiteral("Not checked lately");
     return e;
 }
-}  // namespace
 
-QJsonArray overviewList(const QJsonObject& overview, qint64 nowMs) {
-    QJsonArray out;
-    const bool gh = overview.value(QStringLiteral("gh")).toBool(true);
-    for (const QJsonValue& v : overview.value(QStringLiteral("repos")).toArray()) {
-        const QJsonObject repo = v.toObject();
-        QJsonArray entries, prs;
-        QSet<QString> withPr;  // units an open PR's entry stands for
-        for (const QJsonValue& p : repo.value(QStringLiteral("prs")).toArray()) {
-            prs << prEntry(p.toObject(), gh, nowMs);
-            withPr.insert(str(p.toObject(), "id"));
+QHash<QString, QString> repoLabels(const QStringList& roots) {
+    QHash<QString, QString> out;
+    for (const QString& root : roots) {
+        const QStringList mine = QDir::cleanPath(root).split(QLatin1Char('/'), Qt::SkipEmptyParts);
+        qsizetype n = 1;
+        for (const QString& other : roots) {
+            if (other == root) continue;
+            const QStringList theirs = QDir::cleanPath(other).split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            qsizetype same = 0;
+            while (same < mine.size() && same < theirs.size() &&
+                   mine[mine.size() - 1 - same] == theirs[theirs.size() - 1 - same])
+                ++same;
+            n = qMax(n, same + 1);
         }
-        for (const QJsonValue& p : repo.value(QStringLiteral("proposals")).toArray())
-            entries << QJsonObject{{QStringLiteral("id"), p[QStringLiteral("id")]}, {QStringLiteral("title"), p[QStringLiteral("title")]},
-                                   {QStringLiteral("status"), QStringLiteral("A proposed plan")},
-                                   {QStringLiteral("role"), QStringLiteral("needs")}, {QStringLiteral("action"), QStringLiteral("plan")}};
-        const QJsonArray items = repo.value(QStringLiteral("items")).toArray();
-        auto moves = [](const QJsonObject& it) {
-            const QString state = str(it, "state");
-            return it.contains(QStringLiteral("needs")) || it.contains(QStringLiteral("unsent")) ||
-                   (state != QLatin1String("draft") && state != QLatin1String("ready"));
-        };
-        auto stackOf = [](const QJsonObject& it) { return str(it.value(QStringLiteral("stack")).toObject(), "id"); };
-        // Each stack's entry: its first item that needs the person, else its
-        // first at work.
-        QHash<QString, QString> shownOf;
-        for (const bool needing : {true, false})
-            for (const QJsonValue& i : items) {
-                const QJsonObject it = i.toObject();
-                const QString stack = stackOf(it);
-                if (!stack.isEmpty() && !shownOf.contains(stack) && moves(it) && (!needing || it.contains(QStringLiteral("needs"))))
-                    shownOf.insert(stack, str(it, "id"));
-            }
-        for (const QJsonValue& r : repo.value(QStringLiteral("ready")).toArray()) {
-            if (shownOf.contains(str(r.toObject(), "id")) || withPr.contains(str(r.toObject(), "id"))) continue;
-            entries << readyEntry(r.toObject(), gh);
-        }
-        for (const QJsonValue& p : std::as_const(prs)) entries << p;
-        int waiting = 0, drafts = 0;
-        for (const QJsonValue& i : items) {
-            const QJsonObject it = i.toObject();
-            const QString stack = stackOf(it), id = str(it, "id");
-            if (shownOf.contains(stack) && shownOf.value(stack) != id) continue;  // its stack's entry stands for it
-            if (!moves(it)) {
-                ++(str(it, "state") == QLatin1String("draft") ? drafts : waiting);
-                continue;
-            }
-            const bool needs = it.contains(QStringLiteral("needs"));
-            const bool blocked = needs && str(it, "state") == QLatin1String("blocked");
-            const bool unsent = !needs && it.contains(QStringLiteral("unsent"));
-            QJsonObject e{{QStringLiteral("id"), id}, {QStringLiteral("title"), str(it, "title")},
-                          {QStringLiteral("status"), entryStatus(it, nowMs)},
-                          {QStringLiteral("role"), blocked || unsent ? QStringLiteral("blocked")
-                                                   : needs           ? QStringLiteral("needs")
-                                                                     : QStringLiteral("running")}};
-            if (needs) e[QStringLiteral("action")] = blocked ? QStringLiteral("answer") : QStringLiteral("review");
-            if (const QJsonObject phase = it.value(QStringLiteral("phase")).toObject(); !phase.isEmpty())
-                e[QStringLiteral("count")] = QStringLiteral("%1 of %2")
-                                                 .arg(phase.value(QStringLiteral("number")).toInt())
-                                                 .arg(phase.value(QStringLiteral("total")).toInt());
-            if (!stack.isEmpty()) e[QStringLiteral("stack")] = str(it.value(QStringLiteral("stack")).toObject(), "title");
-            entries << e;
-        }
-        QJsonObject o{{QStringLiteral("root"), str(repo, "root")}, {QStringLiteral("label"), str(repo, "label")},
-                      {QStringLiteral("entries"), entries}};
-        QStringList idle;
-        if (waiting) idle << QStringLiteral("%1 waiting").arg(waiting);
-        if (drafts) idle << (drafts == 1 ? QStringLiteral("1 draft") : QStringLiteral("%1 drafts").arg(drafts));
-        if (!idle.isEmpty()) o[QStringLiteral("idle")] = idle.join(QStringLiteral(" · "));
-        out << o;
+        out.insert(root, n > mine.size() ? root : mine.mid(mine.size() - n).join(QLatin1Char('/')));
     }
     return out;
 }
@@ -788,7 +676,7 @@ QString overviewText(const QJsonObject& overview, qint64 nowMs) {
         QSet<QString> needing;
         for (const QJsonValue& r : repo.value(QStringLiteral("ready")).toArray()) needing.insert(str(r.toObject(), "id"));
         for (const QJsonValue& p : repo.value(QStringLiteral("prs")).toArray()) {
-            const QJsonObject e = prEntry(p.toObject(), gh, nowMs);
+            const QJsonObject e = overviewPr(p.toObject(), gh, nowMs);
             const QString id = str(e, "id"), checked = str(e, "checked");
             out += QStringLiteral("  %1  %2\n         %3%4%5\n")
                        .arg(id, str(e, "title"), needing.contains(id) ? QStringLiteral("Needs you: ") : QString(), str(e, "status"),
@@ -799,7 +687,7 @@ QString overviewText(const QJsonObject& overview, qint64 nowMs) {
             if (needing.contains(str(r.toObject(), "id"))) out += QStringLiteral("  %1  %2%3\n         Needs you: %4\n")
                        .arg(str(r.toObject(), "id"), str(r.toObject(), "title"),
                             prText(r.toObject().value(QStringLiteral("pr")).toObject()),
-                            r.toObject().contains(QStringLiteral("integration")) ? str(readyEntry(r.toObject(), gh), "status")
+                            r.toObject().contains(QStringLiteral("integration")) ? str(overviewReady(r.toObject(), gh), "status")
                                                                                  : str(r.toObject(), "text"));
         for (const QJsonValue& i : repo.value(QStringLiteral("items")).toArray()) {
             const QJsonObject it = i.toObject(), phase = it.value(QStringLiteral("phase")).toObject();

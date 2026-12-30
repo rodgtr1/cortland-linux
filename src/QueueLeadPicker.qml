@@ -18,11 +18,11 @@ Popup {
 
     // Under `anchor`, or over it where that would run off the view.
     property rect at: Qt.rect(0, 0, 0, 0)
-    x: Math.max(qv.px(8), Math.min(at.x, qv.width - width - qv.px(8)))
-    y: at.y + at.height + height <= qv.height ? at.y + at.height : Math.max(0, at.y - height)
+    x: Math.max(qv.px(8), Math.min(at.x, qv.frame.width - width - qv.px(8)))
+    y: at.y + at.height + height <= qv.frame.height ? at.y + at.height : Math.max(0, at.y - height)
 
     function openFor(what, anchor) {
-        const p = anchor.mapToItem(qv, 0, 0)
+        const p = anchor.mapToItem(qv.frame, 0, 0)
         at = Qt.rect(p.x, p.y, anchor.width, anchor.height)
         target = what
         panes = []
@@ -48,7 +48,7 @@ Popup {
         })
     }
 
-    width: Math.min(picker.qv.width - picker.qv.px(32), picker.qv.px(320))
+    width: Math.min(picker.qv.frame.width - picker.qv.px(32), picker.qv.px(320))
     padding: picker.qv.px(8)
     modal: false
     focus: true

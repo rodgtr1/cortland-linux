@@ -64,8 +64,4 @@ struct OverviewRepo {
 };
 OverviewRepo overviewRepo(const QString& dir, const OverviewIn& in);
 
-// A name for each repository: its folder's, with as many of the folders above
-// it as it takes to tell it from the others ("work/api", "home/api").
-QHash<QString, QString> repoLabels(const QStringList& roots);
-
 }  // namespace queue

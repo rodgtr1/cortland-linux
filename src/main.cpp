@@ -736,8 +736,10 @@ int main(int argc, char* argv[]) {
             if (kind == QLatin1String("queue")) {
                 QueueEvents::instance()->notify(ev.value(QStringLiteral("root")).toString(),
                                                 ev.value(QStringLiteral("renamed")).toArray().toVariantList());
-                if (ev.value(QStringLiteral("needs")).isObject())
-                    QueueEvents::instance()->notifyNeeds(ev.value(QStringLiteral("needs")).toObject().toVariantMap());
+                if (QJsonObject needs = ev.value(QStringLiteral("needs")).toObject(); !needs.isEmpty()) {
+                    needs[QStringLiteral("root")] = ev.value(QStringLiteral("root"));
+                    QueueEvents::instance()->notifyNeeds(needs.toVariantMap());
+                }
                 return;
             }
             const QString sizedSid = multiWindow.applyStateEvent(ev);

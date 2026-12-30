@@ -239,10 +239,11 @@ Rectangle {
                     color: qv.cNeeds
                 }
                 Text {
+                    objectName: "queueProposalWhere:" + (card.proposal.id || "")
                     width: parent.width - qv.px(15)
                     elide: Text.ElideRight
                     textFormat: Text.StyledText
-                    text: qsTr("Proposed plan") + "<font color='" + qv.cSub + "'> · "
+                    text: (qv.repoLabel ? qv.esc(qv.repoLabel) + " · " : "") + qsTr("Proposed plan") + "<font color='" + qv.cSub + "'> · "
                           + (card.phases.length === 1 ? qsTr("1 item") : qsTr("%1 phases").arg(card.phases.length))
                           + " · " + (card.paneOpen ? qsTr("from %1").arg(qv.esc(card.proposal.pane_label || qsTr("an agent")))
                                                    : qsTr("its agent's pane is closed")) + "</font>"

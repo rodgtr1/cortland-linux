@@ -4,8 +4,7 @@ import QtQuick.Layouts
 import QtQuick.Window
 
 // The sidebar beside the icon rail: a 32px header with the panel's name in
-// capitals (the queue's has a second row, its This repo | All switch), and the
-// panel below it.
+// capitals, and the panel below it.
 Rectangle {
     id: sidebar
     color: appTheme.mantle
@@ -23,8 +22,7 @@ Rectangle {
     signal openFile(string path, int line, string term)
     signal openTerminal(string directory)
     signal showChanges(string root, string sourceKind, string defaultBranch, string path)
-    // `repo`: a repository opened from the All list, shown there too.
-    signal openQueue(string root, string repo)
+    signal openQueue(string root)
     signal queueOpenWorkers(string title, var paneIds, var done)
     signal queueOpenDiff(string worktree, string base)
     signal queueOpenAgent(string directory, var argv, string title)
@@ -35,12 +33,13 @@ Rectangle {
 
     readonly property alias queuePanel: queuePanel
     readonly property alias queueView: queuePanel.here
-    // The rail's Queue badge: what needs you in the focused pane's
-    // repository, or with All on in every one, kept live while another panel
-    // (or none) shows.
+    // The rail's Queue badge: what needs you in every repository, kept live
+    // while another panel (or none) shows.
     readonly property int queueAttention: queuePanel.attention
     // Palette "Queue: Add item": a new spec for the focused pane's repository.
     function addQueueItem() { queuePanel.addItem() }
+    // The full-width page, for the repository shown here.
+    function openQueuePage() { openQueue(queuePanel.workingDirectory) }
 
     // Puts the cursor in the search field, or the tree, once its panel shows.
     // The proof card's Merge it (ChangesPanel.askMerge).
@@ -108,31 +107,27 @@ Rectangle {
             ToolTip.delay: 600
             ToolTip.text: tip
         }
-        // The queue's repository (or in the All list how many things need you)
-        // and the way to the full-width view. This repo | All is below, in
-        // scopeRow.
+        // The queue's repository and the way to the full-width page.
         Text {
             objectName: "sidebarQueueRepo"
-            readonly property bool list: queuePanel.all && !queuePanel.repo
             visible: sidebar.panel === "queue" && text.length > 0 && width > 16
             anchors.left: headerTitle.right
             anchors.leftMargin: 8
             anchors.right: queueTools.visible ? queueTools.left : parent.right
             anchors.rightMargin: queueTools.visible ? 2 : 6
             anchors.verticalCenter: parent.verticalCenter
-            horizontalAlignment: list ? Text.AlignRight : Text.AlignLeft
-            elide: list ? Text.ElideRight : Text.ElideMiddle
-            text: list ? queuePanel.needsText : queuePanel.repoLabel
-            color: list ? queuePanel.here.cNeeds : appTheme.subtext0
+            elide: Text.ElideMiddle
+            text: queuePanel.here.model.repoName
+            color: appTheme.subtext0
             font.pixelSize: Math.round(11 * config.sidebarTextScale)
             HoverHandler { id: queueRepoHover }
             ToolTip.visible: queueRepoHover.hovered && truncated
             ToolTip.delay: 600
-            ToolTip.text: list ? text : queuePanel.repoLabel
+            ToolTip.text: text
         }
         Row {
             id: queueTools
-            visible: sidebar.panel === "queue" && (queuePanel.all || queuePanel.here.model.root.length > 0)
+            visible: sidebar.panel === "queue" && (queuePanel.hasScope || queuePanel.here.model.root.length > 0)
             anchors.right: parent.right
             anchors.rightMargin: 6
             height: parent.height
@@ -140,8 +135,7 @@ Rectangle {
                 objectName: "sidebarQueueExpand"
                 svg: '<path d="M14 4h6v6M10 20H4v-6M20 4l-7 7M4 20l7-7"/>'
                 tip: qsTr("Open the queue full width")
-                onClicked: sidebar.openQueue(queuePanel.all ? sidebar.directory : queuePanel.here.model.root || sidebar.directory,
-                                             queuePanel.repo)
+                onClicked: sidebar.openQueuePage()
             }
         }
         Row {
@@ -165,26 +159,8 @@ Rectangle {
         }
     }
 
-    // The queue's switch, right under the title row and one header with it: as
-    // high in both modes, so switching moves nothing. No height without it.
-    Rectangle {
-        id: scopeRow
-        visible: sidebar.panel === "queue" && queuePanel.hasScope
-        anchors.top: header.bottom
-        width: parent.width
-        height: visible ? queueScope.height + Math.round(10 * config.sidebarTextScale) : 0
-        color: header.color
-        QueueScope {
-            id: queueScope
-            panel: queuePanel
-            halves: true
-            x: headerTitle.anchors.leftMargin
-            width: parent.width - 2 * x
-        }
-    }
-
     StackLayout {
-        anchors.top: scopeRow.bottom
+        anchors.top: header.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
@@ -227,6 +203,7 @@ Rectangle {
             onOpenWorkers: (title, paneIds, done) => sidebar.queueOpenWorkers(title, paneIds, done)
             onOpenDiff: (worktree, base) => sidebar.queueOpenDiff(worktree, base)
             onOpenAgent: (directory, argv, title) => sidebar.queueOpenAgent(directory, argv, title)
+            onOpenPage: sidebar.openQueuePage()
         }
     }
 

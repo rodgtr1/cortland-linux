@@ -24508,10 +24508,28 @@ private:
             r.gh->say(n, state, branch(n), heads[root], checks, merge);
         }
         QJsonObject overview() { return m.rig.ipc({{"action", "queue_overview"}})["result"].toObject(); }
+        // Each unit there with accepted work: what `queue list --all` says of
+        // it, and the next step of the view it says that from.
         QJsonArray entries(const QString& root) {
-            for (const QJsonValue& v : queue::overviewList(overview(), QDateTime::currentMSecsSinceEpoch()))
-                if (v["root"].toString() == root) return v["entries"].toArray();
-            return {};
+            QJsonArray out;
+            const QJsonObject all = overview();
+            for (const QJsonValue& v : all["repos"].toArray()) {
+                if (v["root"].toString() != root) continue;
+                QStringList withPr;
+                auto add = [&](QJsonObject e, const QJsonValue& unit) {
+                    e["next"] = queue::nextStep(unit["integration"].toObject(), all["gh"].toBool(true));
+                    e["url"] = unit["pr"]["url"];
+                    e["error"] = unit["error"];
+                    out << e;
+                };
+                for (const QJsonValue& p : v["prs"].toArray()) {
+                    withPr << p["id"].toString();
+                    add(queue::overviewPr(p.toObject(), all["gh"].toBool(true), QDateTime::currentMSecsSinceEpoch()), p);
+                }
+                for (const QJsonValue& r : v["ready"].toArray())
+                    if (!withPr.contains(r["id"].toString())) add(queue::overviewReady(r.toObject(), all["gh"].toBool(true)), r);
+            }
+            return out;
         }
         const QJsonObject entry(const QString& root, const QString& unit) {
             for (const QJsonValue& v : entries(root))
@@ -24597,7 +24615,7 @@ private slots:
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 
-    // Accepted work with no PR that conflicts with main: All says and offers
+    // Accepted work with no PR that conflicts with main: the list says and offers
     // what its card does, also as the fix's agent opens, commits and closes,
     // which it hears of by itself. Answering runs no git.
     void queueOverviewSaysAcceptedWorkAsItsCard() {
@@ -24618,7 +24636,7 @@ private slots:
         p.r.elsewhere("main", "daemoncontrol.cpp", MergeRig::dispatch(MergeRig::unready()));
         m.rig.git({"fetch", "-q", "origin"});
         QVERIFY(same());  // origin was asked just now: neither knows yet
-        // The card's Refresh finds it, and All hears of it.
+        // The card's Refresh finds it, and the list hears of it.
         QCOMPARE(queue::nextStep(p.r.view("ssixt", true))["headline"].toString(), QString("Conflict with main · 1 file"));
         QTRY_COMPARE_WITH_TIMEOUT(p.status(m.root, "ssixt"), QString("Conflict with main · 1 file"), 5000);
         QCOMPARE(p.entry(m.root, "ssixt")["next"]["label"].toString(), QString("Fix with an agent"));
@@ -24676,7 +24694,7 @@ private slots:
         QCOMPARE(cortlandd::DaemonServer::queueGitOnMainThreadForTest(), m_queueGitOnMainBefore);
     }
 
-    // What a fix's agent is doing, on its card and in All, which say the same,
+    // What a fix's agent is doing, on its card and in the list, which say the same,
     // and to the windows by itself, without git: each state, its own checks in
     // line and running, and nothing once its pane closes. Never the command.
     void queueSaysWhatAFixsAgentIsDoing() {
@@ -24923,8 +24941,8 @@ private slots:
             QVERIFY(e["next"]["enabled"].toBool());
         };
         stale();
-        const QString tip = p.entry(two, "qpr8a")["tip"].toString();
-        QVERIFY2(tip.startsWith("Couldn't be checked") && tip.contains("GitHub CLI"), qPrintable(tip));
+        const QString error = p.entry(two, "qpr8a")["error"].toString();
+        QVERIFY2(error.contains("GitHub CLI"), qPrintable(error));
         const QJsonObject card = p.card(two, "qpr8a");
         QCOMPARE(card["action"].toString(), QString("refresh"));
 

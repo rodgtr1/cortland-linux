@@ -1,7 +1,9 @@
 #pragma once
 
+#include <QHash>
 #include <QJsonObject>
 #include <QString>
+#include <QStringList>
 
 // The next step for a stack's (or a loose item's) accepted work, from its
 // integration view (queue_list's and queue_show's `integration`; docs/queue.md,
@@ -105,20 +107,15 @@ QString stepHeadline(const QJsonObject& now, qint64 nowMs);
 // needs the person and what's at work, one entry per line or two.
 QString overviewText(const QJsonObject& overview, qint64 nowMs);
 
-// queue_overview's answer as the queue panel's All list (docs/queue.md, "This
-// repo and All"): [{root, label, entries, idle?}], in its order. An entry is
-// {id, title, status, role (needs | blocked | running | done | sub), action?
-// ("answer" | "review" | "plan" | "pr"), count? ("2 of 5"), stack?: its title};
-// a stack is one, at the phase that needs the person, else the one at work.
-// `id` is the item's, or the unit's of accepted work, or the plan's. `idle`:
-// "3 waiting · 1 draft", the items no entry stands for.
-// Accepted work with no open PR (action "review") has its card's headline, or
-// "Accepted, ready for a PR" with nothing in its way, and `next`, nextStep's,
-// when that has a button; `tip?`, as below.
-// An open PR's (action "pr") is "PR #37 · Release notes" with nextStep's
-// headline, and `next`, that step; `url`, the PR's; `tip?`, more about it. When
-// it can't be asked about now, the headline is the last known one, `checked`
-// says how old that is, and `next` is what the PR's card offers: Refresh.
-QJsonArray overviewList(const QJsonObject& overview, qint64 nowMs);
+// One of queue_overview's `ready` (accepted work with no open PR) and of its
+// `prs`: {id, title, status}, status as its card's headline. An open PR's title
+// starts with its number; when it can't be asked about now, the status is the
+// last known one and `checked` says how old that is.
+QJsonObject overviewReady(const QJsonObject& ready, bool gh);
+QJsonObject overviewPr(const QJsonObject& pr, bool gh, qint64 nowMs);
+
+// A name for each repository: its folder's, with as many of the folders above
+// it as it takes to tell it from the others ("work/api", "home/api").
+QHash<QString, QString> repoLabels(const QStringList& roots);
 
 }  // namespace queue

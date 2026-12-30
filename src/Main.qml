@@ -1079,8 +1079,7 @@ ApplicationWindow {
                 // approval already counts through that approval.
                 // Every agent in the inbox counts, panes and headless alike.
                 badge: approvals.count + automation.inboxNeedsYou
-                // Queue items needing you plus proposed plans, for the focused
-                // pane's repository, or every one with All on.
+                // Queue items needing you plus proposed plans, in every repository.
                 queueBadge: config.queueEnabled && !remoteHelper.isRemote ? sidebar.queueAttention : 0
                 onPanelClicked: (id) => win.railClicked(id)
             }
@@ -1104,7 +1103,7 @@ ApplicationWindow {
                 onOpenTerminal: (directory) => win.openTab(null, directory, "")
                 onShowChanges: (root, sourceKind, defaultBranch, path) =>
                     win.openChanges(root, { sourceKind: sourceKind, defaultBranch: defaultBranch, focusPath: path })
-                onOpenQueue: (root, repo) => win.openQueue(root, repo)
+                onOpenQueue: (root) => win.openQueue(root)
                 onQueueOpenWorkers: (title, paneIds, done) => done(win.openQueueWorkers(title, paneIds))
                 onQueueOpenDiff: (worktree, base) => win.openChanges(worktree, { sourceKind: "branch", defaultBranch: base, closeWhenGone: true })
                 onQueueOpenAgent: (directory, argv, title) => win.openWorkerTab(directory, argv, title)
@@ -1516,35 +1515,42 @@ ApplicationWindow {
         return paneId
     }
 
-    // The queue full width for the repository holding `root` (docs/queue.md):
-    // the queue pane already open on it, or a new tab. With All on, every
-    // queue pane shows the same list: whichever is open, with `repo`'s whole
-    // queue in it if that's given.
-    function openQueue(root, repo) {
-        const all = config.queueAllRepos && !remoteHelper.isRemote
-        if (!config.queueEnabled || (!root && !all)) return
-        for (let i = 0; i < grids.count; ++i) {
-            const g = grids.itemAt(i)
-            if (!g) continue
-            for (const v of g.queuePanes()) {
-                if (!all && v.workingDirectory !== root && v.root !== root) continue
-                win.selectTab(i)
-                g.focusPane(v.paneId)
-                if (all) v.panel.showRepo(repo || "")
-                return
-            }
+    // The queue full width (docs/queue.md, "Every repository on one page"), the
+    // one holding `root` first: the page already open, or a new tab. A remote
+    // window's queues each have a pane of their own.
+    function openQueue(root) {
+        const remote = remoteHelper.isRemote
+        if (!config.queueEnabled || (remote && !root)) return
+        const open = showQueuePane(remote ? root : undefined)
+        if (open) {
+            if (!remote && root && open.workingDirectory !== root) open.root = root
+            return
         }
         const paneId = newPaneId()
         const panes = {}
         panes[paneId] = { queue: { root: root || "" } }
         openTab({ tree: paneLayout.leaf(paneId), activePane: paneId, title: "", panes: panes }, "", "")
-        const v = repo && currentGrid ? currentGrid.activeView : null
-        if (v && v.isQueuePane) v.panel.showRepo(repo)
+    }
+    // Shows the queue pane that's open (for `root`, if given); null without one.
+    function showQueuePane(root) {
+        for (let i = 0; i < grids.count; ++i) {
+            const g = grids.itemAt(i)
+            if (!g) continue
+            for (const v of g.queuePanes()) {
+                if (root !== undefined && v.workingDirectory !== root && v.root !== root) continue
+                win.selectTab(i)
+                g.focusPane(v.paneId)
+                return v
+            }
+        }
+        return null
     }
 
-    // The queue full width, with an item selected.
+    // The queue full width, with an item open, in whichever repository it is. A
+    // page that's open already keeps its order.
     function openQueueItem(root, id) {
-        openQueue(root)
+        if (!config.queueEnabled) return
+        if (remoteHelper.isRemote || !showQueuePane()) openQueue(root)
         const v = currentGrid ? currentGrid.activeView : null
         if (v && v.isQueuePane) v.panel.openItem(root, id)
     }
@@ -2935,6 +2941,10 @@ ApplicationWindow {
         function onActivatePane(paneId, token) {
             desktop.raise(win)
             win.focusPaneAnywhere(paneId)
+        }
+        function onActivateQueueItem(root, id, token) {
+            desktop.raise(win)
+            win.openQueueItem(root, id)
         }
         function onWantAttention() { win.alert(0) }
     }

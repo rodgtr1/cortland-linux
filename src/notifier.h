@@ -18,8 +18,8 @@ class TerminalView;
 // agent finishing, a failed command, and a long-running command finishing.
 //
 // Nothing is sent while Cortland is the active window. Clicking a
-// notification focuses the pane it was about; that is the only time Cortland
-// takes focus.
+// notification focuses the pane it was about, or opens the queue item; that is
+// the only time Cortland takes focus.
 //
 // As on the Mac (NotificationCoordinator), each pane has at most one
 // notification: a new one replaces it in place, and it is withdrawn once
@@ -49,6 +49,8 @@ signals:
     // A notification was clicked; `activationToken` (may be empty) lets the
     // window raise itself on Wayland.
     void activatePane(const QString& paneId, const QString& activationToken);
+    // One about a queue item (or a stack) was: the item, in its repository's queue.
+    void activateQueueItem(const QString& root, const QString& id, const QString& activationToken);
     // Ask the window manager to flag the window (Hyprland's urgent hint).
     void wantAttention();
 
@@ -63,7 +65,11 @@ private:
     void onFailureMark(const QString& paneId, bool marked);
     bool allowed(const char* key, bool needsGrace) const;
     bool inForeground() const;
-    void send(const QString& paneId, Kind kind, const QString& title, const QString& body);
+    // A queue item or stack that a notification is about.
+    struct QueueItem {
+        QString root, id;
+    };
+    void send(const QString& paneId, Kind kind, const QString& title, const QString& body, const QueueItem& item = {});
     void withdraw(const QString& paneId);
     void withdrawAll();
 
@@ -81,6 +87,7 @@ private:
     Config* m_config;
     QDateTime m_inactiveSince;
     QHash<uint, QString> m_paneForNotification;
+    QHash<uint, QueueItem> m_itemForNotification;
     QHash<uint, QString> m_tokens;
     bool m_forceBackground = false;
 };

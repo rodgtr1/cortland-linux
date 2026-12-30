@@ -15,6 +15,7 @@
 #include "config.h"
 #include "ipcserver.h"
 #include "queue.h"
+#include "queuenext.h"
 #include "queueoverview.h"
 #include "queuetimeline.h"
 #include "taskboard.h"

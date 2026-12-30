@@ -1,7 +1,7 @@
 import QtQuick
 
 // What a fix's agent is doing (docs/queue.md, "Fix with an agent"), under what
-// it's fixing: on its card, in its drawer and in All. The words are
+// it's fixing: on its card and in its drawer. The words are
 // queuenext.h's fixAgentLine; the time is counted here, from its `since`.
 Row {
     id: row

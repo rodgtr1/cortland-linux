@@ -1,7 +1,6 @@
 #include "queueoverview.h"
 
 #include <QDateTime>
-#include <QDir>
 #include <QJsonArray>
 #include <QSet>
 
@@ -241,25 +240,6 @@ OverviewRepo overviewRepo(const QString& dir, const OverviewIn& in) {
     if (!prs.isEmpty()) out.json[QStringLiteral("prs")] = prs;
     if (!proposals.isEmpty()) out.json[QStringLiteral("proposals")] = proposals;
     if (!in.errors.isEmpty()) out.json[QStringLiteral("errors")] = QJsonArray::fromStringList(in.errors);
-    return out;
-}
-
-QHash<QString, QString> repoLabels(const QStringList& roots) {
-    QHash<QString, QString> out;
-    for (const QString& root : roots) {
-        const QStringList mine = QDir::cleanPath(root).split(QLatin1Char('/'), Qt::SkipEmptyParts);
-        qsizetype n = 1;
-        for (const QString& other : roots) {
-            if (other == root) continue;
-            const QStringList theirs = QDir::cleanPath(other).split(QLatin1Char('/'), Qt::SkipEmptyParts);
-            qsizetype same = 0;
-            while (same < mine.size() && same < theirs.size() &&
-                   mine[mine.size() - 1 - same] == theirs[theirs.size() - 1 - same])
-                ++same;
-            n = qMax(n, same + 1);
-        }
-        out.insert(root, n > mine.size() ? root : mine.mid(mine.size() - n).join(QLatin1Char('/')));
-    }
     return out;
 }
 
