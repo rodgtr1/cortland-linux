@@ -208,7 +208,7 @@ Column {
                     color: passed ? checksList.qv.cDone : busy ? appTheme.warning : checksList.qv.cDanger
                 }
                 Text {
-                    width: parent.width - checksList.qv.px(60)
+                    width: parent.width - checksList.qv.px(27) - Math.max(checksList.qv.px(33), said.implicitWidth)
                     elide: Text.ElideRight
                     text: modelData.name || ""
                     color: checksList.qv.cText
@@ -216,7 +216,10 @@ Column {
                     font.pixelSize: checksList.qv.px(12)
                 }
                 Text {
-                    text: passed ? qsTr("pass") : busy ? qsTr("lock busy") : qsTr("fail")
+                    id: said
+                    objectName: "queueCheckSays:" + modelData.name
+                    // It passed with nothing to run: unchanged since its last pass.
+                    text: passed && modelData.unchanged ? qsTr("unchanged") : passed ? qsTr("pass") : busy ? qsTr("lock busy") : qsTr("fail")
                     color: passed ? checksList.qv.cDone : busy ? appTheme.warning : checksList.qv.cDanger
                     font.family: checksList.qv.mono
                     font.pixelSize: checksList.qv.px(12)

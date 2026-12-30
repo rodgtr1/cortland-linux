@@ -741,6 +741,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         addOverlap();
                         const QString report = readText(queue::reportPath(qdir, it.id));
                         if (!report.isEmpty()) o[QStringLiteral("report")] = report;
+                        if (const QJsonObject c = QJsonDocument::fromJson(it.reportClaims.toUtf8()).object(); !c.isEmpty())
+                            o[QStringLiteral("report_claims")] = c;
                         // The last checks, one entry each (name, state, exit_code, output_tail).
                         const QJsonDocument checks = QJsonDocument::fromJson(
                             readText(queue::reportPath(qdir, it.id).chopped(3) + QStringLiteral(".checks.json")).toUtf8());

@@ -230,7 +230,16 @@ same "unchanged: exit code" "$code" 0
 same "unchanged: steps" "$log" "$(lines build git_tests queue_tests)"
 says "git tests: unchanged since they last passed, skipped"
 says "queue tests: unchanged since they last passed, skipped"
+# The line Cortland reads (docs/queue.md): only when nothing ran, and last.
+marker="cortland-check: unchanged since last pass"
+same "all skipped: the last line" "$(tail -n 1 "$WORK/out")" "$marker"
+rm "$root/build/queue-tests/.last-pass"
+go --changed-only git queue
+same "one skipped: steps" "$log" "$(lines build git_tests queue_tests; lines run queue_tests)"
+says "git tests: unchanged since they last passed, skipped"
+same "one skipped: no marker" "$(grep -cF "$marker" "$WORK/out")" 0
 go git
+same "none skipped: no marker" "$(grep -cF "$marker" "$WORK/out")" 0
 same "without the flag: steps" "$log" "$(lines build git_tests; lines run git_tests)"
 export STUB_VERSION=2
 go --changed-only git

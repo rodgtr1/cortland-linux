@@ -48,6 +48,17 @@ QString checksText(const QJsonObject& item, const QJsonObject& last) {
     return QStringLiteral("%1 of %2 didn't pass").arg(bad).arg(plural(ran.size(), "check", "checks"));
 }
 
+// How many of a pass's checks said they had nothing to run
+// (verify::kUnchangedMarker): ", 4 unchanged since last pass"; empty for none.
+QString unchangedText(const QJsonObject& item, const QJsonObject& last) {
+    if (str(item, "checks") != QLatin1String("pass") || str(last, "outcome") != QLatin1String("pass") ||
+        underWay(item.value(QStringLiteral("checks_explain")).toObject()))
+        return {};
+    const QJsonArray ran = last.value(QStringLiteral("checks")).toArray();
+    const auto n = std::count_if(ran.begin(), ran.end(), [](const QJsonValue& v) { return v[QStringLiteral("unchanged")].toBool(); });
+    return n ? QStringLiteral(", %1 unchanged since last pass").arg(n) : QString();
+}
+
 // "3 screenshots", "1 screenshot and 2 files", "2 files"; empty without any.
 QString evidenceText(const QJsonArray& evidence) {
     const auto shots = std::count_if(evidence.begin(), evidence.end(), [](const QJsonValue& v) {
@@ -137,6 +148,37 @@ QJsonObject reviewerLine(const QJsonObject& item) {
     return line("ask", QStringLiteral("%1 left %2 to you%3").arg(who, what, after), open);
 }
 
+// The current review's entry in the item's reviews, {} for none: an earlier
+// round's isn't it, nor what the lead said of it.
+QJsonObject reviewNow(const QJsonObject& item) {
+    if (!decided(item)) return {};
+    const int round = std::max(1, item.value(QStringLiteral("review_round")).toInt());
+    const QJsonArray reviews = item.value(QStringLiteral("reviews")).toArray();
+    for (qsizetype i = reviews.size() - 1; i >= 0; --i) {
+        const QJsonObject r = reviews.at(i).toObject();
+        if (!str(r, "verdict").isEmpty() && str(r, "by") != QLatin1String("lead"))
+            return r.value(QStringLiteral("round")).toInt(1) == round ? r : QJsonObject();
+    }
+    return {};
+}
+
+// What `from` (report_claims, or a review) says was run or looked at, a line
+// each: never marked as checked. `file` only while it's in the evidence.
+QJsonArray claimLines(const QJsonObject& from, const QJsonArray& evidence) {
+    QJsonArray out;
+    for (const QJsonValue& v : from.value(QStringLiteral("claims")).toArray()) {
+        const QJsonObject c = v.toObject();
+        QJsonObject l = line("note", QStringLiteral("%1: %2").arg(str(c, "what"), str(c, "result")));
+        const QString file = str(c, "file");
+        if (!file.isEmpty() && std::any_of(evidence.begin(), evidence.end(), [&](const QJsonValue& e) {
+                return e[QStringLiteral("name")].toString() == file;
+            }))
+            l[QStringLiteral("file")] = file;
+        out << l;
+    }
+    return out;
+}
+
 }  // namespace
 
 QString modelName(const QString& model) {
@@ -183,32 +225,44 @@ QJsonObject verification(const QJsonObject& item, const QJsonObject& last, const
     if (!whole) return out;
 
     QJsonArray groups;
-    auto group = [&](const char* by, const QJsonObject& l) {
-        if (!str(l, "text").isEmpty())
-            groups << QJsonObject{{QStringLiteral("by"), QLatin1String(by)}, {QStringLiteral("lines"), QJsonArray{l}}};
+    auto group = [&](const char* by, const QJsonObject& l, const QJsonArray& more = {}) {
+        QJsonArray lines;
+        if (!str(l, "text").isEmpty()) lines << l;
+        for (const QJsonValue& m : more) lines << m;
+        if (!lines.isEmpty())
+            groups << QJsonObject{{QStringLiteral("by"), QLatin1String(by)}, {QStringLiteral("lines"), lines}};
     };
+    const QJsonArray files = item.value(QStringLiteral("evidence")).toArray();
+    const QJsonObject review = reviewNow(item), worker = item.value(QStringLiteral("report_claims")).toObject();
     const QJsonObject explain = item.value(QStringLiteral("checks_explain")).toObject();
     const QString checks = str(item, "checks");
     if (checks != QLatin1String("none") && (wasChecked || !explain.isEmpty())) {
         const bool excepted = !checksException(item).isEmpty();
         const bool passed = checks == QLatin1String("pass") && !excepted && !underWay(explain);
         group("cortland", line(passed ? "ok" : checks == QLatin1String("fail") && excepted ? "bad" : "note",
-                               checksText(item, last), {QStringLiteral("checks")}));
+                               checksText(item, last) + unchangedText(item, last), {QStringLiteral("checks")}));
     }
-    group("reviewer", reviewerLine(item));
+    group("reviewer", reviewerLine(item), claimLines(review, files));
     const bool report = !str(item, "report").trimmed().isEmpty();
     const QString state = str(item, "state");
     QStringList open;
     if (!evidence.isEmpty()) open << QStringLiteral("evidence");
     if (report) open << QStringLiteral("report");
     if (!open.isEmpty())
-        group("worker", line("note",
-                             evidence.isEmpty() ? QStringLiteral("Its report")
-                             : report           ? QStringLiteral("%1, and its report").arg(evidence)
-                                                : evidence,
-                             open));
+        group("worker",
+              line("note",
+                   evidence.isEmpty() ? QStringLiteral("Its report")
+                   : report           ? QStringLiteral("%1, and its report").arg(evidence)
+                                      : evidence,
+                   open),
+              claimLines(worker, files));
     else if (state == QLatin1String("review") || state == QLatin1String("done"))
         group("worker", line("note", QStringLiteral("No report")));
+    QJsonArray gaps;
+    for (const auto& [who, from] : {std::pair{QStringLiteral("Worker"), worker}, {QStringLiteral("Reviewer"), review}})
+        for (const QJsonValue& g : from.value(QStringLiteral("not_shown")).toArray())
+            gaps << line("note", QStringLiteral("%1: %2").arg(who, g.toString()));
+    group("not_shown", {}, gaps);
     out[QStringLiteral("groups")] = groups;
     return out;
 }

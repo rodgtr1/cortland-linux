@@ -8189,6 +8189,27 @@ max_auto_rounds = 3
         QVERIFY(!QFileInfo::exists(wt + "/ran"));
     }
 
+    // A check that passed with nothing to run says so with its last line
+    // (verify::kUnchangedMarker); one that failed, or ran something after, or
+    // only says it in passing, doesn't.
+    void verifyKnowsAnUnchangedCheck() {
+        VerifyRig rig;
+        const QString marker = QStringLiteral("echo '%1'").arg(QLatin1String(verify::kUnchangedMarker));
+        rig.setCommands({"echo git tests: skipped; " + marker + "; echo", marker + "; echo 'ran: 5 passed'", marker + "; exit 3",
+                         "echo 'git tests: unchanged since they last passed, skipped'", "echo \"it said $(" + marker + ")\"", "true"}, 10);
+        QSignalSpy finished(rig.model.get(), &VerifyModel::finished);
+        rig.turn();
+        QVERIFY(finished.wait(20000));
+        const QVariantList checks = rig.state_().value("checks").toList();
+        QCOMPARE(checks.size(), 6);
+        for (int i = 0; i < 6; ++i) {
+            QVERIFY2(checks[i].toMap().value("state").toString() == (i == 2 ? "failed" : "passed"), qPrintable(QString::number(i)));
+            const QJsonObject j = verify::checkJson(checks[i].toMap());
+            QVERIFY2(j.value("unchanged").toBool() == (i == 0), qPrintable(QString::number(i)));
+            QCOMPARE(j.contains("unchanged"), i == 0);
+        }
+    }
+
     void verifyRunsRealCommands() {
         VerifyRig rig;
         rig.setCommands({"echo ok; echo \"\x1b[32mgreen\x1b[0m\"", "echo broken >&2; exit 3", "sleep 30"}, 1);

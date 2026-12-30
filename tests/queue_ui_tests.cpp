@@ -413,6 +413,35 @@ QJsonObject fivePassed() {
     for (const char* n : {"build", "app", "queue", "queueui", "panel"}) checks << QJsonObject{{"name", n}, {"state", "passed"}};
     return {{"outcome", "pass"}, {"checks", checks}, {"evidence", QJsonObject{{"revision", kHead}}}};
 }
+// The same item, with what its worker and its reviewer say they ran, and four
+// of its checks with nothing to run.
+QJsonObject withClaims() {
+    QJsonObject o = item();
+    const auto claim = [](const char* what, const char* result, const char* file = nullptr) {
+        QJsonObject c{{"what", what}, {"result", result}};
+        if (file) c["file"] = file;
+        return c;
+    };
+    o["report_claims"] = QJsonObject{{"claims", QJsonArray{claim("bin/test daemon", "674 passed", "after.txt"), claim("The drawer at 240 px", "<b>nothing</b> cut off")}},
+                                     {"not_shown", QJsonArray{"the new failure message was never seen failing"}}};
+    QJsonObject r = o["reviews"][0].toObject();
+    r["claims"] = QJsonArray{claim("The one new test, by itself", "passed"), claim("before.txt against after.txt", "[only](x) the times differ", "before.txt")};
+    r["not_shown"] = QJsonArray{"a restart in the middle of a step"};
+    o["reviews"] = QJsonArray{r};
+    QJsonArray results = o["checks_results"].toArray();
+    for (int i = 1; i < results.size(); ++i) {
+        QJsonObject c = results[i].toObject();
+        c["unchanged"] = true;
+        results[i] = c;
+    }
+    o["checks_results"] = results;
+    return o;
+}
+QJsonObject fourUnchanged() {
+    QJsonObject last = fivePassed();
+    last["checks"] = withClaims()["checks_results"];
+    return last;
+}
 // A stack of three accepted phases, the second with uncommitted changes left
 // behind (its card made as cortlandd makes it).
 QJsonObject stack(const std::function<void(QList<queue::Item>&)>& change = {}) {
@@ -1334,6 +1363,85 @@ private slots:
             // A tap on it again hides it.
             tap(QString("queueVerifiedOpen:") + what, p.find("queueDrawer"));
             QTRY_VERIFY(!p.shown(shows));
+        }
+    }
+
+    // What the worker and the reviewer say they ran: lines in their own groups
+    // once it's open, as they wrote them, and nothing more when it's closed. A
+    // file one names opens as evidence does.
+    void verifiedSaysWhatTheyRan() {
+        for (const int width : {240, 1100}) {
+            Panel p;
+            p.daemon.extra["qrev1"] = Verified::item();
+            p.daemon.lastChecks["qrev1"] = Verified::fivePassed();
+            p.open(width, 1500);
+            // Closed, it's as tall as without a list or a skipped check.
+            QMetaObject::invokeMethod(p.view, "openReview", Q_ARG(QVariant, "qrev1"), Q_ARG(QVariant, false));
+            QTRY_VERIFY(p.text("queueReviewVerifiedText").endsWith("2 files"));
+            p.settle();
+            const qreal boxHeight = p.find("queueReviewCard")->height(), cardHeight = p.find("queueNeedsCard:qrev1")->height();
+            p.daemon.extra["qrev1"] = Verified::withClaims();
+            p.daemon.lastChecks["qrev1"] = Verified::fourUnchanged();
+            p.daemon.changed();
+            QTRY_VERIFY(QJsonDocument::fromVariant(p.view->property("detail")).toJson().contains("report_claims"));
+            p.settle();
+            QCOMPARE(p.find("queueReviewCard")->height(), boxHeight);
+            QCOMPARE(p.find("queueNeedsCard:qrev1")->height(), cardHeight);
+            QSignalSpy opened(p.view, SIGNAL(openFile(QString)));
+            QVERIFY(opened.isValid());
+            const auto textIn = [&](QQuickItem* in, const QString& name) {
+                QQuickItem* i = p.find(name, in);
+                if (i && i->isVisible() && i->property("textFormat").toInt() != Qt::PlainText) return QString("not plain text");
+                return i && i->isVisible() ? i->property("text").toString() : QString();
+            };
+            const auto tapIn = [&](QQuickItem* in, const QString& name) {
+                QQuickItem* i = p.find(name, in);
+                QVERIFY2(i && i->isVisible(), qPrintable(name));
+                QTest::mouseClick(&p.window, Qt::LeftButton, {}, i->mapToScene(QPointF(i->width() / 2, i->height() / 2)).toPoint());
+            };
+            const auto says = [&](QQuickItem* in) {
+                QCOMPARE(textIn(in, "queueVerifiedLine:cortland"), QString("5 checks passed, 4 unchanged since last pass"));
+                QCOMPARE(textIn(in, "queueVerifiedLine:cortland:1"), QString());
+                QCOMPARE(textIn(in, "queueVerifiedLine:reviewer:1"), QString("The one new test, by itself: passed"));
+                QCOMPARE(textIn(in, "queueVerifiedLine:reviewer:2"), QString("before.txt against after.txt: [only](x) the times differ"));
+                QCOMPARE(textIn(in, "queueVerifiedLine:worker:1"), QString("bin/test daemon: 674 passed"));
+                QCOMPARE(textIn(in, "queueVerifiedLine:worker:2"), QString("The drawer at 240 px: <b>nothing</b> cut off"));
+                QCOMPARE(textIn(in, "queueVerifiedLine:not_shown"), QString("Worker: the new failure message was never seen failing"));
+                QCOMPARE(textIn(in, "queueVerifiedLine:not_shown:1"), QString("Reviewer: a restart in the middle of a step"));
+            };
+            const QString shot = width == 240 ? "240" : "full";
+            const QString closed = "5 checks passed · reviewed by Neon · 2 files";
+            QMetaObject::invokeMethod(p.view, "openReview", Q_ARG(QVariant, "qrev1"), Q_ARG(QVariant, false));
+            QTRY_COMPARE(p.text("queueReviewVerifiedText"), closed);
+            p.settle();
+            p.shot("claims-box-closed-" + shot);
+            p.tap("queueReviewVerified");
+            p.settle();
+            p.shot("claims-box-open-" + shot);
+            QQuickItem* box = p.find("queueReviewBox");
+            says(box);
+            tapIn(box, "queueVerifiedOpen:checks");
+            p.settle();
+            p.shot("claims-box-open-output-" + shot);
+            QCOMPARE(p.find("queueCheckSays:build", p.find("queueReviewCheckList", box))->property("text").toString(), QString("pass"));
+            QCOMPARE(p.find("queueCheckSays:queueui", p.find("queueReviewCheckList", box))->property("text").toString(), QString("unchanged"));
+            tapIn(box, "queueVerifiedOpen:file:before.txt");
+            QTRY_COMPARE(opened.count(), 1);
+            QCOMPARE(opened[0][0].toString(), QString("/tmp/none/before.txt"));
+
+            QMetaObject::invokeMethod(p.view, "fullDetails");
+            QTRY_COMPARE(p.text("queueFoldVerifiedSummary"), closed);
+            p.settle();
+            QTest::qWait(250);
+            p.shot("claims-drawer-closed-" + shot);
+            p.tap("queueFoldVerifiedRow");
+            p.settle();
+            p.shot("claims-drawer-open-" + shot);
+            QQuickItem* drawer = p.find("queueDrawer");
+            says(drawer);
+            tapIn(drawer, "queueVerifiedOpen:file:after.txt");
+            QTRY_COMPARE(opened.count(), 2);
+            QCOMPARE(opened[1][0].toString(), QString("/tmp/none/after.txt"));
         }
     }
 

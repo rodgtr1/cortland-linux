@@ -1443,6 +1443,7 @@ Rectangle {
                             verification: drawer.verification
                             opened: drawer.opened
                             onAsked: (what) => drawer.toggleVerified(what)
+                            onFileAsked: (name) => drawer.v.openEvidenceNamed(drawer.d, name)
                             // Each verdict so far, with its sign-off or feedback.
                             Column {
                                 objectName: "queueDrawerReview"
@@ -1505,6 +1506,7 @@ Rectangle {
                             verification: drawer.verification
                             opened: drawer.opened
                             onAsked: (what) => drawer.toggleVerified(what)
+                            onFileAsked: (name) => drawer.v.openEvidenceNamed(drawer.d, name)
                             // Its evidence: pictures as thumbnails in a wrapping
                             // row, other files as links; a tap opens one.
                             Column {
@@ -1593,6 +1595,11 @@ Rectangle {
                                 width: parent.width
                                 text: (drawer.d.report || "").trim()
                             }
+                        }
+                        QueueVerified {
+                            by: "not_shown"
+                            qv: drawer.v
+                            verification: drawer.verification
                         }
                     }
                 }

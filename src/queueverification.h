@@ -20,9 +20,13 @@ namespace queue {
 // known, and then nothing is said of a review it didn't get.
 //
 // Returns {summary, exceptions: [text]}, and `whole` also
-// groups: [{by: cortland | reviewer | worker,
+// groups: [{by: cortland | reviewer | worker | not_shown,
 //           lines: [{mark: ok | bad | ask | note, text,
-//                    open?: [checks | review | evidence | report]}]}].
+//                    open?: [checks | review | evidence | report],
+//                    file?: an evidence file's name}]}].
+// What the worker and the reviewer say they ran (queue::parseClaims) are lines
+// of their own groups, always a "note"; what they say they didn't show is the
+// group `not_shown`.
 //
 // summary: "5 checks passed · reviewed by Neon · 2 files"; the files only
 // when `whole`, as counting them reads the evidence folder. It never says

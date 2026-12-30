@@ -296,13 +296,14 @@ Item {
                         showOutput: box.showVerified && box.showOutput
                     }
                     Repeater {
-                        model: ["reviewer", "worker"]
+                        model: ["reviewer", "worker", "not_shown"]
                         delegate: QueueVerified {
                             required property string modelData
                             by: modelData
                             qv: box.v
                             verification: box.showVerified ? box.verification : null
                             onAsked: (what) => box.v.showVerified(what)
+                            onFileAsked: (name) => box.v.openEvidenceNamed(box.d, name)
                         }
                     }
                 }

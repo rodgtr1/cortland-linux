@@ -210,6 +210,7 @@ run_shards() {  # suite
     return "$first"
 }
 
+ran=0  # whether any suite had to run
 run() {  # suite
     target "$1"
     cd "$dir"
@@ -218,6 +219,7 @@ run() {  # suite
         echo "$1 tests: unchanged since they last passed, skipped"
         return
     fi
+    ran=1
     rm -f .last-pass
     # Without the lock (fd 9): this script holds it while the suite runs, but a
     # process a killed suite leaves behind must not keep it.
@@ -235,3 +237,6 @@ run() {  # suite
 # before any time goes into running the others.
 for s in $suites; do build "$s"; done
 for s in $suites; do run "$s"; done
+# For Cortland, as the last line: this check passed with nothing to run
+# (docs/queue.md, "Checks that had nothing to run").
+[ "$ran" = 1 ] || echo "cortland-check: unchanged since last pass"

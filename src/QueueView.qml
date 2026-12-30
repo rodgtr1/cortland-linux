@@ -1259,6 +1259,10 @@ Rectangle {
         if (isVideo(e) && sel && qm.openEvidenceVideo(sel.id, e.path)) return
         view.openFile(e.path)
     }
+    // One a claim names (verification's `file`): as it's listed now, or nothing.
+    function openEvidenceNamed(detail, name) {
+        openEvidence(((detail && detail.evidence) || []).find(e => e.name === name))
+    }
     // From the review box: the drawer, open at what it's asked for ("review",
     // "evidence", "report" or "checks").
     function showVerified(what) {

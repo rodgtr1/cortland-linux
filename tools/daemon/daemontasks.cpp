@@ -1315,8 +1315,19 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
         w->status = ask ? QStringLiteral("waiting on lead") : QStringLiteral("reported");
         DaemonSession* leadSess = findSessionByPaneId(t->leadPane);
         logToTask(*t, taskboard::label(*w), QStringLiteral("lead"), kind, text);
-        const bool waited =
-            tellLead(caller, t->leadPane, taskboard::label(*w), text, t->id, {{QStringLiteral("type"), kind}});
+        // What a queue item's worker says it ran, beside its report: no one
+        // else's is kept, and what's wrong in it is said, and stops nothing.
+        QJsonObject event{{QStringLiteral("type"), kind}}, listed;
+        if (const QJsonValue v = r.value(QStringLiteral("claims")); !ask && !v.isUndefined()) {
+            queue::Claims claims;
+            const QString qdir = queue::queueDir(queueRootOf(t->leadPane));
+            const auto item = isQueueLead(t->leadPane) ? queue::loadItem(qdir, w->role) : std::nullopt;
+            if (item && item->task == t->id && item->workerId == w->id) claims = queue::parseClaims(qdir, item->id, v.toString());
+            else claims.problems << QStringLiteral("only a queue item's worker can give one");
+            if (!claims.kept.isEmpty()) event[QStringLiteral("claims")] = claims.kept;
+            queue::noteClaims(listed, claims);
+        }
+        const bool waited = tellLead(caller, t->leadPane, taskboard::label(*w), text, t->id, event);
         const bool delivered = waited || (leadSess && leadSess->runsAgent());
         const bool queued = leadSess && !leadSess->exited && !delivered;
         if (!ask) lookAtWorkerFiles(caller, true);
@@ -1327,6 +1338,7 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
             m_verify->releaseHeld(caller);
         }
         QJsonObject result{{QStringLiteral("task"), t->id}, {QStringLiteral("delivered"), delivered}};
+        for (auto i = listed.begin(); i != listed.end(); ++i) result[i.key()] = i.value();
         if (isQueueLead(t->leadPane)) {
             result[QStringLiteral("delivered")] = true;
             result[QStringLiteral("note")] = ask ? QStringLiteral("Cortland's queue has your question; the answer arrives in your input")

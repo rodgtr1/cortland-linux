@@ -143,6 +143,9 @@ struct Item {
     QString weakenedScanned;  // weakened_scanned
     QString weakenedFound;    // weakened_found
     QString weakenedNote;     // weakened_note
+    // report_claims: the list its worker gave with the report (parseClaims),
+    // as compact JSON; cleared when that report no longer stands.
+    QString reportClaims;
     // Added by Cortland: the review of this run.
     QString reviewer;       // the reviewer's worker id ("tk3f9.2")
     QString reviewModel;    // review_model: its model as the sign-off names it ("opus", "gemini-4-neon-medium")
@@ -614,6 +617,25 @@ QString evidenceMime(const QString& name);
 // opened must be a regular file inside the folder; else nothing, and `why`.
 constexpr qint64 kMaxEvidenceBytes = 8 * 1024 * 1024;
 std::optional<QByteArray> readEvidence(const QString& queueDir, const QString& id, const QString& name, QString* why = nullptr);
+
+// The short list a worker's report or a reviewer's verdict can carry (--claims;
+// docs/queue.md, "What they ran"), as sent:
+//   {"claims": [{"what", "result", "file"?}], "not_shown": ["…"]}
+// `kept`: what's right in it, in the same form ({} for nothing), `file` by its
+// name in the item's evidence folder, where it's a regular file now
+// (readEvidence's checks). `problems`: what was left out, and why. The report
+// or verdict stands whatever they are.
+constexpr int kMaxClaims = 5;
+constexpr int kMaxGaps = 3;
+constexpr int kMaxClaimChars = 120;  // a claim's what and result together, or a gap
+struct Claims {
+    QJsonObject kept;
+    QStringList problems;
+};
+Claims parseClaims(const QString& queueDir, const QString& id, const QString& json);
+// What the reply to a report or verdict with a list says of it: `claims` (how
+// many lines were kept) and, when some weren't, `claims_note`.
+void noteClaims(QJsonObject& reply, const Claims& claims);
 
 // "Sort results by updated_at!" → "sort-results-by-updated-at", at most 40
 // characters, "item" when nothing is left.

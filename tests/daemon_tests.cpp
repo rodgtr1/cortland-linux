@@ -11246,6 +11246,135 @@ private slots:
         QVERIFY(agents.ofType(QStringLiteral("queue")).isEmpty());
     }
 
+    // The list a report and a verdict can carry (--claims; docs/queue.md,
+    // "What they ran"): kept with the one it came with and gone with the next
+    // round, said to be wrong when it is, and never in the way of either. Only
+    // the item's worker and its reviewer give one, each its own.
+    void queueReportsAndVerdictsCarryClaims() {
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        // Each gives the list in its file, if the test left one: the worker by
+        // its path, the reviewer on stdin.
+        r.q.rig.write(QStringLiteral("worker.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Do queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\nsleep 1\n"
+                      "echo '{\"claims\":[{\"what\":\"mine\",\"result\":\"ok\"}]}' | "
+                      "\"$CTL\" queue verdict \"$id\" accept 'From the worker.' --claims - >\"$d/worker-verdict.out\" 2>&1\n"
+                      "n=0\nwhile true; do\n  n=$((n+1))\n  set --\n"
+                      "  [ -e \"$d/report-list\" ] && set -- --claims \"$d/report-list\"\n"
+                      "  \"$CTL\" report \"round $n\" \"$@\" >\"$d/report.out\" 2>&1; echo \"exit=$?\" >>\"$d/report.out\"\n"
+                      "  while [ ! -e \"$d/again-$id\" ]; do sleep 0.1; done\n  rm -f \"$d/again-$id\"\ndone\n");
+        r.q.rig.write(QStringLiteral("reviewer.sh"),
+                      "d=$(dirname \"$0\")\nbrief=${!#}\n"
+                      "id=$(grep -o 'Review queue item q[a-z0-9]*' <<<\"$brief\" | head -1 | awk '{print $4}')\n"
+                      "\"$CTL\" report 'not mine to give' --claims \"$d/verdict-list\" >\"$d/reviewer-report.out\" 2>&1\n"
+                      "if [ -e \"$d/verdict-list\" ]; then \"$CTL\" queue verdict \"$id\" \"$(cat \"$d/verdict\")\" --claims - \"$(cat \"$d/verdict-text\")\" "
+                      "<\"$d/verdict-list\" >\"$d/verdict.out\" 2>&1\n"
+                      "else \"$CTL\" queue verdict \"$id\" \"$(cat \"$d/verdict\")\" \"$(cat \"$d/verdict-text\")\" >\"$d/verdict.out\" 2>&1; fi\n"
+                      "sleep 60\n");
+        const QString id = QStringLiteral("qclma"), folder = queue::evidenceDir(r.q.qdir, id);
+        QVERIFY(QDir().mkpath(folder));
+        for (const QString& p : {folder + "/run.txt", r.q.rig.dir.filePath("outside.txt")}) {
+            QFile f(p);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+        }
+        QVERIFY(QFile::link(r.q.rig.dir.filePath("outside.txt"), folder + "/link.txt"));
+        const auto claim = [](const QString& what, const QString& file = {}) {
+            QJsonObject c{{"what", what}, {"result", "ok"}};
+            if (!file.isEmpty()) c["file"] = file;
+            return c;
+        };
+        const auto lists = [&](const char* name, const QJsonObject& o) { r.q.rig.write(name, QJsonDocument(o).toJson()); };
+        const auto linesBy = [&](const QString& by) {
+            QStringList out;
+            for (const QJsonValue& g : r.show(id).value("verification")["groups"].toArray())
+                if (g["by"].toString() == by)
+                    for (const QJsonValue& l : g["lines"].toArray())
+                        out << l["mark"].toString() + ' ' + l["text"].toString() + (l["file"].isString() ? " @" + l["file"].toString() : QString());
+            return out;
+        };
+        const auto inReview = [&](int round) {
+            const auto it = r.item(id);
+            return it->state == queue::State::Review && it->verdict == QLatin1String("send_back") && it->reviewRound == round
+                   && r.show(id)["reviews"].toArray().size() == round;
+        };
+        const auto sendBack = [&] {
+            return r.q.rig.ipc({{"action", "queue_send_back"}, {"id", id}, {"cwd", r.q.root}, {"text", "Again."}})["ok"].toBool();
+        };
+
+        // Round 1: both give one.
+        lists("report-list", {{"claims", QJsonArray{claim("<b>the suite</b>", folder + "/run.txt")}}, {"not_shown", QJsonArray{"never seen failing"}}});
+        lists("verdict-list", {{"claims", QJsonArray{claim("one test")}}, {"not_shown", QJsonArray{"a restart"}}});
+        r.verdict("send_back", "Add the empty case.");
+        r.add(id);
+        QVERIFY(r.q.start()["ok"].toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(inReview(1), 30000);
+        QJsonObject o = r.show(id);
+        QCOMPARE(o["report"].toString(), QString("round 1\n"));
+        QCOMPARE(o.value("report_claims")["claims"].toArray(), QJsonArray{claim("<b>the suite</b>", "run.txt")});
+        QCOMPARE(o.value("reviews")[0]["claims"].toArray(), QJsonArray{claim("one test")});
+        QCOMPARE(o.value("reviews")[0]["text"].toString(), QString("Add the empty case."));
+        QCOMPARE(linesBy("worker").mid(1), QStringList{"note <b>the suite</b>: ok @run.txt"});
+        QCOMPARE(linesBy("reviewer").mid(1), QStringList{"note one test: ok"});
+        QCOMPARE(linesBy("not_shown"), (QStringList{"note Worker: never seen failing", "note Reviewer: a restart"}));
+        // Never as Cortland's, nor in what the checks came to.
+        QCOMPARE(linesBy("cortland").size(), 1);
+        QCOMPARE(o["checks"].toString(), QString("pass"));
+        QByteArray out = r.q.rig.read("report.out");
+        QVERIFY2(out.contains("exit=0") && !out.contains("--claims"), out.constData());
+        QVERIFY(!r.q.rig.read("verdict.out").contains("claims_note"));
+        // Not the worker's to give as a verdict's, nor the reviewer's as a report's, nor anyone else's.
+        QVERIFY(r.q.rig.read("worker-verdict.out").contains("only from the pane of qclma's reviewer"));
+        out = r.q.rig.read("reviewer-report.out");
+        QVERIFY2(out.contains("only a queue item's worker can give one"), out.constData());
+        QVERIFY(!r.q.rig.ipc({{"action", "task_report"}, {"text", "x"}, {"claims", "{}"}})["ok"].toBool());
+        // queue_list says nothing of it.
+        for (const QJsonValue& i : r.q.rig.ipc({{"action", "queue_list"}, {"cwd", r.q.root}}).value("result")["items"].toArray())
+            QVERIFY(!i.toObject().contains("report_claims"));
+
+        // Round 2: gone as it's sent back; then both are wrong, and the report and the verdict are in.
+        QVERIFY(sendBack());
+        QVERIFY(!r.show(id).contains("report_claims"));
+        QVERIFY(linesBy("not_shown").isEmpty());
+        QCOMPARE(linesBy("reviewer").size(), 1);
+        r.q.rig.write("report-list", "ran everything");
+        QJsonArray six;
+        for (int i = 0; i < 6; ++i) six << claim(QString::number(i), i ? QString() : folder + "/link.txt");
+        lists("verdict-list", {{"claims", six}});
+        r.q.rig.write("again-" + id, "");
+        QTRY_VERIFY_WITH_TIMEOUT(inReview(2), 30000);
+        o = r.show(id);
+        QCOMPARE(o["report"].toString(), QString("round 2\n"));
+        QVERIFY(!o.contains("report_claims"));
+        QCOMPARE(linesBy("worker").size(), 1);
+        QCOMPARE(o.value("reviews")[1]["text"].toString(), QString("Add the empty case."));
+        QCOMPARE(linesBy("reviewer").mid(1), (QStringList{"note 0: ok", "note 1: ok", "note 2: ok", "note 3: ok", "note 4: ok"}));
+        QVERIFY(linesBy("not_shown").isEmpty());
+        out = r.q.rig.read("report.out");
+        QVERIFY2(out.contains("it isn't JSON") && out.contains("exit=0"), out.constData());
+        out = r.q.rig.read("verdict.out");
+        QVERIFY2(out.contains("claims has 6, and only the first 5 are kept") && out.contains("claims 1 is kept without its file"), out.constData());
+
+        // Round 3: none, and a list that can't be read isn't in the way either.
+        QVERIFY(sendBack());
+        QVERIFY(QFile::remove(r.q.rig.dir.filePath("verdict-list")));
+        QVERIFY(QFile::remove(r.q.rig.dir.filePath("report-list")) && QDir(r.q.rig.dir.path()).mkdir("report-list"));
+        r.q.rig.write("again-" + id, "");
+        QTRY_VERIFY_WITH_TIMEOUT(inReview(3), 30000);
+        o = r.show(id);
+        QCOMPARE(o["report"].toString(), QString("round 3\n"));
+        QVERIFY(!o.contains("report_claims") && !o.value("reviews")[2].toObject().contains("claims"));
+        QCOMPARE(linesBy("worker").size() + linesBy("reviewer").size() + linesBy("not_shown").size(), 2);
+        out = r.q.rig.read("report.out");
+        QVERIFY2(out.contains("The --claims list isn't sent: couldn't read") && out.contains("exit=0"), out.constData());
+
+        // A retry starts empty.
+        QVERIFY(r.q.rig.ipc({{"action", "queue_retry"}, {"id", id}, {"cwd", r.q.root}})["ok"].toBool());
+        QVERIFY(r.item(id)->reportClaims.isEmpty() && !r.show(id).contains("reviews"));
+    }
+
     // review: send_back sends the feedback itself, the worker's next report
     // gets a fresh review, and after max_review_rounds it's yours.
     void queueReviewerSendsBackUpToMaxRounds() {

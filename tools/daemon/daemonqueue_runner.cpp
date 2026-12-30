@@ -1085,7 +1085,8 @@ bool DaemonServer::queueWorkerEvent(const QString& childId, const QJsonObject& e
             queue::saveItem(qdir, *item);
         queueEndDraft(qdir, *item);  // no question waits now
         if (item->state != queue::State::Running) return true;
-        queueReportCommitted(root, item->id, item->task, lastLog(QStringLiteral("report")));
+        queueReportCommitted(root, item->id, item->task, lastLog(QStringLiteral("report")),
+                             event.value(QStringLiteral("claims")).toObject());
         return true;
     }
     if (type == QLatin1String("question")) {
@@ -1550,7 +1551,7 @@ void DaemonServer::queueWorkerCost(const QString& paneId, double costUsd) {
 // kMaxCommitRounds times a run; after that the checks run anyway and the
 // leftover is recorded on the item (uncommitted) for the review and you.
 void DaemonServer::queueReportCommitted(const QString& root, const QString& id, const QString& task,
-                                        const QString& report) {
+                                        const QString& report, const QJsonObject& claims) {
     QueueRunner& run = m_queues[root];
     if (run.committing.contains(id)) return;  // a report's being looked at already
     const auto item = queue::loadItem(queue::queueDir(root), id);
@@ -1558,7 +1559,7 @@ void DaemonServer::queueReportCommitted(const QString& root, const QString& id, 
     run.committing.insert(id);
     inBackground(
         this, [worktree = item->worktree] { return worktreeStatus(worktree); },
-        [this, root, id, task, report](const WorktreeStatus& st) {
+        [this, root, id, task, report, claims](const WorktreeStatus& st) {
             QueueRunner& q = m_queues[root];
             q.committing.remove(id);
             const QString qdir = queue::queueDir(root);
@@ -1592,6 +1593,8 @@ void DaemonServer::queueReportCommitted(const QString& root, const QString& id, 
                                        .arg(gitguard::fileList(st.unsure));
             if (!queueApply(root, *it, queue::Event::Report)) return;
             it->reported = now();
+            it->reportClaims =
+                claims.isEmpty() ? QString() : QString::fromUtf8(QJsonDocument(claims).toJson(QJsonDocument::Compact));
             ++q.reports[id];  // a review's snapshot from before this is stale
             writeText(queue::reportPath(qdir, id), report + QLatin1Char('\n'));
             queue::saveItem(qdir, *it);

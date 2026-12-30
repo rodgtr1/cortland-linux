@@ -1492,6 +1492,18 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   replay and output (bounded, secrets masked). Nothing rewrites an attempt;
   a retry, a restart or a refresh only adds (the oldest after the first go
   past 200). `queue show` lists them as `check_attempts`.
+- **Checks that had nothing to run:** a check that skips everything because
+  nothing changed (`bin/test --changed-only` here) can say so with one line,
+  the last it prints:
+
+      cortland-check: unchanged since last pass
+
+  It still passes, as ever: only its exit code decides that. How this was
+  verified then says "5 checks passed, 4 unchanged since last pass" once it's
+  opened, and each such check says "unchanged" in the output list. The line
+  counts only word for word, on a line of its own with nothing but blank
+  lines after it, in a check that passed; so a check that goes on to run
+  something isn't taken for one that didn't. No other check is affected.
 - **Suspected intermittent failures are yours:** when a check whose
   `verify.toml` entry sets `tests` and `replay` fails with one test, that
   test runs once more alone (README, Checks). If it passes there, the check
@@ -1635,8 +1647,8 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
 - **Evidence:** each item has an evidence folder,
   `.cortland/queue/reports/<id>/`, made when its run starts. The worker's
   brief says to save screenshots, recordings and other evidence there (not in
-  a scratch folder, which is gone by review) and to cite them in the report
-  by that path. Its sandbox gets that folder read-write (and no more of the
+  a scratch folder, which is gone by review) and to cite them in its list
+  (What they ran) or, by that path, in the report. Its sandbox gets that folder read-write (and no more of the
   main checkout than that and the task folder); the reviewer's gets it
   read-only, and its brief points at it for interface changes. A retry keeps
   what's there: the new run adds to it. `queue show` lists the files
@@ -1648,6 +1660,35 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   checked again as you open it: a regular file, not a link, inside the
   evidence folder (itself not a link), whose content (not its name) is a
   video. Anything else opens in the editor.
+- **What they ran:** a worker's report and a reviewer's verdict can carry a
+  short list of what was run or looked at and how it came out, and of what
+  wasn't shown: `cortland-ctl report "<text>" --claims <file>` and
+  `cortland-ctl queue verdict <id> <verdict> "<text>" --claims <file>`, or
+  `--claims -` for stdin, with the same JSON:
+
+      {"claims": [{"what": "bin/test daemon", "result": "674 passed",
+                   "file": "daemon.txt"}],
+       "not_shown": ["the new message was never seen failing"]}
+
+  - **Limits:** at most 5 claims and 3 gaps (`not_shown`), one line each, up to
+    120 characters (a claim's `what` and `result` together). `file` is
+    optional: a regular file in the item's evidence folder, by its name there
+    or its whole path, held to the checks evidence is opened with (no link,
+    nothing outside the folder).
+  - **When it's wrong,** the report or the verdict goes in all the same, and
+    `cortland-ctl` says what was wrong: an entry that can't be taken is left
+    out, a claim with a bad file is kept without it, and past the limit only
+    the first ones are kept.
+  - **Whose:** only the item's worker, for its report, and its current
+    reviewer, for its verdict; each only its own. They're what an agent says:
+    How this was verified shows them under Worker reported, Reviewer and Not
+    shown, as plain text, never as run by Cortland, and they change neither
+    the checks, a verdict nor what may be accepted.
+  - **For how long:** the worker's is kept on the item (`report_claims`) until
+    it works on (a send back, a resume, a retry, or failed checks that go back
+    to it) or reports again; the reviewer's is in its entry in `reviews`, and
+    only the current round's shows.
+  - The briefs ask for the list, and for no repeat of it in the text.
 - **Reviewing from a remote client:** `queue_item_diff` gives an item's own
   changes (its files and the patch, or one file's) and `queue_evidence_read`
   one picture or text file from its evidence folder, both over the control
@@ -1902,7 +1943,8 @@ stays yours.
   to change it for every item.
 - **One verdict,** with `cortland-ctl queue verdict <id> <verdict> "<text>"`,
   accepted only from that item's current reviewer's pane:
-  - `accept`, with a short sign-off: what it checked, why it passes. Before
+  - `accept`, with a sign-off of at most two sentences: what it judged, and
+    any concern. What it ran goes in its list (What they ran). Before
     adding a fix item the reviewer checks for drift from the original task
     (a fix's brief names the item it fixes): an edge case that was there
     before, or a cleanup beside the goal, is a note in the sign-off, not
@@ -2033,11 +2075,19 @@ stays yours.
 
       How this was verified
       Cortland ran
-        ✓ 5 checks passed                                   Output
+        ✓ 5 checks passed, 4 unchanged since last pass      Output
       Reviewer
         ✓ gemini-4-neon-medium approved 5fb73d5             Read review
+        • The one new test, by itself: passed
       Worker reported
         • 2 files, and its report              Files · Read report
+        • bin/test daemon: 674 passed                       Open
+      Not shown
+        • Worker: the new message was never seen failing
+
+  The lines after an agent's first, and Not shown, are what it listed (What
+  they ran); Open opens the file it named, as the evidence list does, while
+  it's still there. Without a list there are none.
 
   In the drawer each link opens what it names under its line, and hides it
   again; in the review box Output lists the checks there and the rest open
@@ -2499,8 +2549,9 @@ cortland-ctl queue retry <id> [--unsandboxed]  # review|blocked|stale → ready
 cortland-ctl queue allow <id> <path>       # after "sandbox denied": allow <path>, run it again (a host: allow_hosts in config.toml, then retry)
 cortland-ctl queue drop <id|stack> [--remove-worktree]
 cortland-ctl queue start | stop | status
-cortland-ctl queue verdict <id> accept|follow_ups|send_back|needs_you "<text>"
+cortland-ctl queue verdict <id> accept|follow_ups|send_back|needs_you "<text>" [--claims <file | ->]
                                            # the item's reviewer only, from its pane
+cortland-ctl report "<report>" [--claims <file | ->]   # the item's worker (--claims: What they ran)
 cortland-ctl queue answer <id> "<answer>"  # the item's lead only, from its pane
 cortland-ctl queue escalate <id> "<why>" [--reply "<reply>"]   # the item's lead only: the question is yours,
                                            # with the reply it proposes (both take --for <key> after the id)
