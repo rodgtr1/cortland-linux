@@ -1730,7 +1730,8 @@ Variables the shell integration and shims set themselves (not the app):
   `--permission-mode`: insert
   `--permission-mode <default|acceptEdits|auto|bypassPermissions>` after the
   program name (`ask` passes `default` explicitly so Claude's own `auto` default
-  cannot override it).
+  cannot override it). Not when the first argument is `attach`, `logs`, `stop`,
+  `kill`, `rm` or `respawn`: a flag before one of these makes it a prompt.
 - When argv[0]'s basename is `codex` and argv has no approval or sandbox
   flags or reviewer override of its own: insert the mode's flags, such as
   `--sandbox workspace-write --ask-for-approval on-request -c approvals_reviewer=user`,
