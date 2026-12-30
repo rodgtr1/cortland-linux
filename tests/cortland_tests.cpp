@@ -4222,7 +4222,11 @@ private slots:
         for (const taskboard::Worker& w : t.workers) {
             const QString b = taskboard::brief(t, w);
             QVERIFY2(!b.contains("cortland-ctl proof"), qPrintable(w.id));
-            QVERIFY(b.contains("cortland-ctl report"));
+            // A worker reports; a reviewer gives a verdict, never a report.
+            const bool reviewer = taskboard::isQueueReviewer(t, w);
+            QCOMPARE(reviewer, w.role == "reviewer");
+            QCOMPARE(b.contains("cortland-ctl report"), !reviewer);
+            QCOMPARE(b.contains("give your verdict as your part says"), reviewer);
             QVERIFY(b.contains("Messages in <cortland from="));
         }
         // From before the item field: the queue lead alone says so.
