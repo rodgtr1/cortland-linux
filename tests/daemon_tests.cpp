@@ -18715,6 +18715,223 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 1, 6000);
     }
 
+    // The sender hears whether its message waits and why, in the reply and
+    // from cortland-ctl send; the message goes when it would have anyway.
+    void agentMailSaysWhenItWaits() {
+        MailRig m;
+        if (!QFileInfo(m.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a"), busyWhy = QStringLiteral("it is busy: the message goes once it finishes its turn"),
+                      draftWhy = QStringLiteral("its input box may hold text nobody sent");
+        auto reply = [&](const QString& pane, const char* text) {
+            return m.r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_message")},
+                                  {QStringLiteral("pane_id"), pane},
+                                  {QStringLiteral("text"), QString::fromLatin1(text)}})
+                .value(QStringLiteral("result")).toObject();
+        };
+        // What cortland-ctl send prints, on either stream; "!" when it fails.
+        auto said = [&](const QString& pane, const char* text) {
+            QProcess ctl;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), m.r.q.rig.ctrl);
+            ctl.setProcessEnvironment(env);
+            ctl.setProcessChannelMode(QProcess::MergedChannels);
+            ctl.start(m.r.ctl, {QStringLiteral("send"), pane, QString::fromLatin1(text)});
+            const bool done = ctl.waitForFinished(10000) && ctl.exitStatus() == QProcess::NormalExit && ctl.exitCode() == 0;
+            return (done ? QString() : QStringLiteral("!")) + QString::fromUtf8(ctl.readAll());
+        };
+        auto waits = [](const QString& why) { return QStringLiteral("Waiting: %1. Don't send it again.\n").arg(why); };
+
+        const QString pane = m.agent(a);
+        QVERIFY(!pane.isEmpty());
+        // At its prompt: typed at once. The next only waits its turn.
+        QJsonObject r = reply(pane, "first");
+        QVERIFY(!r.contains(QStringLiteral("held")) && !r.contains(QStringLiteral("why")) && !r.contains(QStringLiteral("queued")));
+        r = reply(pane, "second");
+        QVERIFY(!r.contains(QStringLiteral("held")) && !r.contains(QStringLiteral("why")));
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 2, 10000);
+        QTest::qWait(1000);
+        QCOMPARE(said(pane, "third"), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 3, 8000);
+        QTest::qWait(1000);
+
+        // Busy: both the first and the one behind it.
+        m.mode(a, "busy");
+        m.type(pane, "go\r");
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 4, 5000);
+        QTest::qWait(300);
+        r = reply(pane, "while busy");
+        QVERIFY(r.value(QStringLiteral("held")).toBool());
+        QCOMPARE(r.value(QStringLiteral("why")).toString(), busyWhy);
+        QVERIFY(!r.contains(QStringLiteral("queued")));
+        QCOMPARE(said(pane, "behind it"), waits(busyWhy));
+        QTest::qWait(1700);
+        QVERIFY(!m.raw(a).contains("while busy") && !m.raw(a).contains("behind it"));
+        m.mode(a, "");
+        QVERIFY(m.status(pane, QStringLiteral("done")));
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 6, 10000);
+        QVERIFY(m.submitted(a)[4].endsWith(QStringLiteral("while busy</cortland>")));
+        QVERIFY(m.submitted(a)[5].endsWith(QStringLiteral("behind it</cortland>")));
+        QTest::qWait(1000);
+
+        // Behind the person's unsent text.
+        m.type(pane, "mine");
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QStringLiteral("mine"), 5000);
+        r = reply(pane, "behind a draft");
+        QVERIFY(r.value(QStringLiteral("held")).toBool());
+        QCOMPARE(r.value(QStringLiteral("why")).toString(), draftWhy);
+        QCOMPARE(said(pane, "and another"), waits(draftWhy));
+        QTest::qWait(2000);
+        QVERIFY(!m.raw(a).contains("behind a draft"));
+        m.type(pane, "\r");
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 9, 12000);
+        QCOMPARE(m.submitted(a)[6], QStringLiteral("mine"));
+        QCOMPARE(int(m.raw(a).count("behind a draft")), 1);
+
+        // No agent there: as before, and the note is printed.
+        const QString note = QStringLiteral("No agent is running in that pane: the message is queued until one is");
+        const QString typed = m.r.q.rig.dir.filePath(QStringLiteral("no-agent"));
+        const QString plain = m.r.pane(QStringLiteral("exec cat >'%1'").arg(typed));
+        QVERIFY(!plain.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(typed), 5000);
+        r = reply(plain, "to nobody");
+        QVERIFY(r.value(QStringLiteral("queued")).toBool());
+        QCOMPARE(r.value(QStringLiteral("note")).toString(), note);
+        QVERIFY(!r.contains(QStringLiteral("held")) && !r.contains(QStringLiteral("why")));
+        QCOMPARE(said(plain, "nobody still"), note + QLatin1Char('\n'));
+        QTest::qWait(1000);
+        QVERIFY(m.r.q.rig.read(QStringLiteral("no-agent")).isEmpty());
+    }
+
+    // The same for a lead's answer to its worker, in queue answer's JSON.
+    void queueAnswerSaysWhenItWaits_data() {
+        QTest::addColumn<bool>("busy");
+        QTest::newRow("busy") << true;
+        QTest::newRow("at its prompt") << false;
+    }
+    void queueAnswerSaysWhenItWaits() {
+        QFETCH(bool, busy);
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(!r.item(id)->leadDelivered.isEmpty(), 20000);
+        const QString worker = r.show(id).value(QStringLiteral("pane")).toString();
+        QVERIFY(!worker.isEmpty());
+        auto status = [&](const char* token) {
+            return r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("agent_status")}, {QStringLiteral("pane_id"), worker},
+                                {QStringLiteral("status"), QLatin1String(token)}, {QStringLiteral("protocol_version"), 2}})
+                .value(QStringLiteral("ok")).toBool();
+        };
+        QTest::qWait(500);  // its own "done" is in
+        if (busy) QVERIFY(status("busy"));
+        r.q.rig.write(QStringLiteral("lead-reply"), "answer\nThe grid.");
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("lead.out")).contains("}"), 15000);
+        const QByteArray out = r.q.rig.read(QStringLiteral("lead.out"));
+        const QJsonObject said = QJsonDocument::fromJson(out).object();
+        QVERIFY2(said.value(QStringLiteral("answered")).toBool(), out.constData());
+        QCOMPARE(said.contains(QStringLiteral("held")), busy);
+        QCOMPARE(said.contains(QStringLiteral("why")), busy);
+        if (busy) {
+            QVERIFY(said.value(QStringLiteral("held")).toBool());
+            QCOMPARE(said.value(QStringLiteral("why")).toString(),
+                     QStringLiteral("it is busy: the message goes once it finishes its turn"));
+            QTest::qWait(1500);
+            QVERIFY(!r.q.rig.read(QStringLiteral("worker-got")).contains("The grid."));
+            QVERIFY(status("done"));
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("worker-got")).contains("The grid."), 10000);
+    }
+
+    // Windows hear while mail waits on text nobody sent in a pane, and when
+    // that's over; not while its agent works or shows a prompt.
+    void mailHeldNoticeFollowsTheDraft() {
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a");
+        const QString pane = m.agent(a);
+        QVERIFY(!pane.isEmpty());
+        QList<bool> heard;
+        connect(&m.r.q.win, &DaemonControlClient::stateEvent, this, [&](const QJsonObject& e) {
+            if (e.value(QStringLiteral("kind")).toString() == QLatin1String("mail_held") &&
+                e.value(QStringLiteral("paneId")).toString() == pane)
+                heard << e.value(QStringLiteral("held")).toBool();
+        });
+        // As a window opened now has it.
+        auto snapshotSays = [&] {
+            DaemonControlClient other;
+            other.setMultiAttach(true);
+            if (!other.attach(m.r.q.rig.sock, m.r.q.rig.ctrl, false, 3000)) return false;
+            bool held = false;
+            for (const QJsonValue& s : other.snapshot().value(QStringLiteral("sessions")).toObject())
+                if (s.toObject().value(QStringLiteral("paneId")).toString() == pane)
+                    held = s.toObject().value(QStringLiteral("mailHeld")).toBool();
+            other.detach();
+            return held;
+        };
+        using Heard = QList<bool>;
+
+        // Text alone is nothing to say; with mail behind it, it is. Sent: over.
+        m.type(pane, "mine");
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QStringLiteral("mine"), 5000);
+        QTest::qWait(700);
+        QCOMPARE(heard, Heard());
+        QVERIFY(m.send(pane, QStringLiteral("one")));
+        QTRY_COMPARE_WITH_TIMEOUT(heard, Heard{true}, 3000);
+        QVERIFY(snapshotSays());
+        QTest::qWait(1200);
+        QCOMPARE(heard, Heard{true});  // once
+        m.type(pane, "\r");
+        QTRY_COMPARE_WITH_TIMEOUT(heard, (Heard{true, false}), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 2, 10000);
+        QVERIFY(!snapshotSays());
+
+        // Only busy: nothing. A draft there counts from the end of the turn.
+        heard.clear();
+        m.mode(a, "busy");
+        m.type(pane, "go\r");
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 3, 5000);
+        QVERIFY(m.send(pane, QStringLiteral("two")));
+        m.type(pane, "next");
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QStringLiteral("next"), 5000);
+        QTest::qWait(1500);
+        QCOMPARE(heard, Heard());
+        QVERIFY(!snapshotSays());
+        m.mode(a, "");
+        QVERIFY(m.status(pane, QStringLiteral("done")));
+        QTRY_COMPARE_WITH_TIMEOUT(heard, Heard{true}, 3000);
+
+        // Kept by the next cortlandd, for the windows that attach to it.
+        m.r.q.rig.daemon->setBuildIdForTest(QStringLiteral("old-build"));
+        QVERIFY(takeOver(m.r.q.rig));
+        QTRY_VERIFY_WITH_TIMEOUT(snapshotSays(), 5000);
+        QVERIFY(!m.raw(a).contains("two"));
+        m.r.q.status();  // the window is back
+        heard.clear();
+        // Cleared: over, and the mail goes.
+        m.type(pane, "\x03");
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 4, 15000);
+        QVERIFY(m.submitted(a)[3].endsWith(QStringLiteral("two</cortland>")));
+        QTRY_COMPARE_WITH_TIMEOUT(heard, Heard{false}, 3000);
+        QVERIFY(!snapshotSays());
+
+        // A permission prompt over a draft: the notice's keys would answer it.
+        heard.clear();
+        m.type(pane, "under");
+        QTRY_COMPARE_WITH_TIMEOUT(m.box(a), QStringLiteral("under"), 5000);
+        m.mode(a, "menu");
+        QTest::qWait(1000);
+        QVERIFY(m.send(pane, QStringLiteral("three")));
+        QTest::qWait(1500);
+        QCOMPARE(heard, Heard());
+        QVERIFY(!m.raw(a).contains("three"));
+    }
+
     // --- a worker's news reaches its lead once (protocol §13.2) ---------
     //
     // A fake agent leads a task with two headless workers, which report, ask,

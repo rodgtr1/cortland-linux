@@ -703,8 +703,68 @@ bool DaemonServer::mailStillWanted(const QString& paneId, const MailTag& tag) co
     return it && queue::leadHas(*it) && it->leadAsked == tag.stamp && queue::leadOf(*it) == paneId;
 }
 
+agentmail::MailGate DaemonServer::mailGate(const DaemonSession* s, const QList<OutMail>& box, qint64 nowMs, bool* own) const {
+    // Only Cortland's own mail can be in the box, and the pane has shown
+    // it: Enter sends it, and can't send anything of the person's.
+    // It's done for a question, also one behind other mail, which would
+    // otherwise wait there until lead_timeout.
+    const OutMail& m = box.first();
+    const auto questionWaits = [&] {
+        return std::any_of(box.cbegin(), box.cend(), [&](const OutMail& w) {
+            return w.tag.toLead() && mailStillWanted(s->paneId(), w.tag);
+        });
+    };
+    const bool sendsOwn = s->inputBox.onlyMail() && s->totalOutputBytes > s->leftover.outputAt &&
+                          (m.inBox || (!s->leftover.tried && (s->leftover.question || questionWaits())));
+    if (own) *own = sendsOwn;
+    agentmail::MailGate gate;
+    gate.agent = s->runsAgent();
+    gate.state = s->agent ? s->agent->stateName() : QStringLiteral("idle");
+    gate.hookAuthoritative = s->agent && s->agent->hookAuthoritative();
+    gate.draft = s->inputBox.draft() && !sendsOwn;
+    gate.msSinceInput = s->lastUserInputMs > 0 ? nowMs - s->lastUserInputMs : -1;
+    if (gate.agent && gate.state == QLatin1String("ready")) gate.promptOnScreen = promptOnScreen(s);
+    return gate;
+}
+
+QString DaemonServer::lastMailWaits(const QString& paneId) const {
+    const auto box = m_outbox.constFind(paneId);
+    const DaemonSession* s = findSessionByPaneId(paneId);
+    // Behind one being typed: only its turn to wait for.
+    if (box == m_outbox.cend() || box->isEmpty() || box->first().stage != OutMail::Queued || !s || s->exited || !s->pty)
+        return {};
+    // Looked at now: the outbox's own last look (OutMail::held) may be half a
+    // second old, or not have come yet.
+    const agentmail::MailGate gate = mailGate(s, *box, QDateTime::currentMSecsSinceEpoch());
+    return gate.agent ? agentmail::mailHold(gate).why : QString();
+}
+
+void DaemonServer::updateMailHeld(const QString& paneId) {
+    DaemonSession* s = findSessionByPaneId(paneId);
+    if (!s) return;
+    bool held = false;
+    if (const auto box = m_outbox.constFind(paneId); box != m_outbox.cend() && !box->isEmpty() &&
+                                                     box->first().stage == OutMail::Queued && !s->exited && s->pty &&
+                                                     s->inputBox.draft()) {
+        // Only at the agent's prompt: in a turn the keys the notice names
+        // would stop it, and at a permission prompt they'd answer that.
+        const agentmail::MailGate gate = mailGate(s, *box, QDateTime::currentMSecsSinceEpoch());
+        held = gate.agent && gate.draft && gate.state != QLatin1String("working") && !gate.promptOnScreen;
+    }
+    setMailHeld(s, held);
+}
+
+void DaemonServer::setMailHeld(DaemonSession* s, bool held) {
+    if (s->mailHeld == held) return;
+    s->mailHeld = held;
+    pushStateEvent({{QStringLiteral("kind"), QStringLiteral("mail_held")},
+                    {QStringLiteral("paneId"), s->paneId()},
+                    {QStringLiteral("held"), held}});
+}
+
 void DaemonServer::flushOutbox(const QString& paneId) {
     if (m_flushing.contains(paneId)) return;
+    const auto told = qScopeGuard([&] { updateMailHeld(paneId); });
     auto box = m_outbox.find(paneId);
     if (box == m_outbox.end()) return;
     if (box->isEmpty()) {
@@ -778,26 +838,8 @@ void DaemonServer::flushOutbox(const QString& paneId) {
             if (!s->inputBox.mail() && state != QLatin1String("working"))
                 return leftInBox(QStringLiteral("someone typed in the pane before the agent took the message"));
         }
-        // Only Cortland's own mail can be in the box, and the pane has shown
-        // it: Enter sends it, and can't send anything of the person's.
-        // It's done for a question, also one behind other mail, which would
-        // otherwise wait there until lead_timeout.
-        const auto questionWaits = [&] {
-            return std::any_of(box->cbegin(), box->cend(), [&](const OutMail& w) {
-                return w.tag.toLead() && mailStillWanted(paneId, w.tag);
-            });
-        };
-        const bool own = s->inputBox.onlyMail() && s->totalOutputBytes > s->leftover.outputAt &&
-                         (m.inBox || (!s->leftover.tried && (s->leftover.question || questionWaits())));
-        agentmail::MailGate gate;
-        gate.agent = s->runsAgent();
-        gate.state = state;
-        gate.hookAuthoritative = s->agent && s->agent->hookAuthoritative();
-        gate.draft = s->inputBox.draft() && !own;
-        gate.msSinceInput = s->lastUserInputMs > 0 ? nowMs - s->lastUserInputMs : -1;
-        if (gate.agent && state == QLatin1String("ready")) {
-            gate.promptOnScreen = promptOnScreen(s);
-        }
+        bool own = false;
+        const agentmail::MailGate gate = mailGate(s, *box, nowMs, &own);
         const agentmail::MailHold hold = agentmail::mailHold(gate);
         if (!hold.why.isEmpty()) {
             // (Reported once: the Queue's note stays until it's typed.)
@@ -1649,6 +1691,7 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
         return;
     }
     bool queued = !target->runsAgent();
+    bool taken = false;
     taskboard::Worker* fromWorker = nullptr;
     taskboard::Task* fromTask = taskOfWorker(sender, &fromWorker);
     taskboard::Worker* toWorker = nullptr;
@@ -1665,11 +1708,14 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
     const MailTag tag = workerMailTag(paneId, QStringLiteral("answer"));
     if (!sender.isEmpty() && m_parentOf.value(sender) == paneId) {
         // A worker writing to its lead: a wait there takes it.
-        if (tellLead(sender, paneId, label, text, taskId, {{QStringLiteral("type"), QStringLiteral("message")}}, tag))
+        if (tellLead(sender, paneId, label, text, taskId, {{QStringLiteral("type"), QStringLiteral("message")}}, tag)) {
             queued = false;
+            taken = true;
+        }
     } else {
         deliverMail(paneId, agentmail::wrap(label, text, {{QStringLiteral("task"), taskId}}), tag);
     }
+    const QString waits = taken ? QString() : lastMailWaits(paneId);
     if (task) {
         const QString to = (toWorker && toTask == task) ? taskboard::label(*toWorker)
                            : (paneId == task->leadPane) ? QStringLiteral("lead")
@@ -1703,6 +1749,9 @@ void DaemonServer::handlePaneMessage(IpcConnection* conn, const QJsonObject& r, 
         result[QStringLiteral("queued")] = true;
         result[QStringLiteral("note")] =
             QStringLiteral("No agent is running in that pane: the message is queued until one is");
+    } else if (!waits.isEmpty()) {
+        result[QStringLiteral("held")] = true;
+        result[QStringLiteral("why")] = waits;
     }
     conn->reply(ipcOk(result));
 }

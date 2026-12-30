@@ -357,6 +357,11 @@ private:
     // for its lead (tellLead).
     void deliver(const QString& paneId, const QString& envelope, const QJsonObject& event = {});
     void flushOutbox(const QString& paneId);
+    static QString mailHeldNotice();
+    // cortlandd's mail_held for a pane: its notice shown, unless another one
+    // is up (then once that goes), or taken away.
+    void setMailHeld(const QString& paneId, bool held);
+    void showMailHeld(const QString& paneId);
     // Something happened to a worker that its lead may be waiting on, and that
     // is never typed (its agent's state): kept for the next wait.
     void workerEvent(const QString& childId, QJsonObject event);
@@ -581,6 +586,9 @@ private:
     std::function<QStringList(const QString&)> m_turnFiles;
     // The last proof each pane that isn't a task's worker sent (proof::toJson).
     QHash<QString, QJsonObject> m_paneProofs;
+    // Panes whose mail cortlandd holds for unsent text there, and whether
+    // their notice has been shown (one the person closed stays closed).
+    QHash<QString, bool> m_mailHeld;
     QList<QJsonObject> m_keptProofs;
     prooffiles::Keeper m_proofFiles;  // of the proofs taken here
     // Deletes the files of the ones that can't be opened any more.
