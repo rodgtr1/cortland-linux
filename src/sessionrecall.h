@@ -115,6 +115,22 @@ std::optional<Agent> agentForLog(const QString& path, const Roots& roots);
 // reads it.
 bool isAgentLog(const QString& path, const Roots& roots);
 
+// The log of `conversation` ("claude:<id>", "codex:<id>", "agy:<id>"), held open:
+// found by its id under that agent's own folders in `roots`. Not ok when there's
+// none, or it's not a plain file there (nothing in the way is a link). Read it at
+// path(); `logPath` is where it is.
+struct HeldLog {
+    std::shared_ptr<int> fd;
+    Agent agent = Agent::Claude;
+    QString logPath;
+    bool ok() const { return !!fd; }
+    QString path() const { return QStringLiteral("/proc/self/fd/%1").arg(*fd); }
+};
+HeldLog findConversation(const QString& conversation, const Roots& roots);
+// The folder it began in, as its log says; for agy, its sandbox's workspace.
+// Empty when that isn't known.
+QString conversationFolder(const HeldLog& log);
+
 // $XDG_CACHE_HOME/cortland, or <home>/.cache/cortland. `home` defaults to the
 // real one; tests pass their own.
 QString defaultCacheDirectory(const QString& home = {});
@@ -361,11 +377,22 @@ enum class Role { User, Assistant, Tool };
 struct Turn {
     Role role = Role::User;
     QString text;
-    QDateTime when{};  // set by tail() only
+    QDateTime when{};  // set by tail() and discussion() only
     bool operator==(const Turn&) const = default;
 };
 
 QList<Turn> turns(const QString& logPath);
+
+// What was said, for an agent that takes the conversation over (docs/queue.md,
+// "New lead"): as turns(), with no tool calls, plus what the preview leaves out
+// and it needs: messages sent while Claude was working, workers' questions and
+// verdicts (<cortland …>), and pasted text. No subagents' lines.
+QList<Turn> discussion(const QString& logPath);
+// As text: who spoke, when, and what they said.
+QString discussionText(const QList<Turn>& turns, Agent agent);
+// Its first `first` and last `last` characters when it's longer than both, with
+// a line between that says how much was left out.
+QString cutMiddle(const QString& text, qsizetype first, qsizetype last);
 
 // A session's opening exchange: the first genuine prompt (injected wrappers
 // skipped) and the agent's first prose reply after it, each cut to `maxChars`.

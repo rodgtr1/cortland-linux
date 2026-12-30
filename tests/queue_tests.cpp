@@ -4312,7 +4312,7 @@ private slots:
         for (const char* a : {"queue_ready", "queue_accept", "queue_send_back", "queue_retry", "queue_drop", "queue_start",
                               "queue_stop", "queue_order", "queue_template", "queue_verdict", "queue_answer",
                               "queue_escalate", "queue_overrule", "queue_proposal_add", "queue_proposal_change",
-                              "queue_proposal_discard", "queue_set_lead", "queue_lead_panes",
+                              "queue_proposal_discard", "queue_set_lead", "queue_new_lead", "queue_lead_panes",
                               "queue_start_fix", "queue_rerun_ci", "queue_update_branch", "queue_stack_pr", "queue_item_diff", "queue_evidence_read"})
             QVERIFY(!agentMay(QLatin1String(a)));
     }

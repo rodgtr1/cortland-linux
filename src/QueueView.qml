@@ -426,6 +426,7 @@ Rectangle {
     Connections {
         target: qm
         function onChanged() {
+            for (const pane in view.newLeads) if (view.newLeads[pane].started) view.setNewLead(pane, null)
             view.settlePrProblems()
             view.settlePreview()
             if (view.selected && view.sel === null && qm.loaded) view.closeDrawer()
@@ -451,6 +452,22 @@ Rectangle {
     }
     // The lead picker under `anchor`, for `target`: {id (an item or a stack), stack?, lead?}.
     function changeLead(target, anchor) { leadPicker.openFor(target, anchor) }
+    // New leads asked for here, by the closed lead's pane: {} until cortlandd
+    // has answered and the queue shows it, {error} when it couldn't start.
+    property var newLeads: ({})
+    function setNewLead(pane, state) {
+        const all = Object.assign({}, newLeads)
+        if (state) all[pane] = state
+        else delete all[pane]
+        newLeads = all
+    }
+    // An agent that takes over all `pane` led, of which `id` is one.
+    function newLead(id, pane) {
+        if (newLeads[pane] && !newLeads[pane].error) return
+        setNewLead(pane, {})
+        act("queue_new_lead", id, {}, () => { setNewLead(pane, { started: true }); qm.refresh() },
+            err => setNewLead(pane, { error: err || qsTr("that didn't work") }))
+    }
     // A question to cortlandd that says nothing either way.
     function ask(action, id, extra, then) {
         qm.request(Object.assign({ action: action, id: id }, extra || {}), (ok, res) => { if (ok) then(res) })

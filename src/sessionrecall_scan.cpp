@@ -17,8 +17,10 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSaveFile>
+#ifdef QT_SQL_LIB
 #include <QSqlDatabase>
 #include <QSqlQuery>
+#endif
 #include <QUrl>
 #include <atomic>
 #include <QTextBoundaryFinder>
@@ -28,7 +30,9 @@
 #include <cstring>
 #include <limits>
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace sessionrecall {
 
@@ -578,6 +582,10 @@ struct AgySummary {
 // One row of <root>/conversation_summaries.db, opened read-only (agy may be
 // writing it; WAL lets a reader in). A private connection per call, because a
 // scan runs on worker threads and a QSqlDatabase belongs to one thread.
+// cortlandd, which only finds and reads conversations, is built without SQL.
+#ifndef QT_SQL_LIB
+std::optional<AgySummary> agySummary(const QString&, const QString&) { return std::nullopt; }
+#else
 std::optional<AgySummary> agySummary(const QString& root, const QString& conversationId) {
     const QString dbPath = root + QStringLiteral("/conversation_summaries.db");
     if (!QFileInfo(dbPath).isReadable()) return std::nullopt;
@@ -620,6 +628,7 @@ std::optional<AgySummary> agySummary(const QString& root, const QString& convers
     QSqlDatabase::removeDatabase(name);
     return out;
 }
+#endif
 
 // Codex files logs by date (YYYY/MM/DD), three levels down. Linked
 // directories are not followed, and the walk stops at a depth no layout
@@ -921,6 +930,60 @@ QList<DiscoveredLog> discoverLogs(const Roots& roots) {
     addFolders(roots.piSessions, Agent::Pi);
     return logs;
 }
+
+} // namespace scanner
+
+HeldLog findConversation(const QString& conversation, const Roots& roots) {
+    static const QRegularExpression valid(QStringLiteral("^(claude|codex|agy):([A-Za-z0-9][A-Za-z0-9._-]{0,127})$"));
+    const auto m = valid.match(conversation);
+    if (!m.hasMatch()) return {};
+    const Agent agent = *agentFromName(m.captured(1));
+    const QString id = m.captured(2);
+    QStringList under;
+    if (agent == Agent::Claude) under << roots.claudeProjects;
+    else if (agent == Agent::Codex) under << roots.codexSessions;
+    else under << roots.agyRoot << sandboxAgyRoots(roots.agySandboxes);
+    for (const scanner::DiscoveredLog& log : scanner::discoverLogs(roots)) {
+        if (log.agent != agent) continue;
+        const QString file = log.path.section(QLatin1Char('/'), -1);
+        const bool named = agent == Agent::Claude  ? file == id + QStringLiteral(".jsonl")
+                           : agent == Agent::Codex ? file.endsWith(QLatin1Char('-') + id + QStringLiteral(".jsonl"))
+                                                   : log.path.section(QLatin1Char('/'), -4, -4) == id;
+        if (!named) continue;
+        const int fd = ::open(QFile::encodeName(log.path).constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        HeldLog held{std::shared_ptr<int>(new int(fd), [](int* p) { ::close(*p); delete p; }), agent, log.path};
+        // Where what was opened really is: a link on the way leads elsewhere.
+        struct stat st {};
+        const QString real = QFile::symLinkTarget(held.path());
+        const bool plain = std::any_of(under.cbegin(), under.cend(), [&](const QString& root) {
+            return log.path.startsWith(root + QLatin1Char('/')) &&
+                   real == QFileInfo(root).canonicalFilePath() + log.path.mid(root.size());
+        });
+        if (plain && ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) return held;
+    }
+    return {};
+}
+
+QString conversationFolder(const HeldLog& log) {
+    if (!log.ok()) return {};
+    if (log.agent == Agent::Agy) {
+        const qsizetype at = log.logPath.indexOf(kSandboxAgyRoot + QStringLiteral("/brain/"));
+        return at < 0 ? QString() : sandboxWorkspace(log.logPath.left(at + kSandboxAgyRoot.size()));
+    }
+    QString cwd;
+    int lines = 0;
+    forEachLine(log.path(), scanner::kMaxBytesPerLine, [&](const QByteArray& line, qint64, bool) {
+        if (const auto o = detail::jsonObject(line)) {
+            cwd = o->value(QLatin1String("cwd")).toString();
+            if (cwd.isEmpty()) cwd = o->value(QLatin1String("payload")).toObject().value(QLatin1String("cwd")).toString();
+        }
+        return cwd.isEmpty() && ++lines < scanner::kMaxLinesPerFile;
+    });
+    return cwd;
+}
+
+namespace scanner {
 
 QList<Record> scan(const Roots& roots) {
     QList<Record> records;

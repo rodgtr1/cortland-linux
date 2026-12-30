@@ -25286,6 +25286,169 @@ private slots:
         QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("id").toString(), QString("q9"));
     }
 
+    // New lead (docs/queue.md, "New lead"), on the stack and in the drawer: each
+    // thing its line says, with its button or none, and one start per click.
+    // With no new_lead from cortlandd (an older one), Change lead…, as the
+    // tests above have it.
+    void queueLeadLineStartsANewLead() {
+        AgentInboxModel agents;
+        auto row = [](const char* word, const char* bucket) {
+            return QVariantMap{{"paneId", "new-1"}, {"stateWord", word}, {"bucketName", bucket}};
+        };
+        QQmlPropertyMap automation;
+        automation.insert("inboxModel", QVariant::fromValue(&agents));
+        auto starting = [](const char* step, bool discussion, int items) {
+            return QVariantMap{{"step", step}, {"discussion", discussion}, {"items", items},
+                               {"since", QDateTime::currentDateTimeUtc().addSecs(-20).toString(Qt::ISODateWithMs)}};
+        };
+        const QVariantMap closed{{"pane", "old-1"}, {"label", "#1"}, {"open", false}, {"agent", false}, {"new_lead", true}};
+        QVariantMap gone = closed;
+        gone["open"] = true;
+        const QVariantMap fresh{{"pane", "new-1"}, {"label", "Lead"}, {"open", true}, {"agent", true}};
+        auto with = [](QVariantMap lead, const QVariantMap& start) { lead["starting"] = start; lead.remove("new_lead"); return lead; };
+
+        for (const int width : {1000, 320}) for (const bool drawer : {false, true}) {
+            agents.setRows({});
+            QueueHarness h(width);
+            QVERIFY(h.view);
+            h.window.rootContext()->setContextProperty("automation", &automation);
+            QVERIFY(QTest::qWaitForWindowExposed(&h.window));
+            const QString name = drawer ? "queueDrawerLead" : "queueTrackLead:s";
+            auto text = [&](const QString& part) {
+                QQuickItem* i = h.find(name + part);
+                return i && i->isVisible() ? i->property("text").toString() : QString();
+            };
+            auto button = [&]() -> QQuickItem* {
+                QQuickItem* b = h.find(name + ":change");
+                return b && b->isVisible() ? b : nullptr;
+            };
+            auto shot = [&](const char* what) {
+                if (const QString to = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !to.isEmpty()) {
+                    QTest::qWait(300);
+                    h.window.grabWindow().save(QString(to).replace(".png", QString("-newlead-%1-%2-%3.png")
+                        .arg(drawer ? "drawer" : "stack", width == 1000 ? "wide" : "sidebar", what)));
+                }
+            };
+            auto show = [&](const QVariantMap& lead) {
+                if (drawer) {
+                    FakeQueueModel::s_result = {{"item", QVariantMap{{"id", "q3"}, {"lead_pane", lead}}}};
+                    FakeQueueModel::s_requestOk = true;
+                }
+                QVariantMap v = FakeQueueModel::s_view;
+                QVariantList tracks = v["tracks"].toList();
+                QVariantMap t = tracks[0].toMap();
+                t["lead_pane"] = lead;
+                tracks[0] = t;
+                v["tracks"] = tracks;
+                h.setView(v);
+                if (drawer) QMetaObject::invokeMethod(h.view, "loadDetail");
+            };
+            auto reset = qScopeGuard([] {
+                FakeQueueModel::s_requestOk = false;
+                FakeQueueModel::s_defer = false;
+                FakeQueueModel::s_pending.clear();
+                FakeQueueModel::s_result.clear();
+            });
+            show(closed);
+            if (drawer) {
+                QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
+                QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+                QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            } else if (width == 320) {
+                QMetaObject::invokeMethod(h.view, "toggleExpanded", Q_ARG(QVariant, "s"));
+            }
+            QTRY_COMPARE(text(":problem"), QString("Lead closed · questions come to you"));
+            QVERIFY(button());
+            QCOMPARE(button()->property("text").toString(), QString("New lead"));
+            shot("1-closed");
+            show(gone);
+            QTRY_COMPARE(text(":problem"), QString("No agent in the lead's pane · questions come to you"));
+            QCOMPARE(button()->property("text").toString(), QString("New lead"));
+            shot("2-no-agent");
+
+            // The click: said at once, before cortlandd answers; another does nothing.
+            show(closed);
+            QTRY_COMPARE(text(":problem"), QString("Lead closed · questions come to you"));
+            FakeQueueModel::s_defer = true;
+            FakeQueueModel::s_requests.clear();
+            QQuickItem* pressed = button();
+            h.tap(pressed);
+            QTRY_COMPARE(text(":starting"), QString("New lead · gathering the discussion…"));
+            QVERIFY(!button());
+            QVERIFY(text(":problem").isEmpty());
+            QVERIFY(h.find(name + ":pulse")->isVisible());
+            h.tap(h.find(name + ":starting"));
+            QMetaObject::invokeMethod(h.view, "newLead", Q_ARG(QVariant, drawer ? "q3" : "s"), Q_ARG(QVariant, "old-1"));
+            QCOMPARE(FakeQueueModel::s_requests.size(), 1);
+            const QVariantMap req = FakeQueueModel::s_requests.first().toMap();
+            QCOMPARE(req.value("action").toString(), QString("queue_new_lead"));
+            QCOMPARE(req.value("id").toString(), QString(drawer ? "q3" : "s"));
+            shot("3-gathering");
+
+            // It couldn't: why, and New lead again.
+            FakeQueueModel::s_requestOk = false;
+            FakeQueueModel::flush();
+            FakeQueueModel::s_defer = false;
+            QTRY_COMPARE(text(":problem"), QString("Couldn't start a new lead: fake"));
+            QCOMPARE(button()->property("text").toString(), QString("New lead"));
+            shot("4-failed");
+
+            // As cortlandd says it, whoever clicked.
+            show(with(closed, starting("gathering", false, 3)));
+            QTRY_COMPARE(text(":starting"), QString("New lead · gathering the discussion…"));
+            QVERIFY(!button());
+            agents.setRows({row("working", "working")});
+            show(with(fresh, starting("reading", true, 3)));
+            static const QRegularExpression both("^New lead · reading the discussion and 3 items · 2\\ds$");
+            QTRY_VERIFY2(both.match(text(":starting")).hasMatch(), qPrintable(text(":starting")));
+            QVERIFY(!button());
+            shot("5-reading");
+            const QString was = text(":starting");  // it counts
+            QTRY_VERIFY(text(":starting") != was);
+            QSignalSpy went(h.view, SIGNAL(goToPane(QString)));
+            QVERIFY(went.isValid());
+            h.tap(h.find(name + ":starting"));
+            QTRY_COMPARE(went.size(), 1);
+            QCOMPARE(went.first().first().toString(), QString("new-1"));
+            show(with(fresh, starting("reading", false, 3)));
+            QTRY_VERIFY2(text(":starting").startsWith("New lead · reading 3 items · 2"), qPrintable(text(":starting")));
+            shot("6-reading-items");
+            show(with(fresh, starting("reading", true, 1)));
+            QTRY_VERIFY2(text(":starting").startsWith("New lead · reading the discussion and 1 item · "), qPrintable(text(":starting")));
+
+            // It needs you while it reads: the line says that, as today.
+            agents.setRows({row("needs approval", "asking")});
+            // Beside the label, or whole on a row of its own (without the dot)
+            // where the font is too wide for that, and only there.
+            QTRY_VERIFY2(text(":state").endsWith("needs approval"), qPrintable(text(":state")));
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            QQuickItem *line = h.find(name), *label = h.find(name + ":label"), *state = h.find(name + ":state");
+            const QString besideText = " · needs approval";
+            const qreal beside = QFontMetricsF(state->property("font").value<QFont>()).horizontalAdvance(besideText);
+            const bool fits = label->x() + qMin(label->implicitWidth(), 48.0) + beside <= line->width() + 1;
+            QCOMPARE(text(":state"), fits ? besideText : QString("needs approval"));
+            QCOMPARE(state->y(), fits ? 0.0 : label->height());
+            QVERIFY(state->x() + state->width() <= line->width() + 0.5);
+            QVERIFY(state->y() + state->height() <= line->height() + 0.5);
+            QVERIFY(text(":starting").isEmpty());
+            shot("7-needs-you");
+            agents.setRows({row("idle", "quiet")});
+            show(fresh);
+            QTRY_COMPARE(text(":state"), QString(" · idle"));
+            QCOMPARE(text(":label"), QString("Lead"));
+            QVERIFY(text(":starting").isEmpty() && !button());
+            shot("8-leads");
+            // Change lead… is still behind the drawer's ⋯.
+            if (drawer) {
+                show(closed);
+                QTRY_VERIFY(button());
+                h.tap(h.find("queueDrawerReviewMore"));
+                QQuickItem* change = nullptr;
+                QTRY_VERIFY((change = h.find("queueDrawerChangeLead", h.window.contentItem())) && change->isVisible());
+            }
+        }
+    }
+
     // Change lead… (docs/queue.md, "Change the lead"): behind the drawer's ⋯
     // while anything of the item is left to lead. It lists the agent panes
     // cortlandd offers (queue_lead_panes) and None, the current lead checked;

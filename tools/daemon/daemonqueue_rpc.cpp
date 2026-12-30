@@ -1021,8 +1021,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 };
                 // Who leads it: lead_pane. Not for a sandboxed caller that may
                 // not see that pane.
-                auto withLead = [this, c, callerPane](QJsonObject o) {
-                    const QJsonObject lead = queueLeadJson(queue::leadItem(o.take(QStringLiteral("_lead")).toObject()));
+                auto withLead = [this, c, callerPane, root](QJsonObject o) {
+                    const QJsonObject lead = queueLeadJson(root, queue::leadItem(o.take(QStringLiteral("_lead")).toObject()));
                     if (lead.isEmpty()) return o;
                     if (!c->restricted() || maySee(c, findSessionByPaneId(lead.value(QStringLiteral("pane")).toString()),
                                                    findSessionByPaneId(callerPane)))
@@ -1666,6 +1666,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             return fail(e);
         return reply(queueSetLead(root, r.value(QStringLiteral("id")).toString().trimmed().toLower(), to));
     }
+
+    if (action == QLatin1String("queue_new_lead"))
+        return queueNewLead(conn, root, r.value(QStringLiteral("id")).toString().trimmed().toLower());
 
     // The rest name an item (or, for ready and drop, a stack).
     const QString id = r.value(QStringLiteral("id")).toString().trimmed().toLower();
@@ -2412,11 +2415,13 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
         if (!plan) return qFail(why);
         if (const QString e = resolveLead(plan->stack.lead); !e.isEmpty()) return qFail(e);
         queueRecordLeadConversation(plan->stack.lead, plan->stack.leadConversation, plan->stack.leadWorkspace);
+        plan->stack.leadDiscussion.clear();
         for (int i = 0; i < plan->items.size(); ++i) {
             queue::Item& it = plan->items[i];
             it.lead = plan->stack.lead;
             it.leadConversation = plan->stack.leadConversation;
             it.leadWorkspace = plan->stack.leadWorkspace;
+            it.leadDiscussion.clear();  // the plan's own doesn't count
             override(it, i);
             it.created = created(i);
             if (const QString e = queue::plannedPathsError(it); !e.isEmpty()) return qFail(QStringLiteral("%1: %2").arg(it.title, e));
@@ -2501,10 +2506,12 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
         it.lead = owner->lead;
         it.leadConversation = owner->leadConversation;
         it.leadWorkspace = owner->leadWorkspace;
+        it.leadDiscussion = owner->leadDiscussion;
     } else if (const QString e = resolveLead(it.lead); !e.isEmpty()) {
         return qFail(e);
     } else {
         queueRecordLeadConversation(it.lead, it.leadConversation, it.leadWorkspace);
+        it.leadDiscussion.clear();
     }
     if (const QString e = makeReady(it); !e.isEmpty()) return qFail(e);
     if (as.dryRun) return qOk({{QStringLiteral("title"), it.title}, {QStringLiteral("phases"), 1}});

@@ -2151,7 +2151,8 @@ questions; the reviewer checks the work.
   agent in the lead's pane" once that's so.
   - **When questions come to you instead:** "Lead closed · questions come to
     you" or "No agent in the lead's pane · questions come to you", with
-    **Change lead…** beside it (Change the lead, below). A lead whose
+    **New lead** beside it (New lead, below; Change lead… when an older
+    cortlandd runs the queue). A lead whose
     conversation is open in exactly one other pane isn't closed: the line
     names that pane, where the next question goes. Showing it moves nothing.
   - **No line** without a lead, or with nothing unfinished in the stack. When
@@ -2352,7 +2353,6 @@ lead knows what the spec was for, and settles what you'd otherwise ask it.
 ### Change the lead
 
 The lead is yours to hand on: **Change lead…** in the drawer's ⋯ menu, or
-beside a Lead line that says questions come to you, or
 `cortland-ctl queue set-lead <item-or-stack-id> <pane>`, never from an agent's
 pane. The pane is anything `pane` commands take (an id, a short id, a name),
 or `none`. It must be open, run an agent, and not be a worker's or reviewer's
@@ -2361,7 +2361,10 @@ pane of any task (the menu lists only those that may lead, and None).
 - **What moves:** `lead:` on the stack and each of its unfinished items (an
   item names its stack; a loose item, itself), with the new pane's
   `lead_conversation` (and `lead_workspace`), as when the lead follows its
-  conversation. Done and dropped items keep theirs.
+  conversation. Done and dropped items keep theirs. The first lead's
+  conversation, where the work was planned, stays beside it as
+  `lead_discussion`, whoever leads next: it's never overwritten, and a plan's
+  own is ignored. With none, `lead_conversation` is that discussion.
 - **Logged:** "lead moved from pane <old> to pane <new>: set by you" in each
   moved item's task file and answers (`kind: lead_moved`, `by: you`, with
   `from` and `to`).
@@ -2370,6 +2373,39 @@ pane of any task (the menu lists only those that may lead, and None).
   it's yours ("Not asked the lead: you set the lead to none"). One that had
   already come to you (it fell back, or the lead escalated) stays yours.
   From then on, with `none`, every question is yours.
+
+### New lead
+
+When a lead is gone, **New lead** on its line (on the stack and in the drawer)
+starts an agent that reads the original discussion and the items, then leads
+them. It's yours to press, never an agent's.
+
+- **What it leads:** everything unfinished in this repository's queue that the
+  closed lead led, whichever line you pressed, and nothing else.
+- **What it reads:** a brief with each stack's intro and each item's spec,
+  state, answers and report (those stacks' finished phases too), and the
+  original discussion: what you and the first lead said (`lead_discussion`),
+  with workers' questions and without tool calls or their output. Over 400,000
+  characters, its first 100,000 and last 300,000 are kept, with a line that says
+  how much was left out. Cortland finds the discussion by its id in Claude's,
+  Codex's or agy's own folders and follows no link out of them. Without it (its
+  log is gone), the agent reads the items alone.
+- **How it starts:** in a tab named "Lead", in the repository, with `[queue]
+  worker`'s command. A sandboxed lead's successor is sandboxed in the same
+  workspace, or doesn't start; it's given a discussion only if that was held in
+  that workspace. The agent is told to change nothing, to end with a short
+  summary, and to escalate what neither the discussion nor the items settle.
+- **The line** says how far it is: "New lead · gathering the discussion…", then
+  "New lead · reading the discussion and 3 items · 20s" ("reading 3 items"
+  without the discussion), which goes to its pane when tapped, then who leads,
+  as above. If it needs you while it reads, the line says that instead. If it
+  couldn't start, "Couldn't start a new lead: " and why, with New lead again.
+- **Questions:** it has the lead as soon as its agent runs, as Change lead…
+  gives it, so one that waited on the old lead goes to it, once its first turn
+  ends.
+- **Its files**, the brief and the discussion, are in cortlandd's state folder
+  (`~/.local/state/cortland/leads`), readable by you only. They're removed when
+  its pane closes, and any left over when cortlandd starts.
 
 ### Ask an agent
 
