@@ -6672,6 +6672,77 @@ private slots:
         QVERIFY2(!all.contains("\x1b[<"), all.toPercentEncoding().constData());
     }
 
+    // cortlandd's mail_held: the pane's notice comes and goes with it, never
+    // in place of another one. (A picture in CORTLAND_MAIL_SHOT_DIR when it's set.)
+    void mailHeldShowsANoticeInItsPane() {
+        MainWindowRig rig;
+        QVERIFY(rig.window);
+        rig.window->resize(900, 420);
+        QVERIFY(QTest::qWaitForWindowExposed(rig.window));
+        QTRY_COMPARE(rig.tabs(), 1);
+        auto* pane = rig.eval(QString("win.currentGrid.views['%1']").arg(rig.pane(0))).value<TerminalView*>();
+        QVERIFY(pane);
+        QTRY_VERIFY_WITH_TIMEOUT(pane->running(), 15000);
+        const QString id = pane->paneId(), other = "Agent status helper is out of date.";
+        Automation automation;
+        automation.registerPane(pane);
+        auto held = [&](bool on, const QString& of) {
+            automation.applyDaemonStateEvent({{"kind", "mail_held"}, {"paneId", of}, {"held", on}});
+        };
+        auto snapshot = [&](bool on) {
+            QJsonObject session{{"paneId", id}, {"state", "done"}, {"changedAtMs", QDateTime::currentMSecsSinceEpoch()}};
+            if (on) session["mailHeld"] = true;
+            automation.applyDaemonSnapshot({{"sessions", QJsonObject{{"s1", session}}}});
+        };
+
+        held(true, "another-pane");
+        QCOMPARE(pane->notice(), QString());
+        held(true, id);
+        const QString notice = pane->notice();
+        QCOMPARE(notice, QString("Messages from other agents are waiting: send or clear what you've typed "
+                                 "(Enter, Ctrl+C, Ctrl+U, or Esc) to receive them."));
+        if (const QString dir = qEnvironmentVariable("CORTLAND_MAIL_SHOT_DIR"); !dir.isEmpty()) {
+            pane->sendText("\r\r\rhalf a thought");  // below the notice
+            QTest::qWait(700);
+            QVERIFY(rig.window->grabWindow().save(QDir(dir).filePath("mail-held-notice.png")));
+        }
+        held(false, id);
+        QCOMPARE(pane->notice(), QString());
+
+        // Another notice stays, both ways; ours shows once that one is closed.
+        pane->setNotice(other);
+        held(true, id);
+        QCOMPARE(pane->notice(), other);
+        held(false, id);
+        QCOMPARE(pane->notice(), other);
+        held(true, id);
+        pane->dismissNotice();
+        QCOMPARE(pane->notice(), notice);
+        // One that came over ours isn't taken away with it.
+        pane->setNotice(other);
+        held(false, id);
+        QCOMPARE(pane->notice(), other);
+        pane->dismissNotice();
+        QCOMPARE(pane->notice(), QString());
+        // Closed by the person: it stays closed.
+        held(true, id);
+        pane->dismissNotice();
+        held(true, id);
+        QCOMPARE(pane->notice(), QString());
+        held(false, id);
+
+        // From a snapshot: on, off, and for a pane that opens after it.
+        snapshot(true);
+        QCOMPARE(pane->notice(), notice);
+        snapshot(false);
+        QCOMPARE(pane->notice(), QString());
+        Automation later;
+        later.applyDaemonSnapshot({{"sessions", QJsonObject{{"s1", QJsonObject{{"paneId", id}, {"mailHeld", true}}}}}});
+        QCOMPARE(pane->notice(), QString());
+        later.registerPane(pane);
+        QCOMPARE(pane->notice(), notice);
+    }
+
     // Reattaching replays a pane's old output, which offers nothing; what the
     // server prints from then on does.
     void serverBarIgnoresReplayedOutput() {

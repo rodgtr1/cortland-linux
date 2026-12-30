@@ -2091,21 +2091,33 @@ where LABEL is the calling pane's name, else `#` and its short id (§13.1),
 else `outside Cortland`. In TEXT, control and format
 characters other than newline and tab are removed (CR becomes newline),
 `<cortland` and `</cortland` (any case) lose their `<` to `‹`, and it is cut at
-16000 characters with a marker. Reply `{"ok":true,"result":{"from":LABEL}}`.
+16000 characters with a marker. Reply `{"ok":true,"result":{"from":LABEL}}`,
+with `held: true` and `why` when the message has to wait ("Delivery", below),
+or `queued: true` and a `note` when no agent runs in the pane.
 
 Errors: `"Pane not found"`, `"A pane can't send a message to itself"`, and
 `"That pane is at a shell prompt; messages go only to a running program,
 such as an agent"` (the pane must be a worker started with `command`, or have
 a foreground program other than its shell).
 
-**Delivery.** Messages to a pane are queued and typed in one at a time, as a
-paste followed 150 ms later by Enter, at least 800 ms apart. A message waits
-while the person has pressed a key in that pane within the last 1.5 s, or has
-unsent input there (they typed or pasted since their last Enter, Ctrl+C,
-Ctrl+U, or Esc; Shift+Enter doesn't count as sending). While it waits for
-unsent input, the pane shows a notice saying so. Messages for a pane that
-closes, or whose program ends, are dropped. A worker's message to its lead
-goes to the lead's live `wait_children` instead, when there is one (below).
+**Delivery.** Messages to a pane are queued and typed in one at a time, each
+as one paste, then Enter once the pane has shown it. The next goes once the
+agent has started on that one and is back at its prompt. A message is typed
+only into an agent at its prompt with nothing unsent in its input box: it waits
+while the agent works, while the box may hold text nobody sent (the person's,
+or an earlier message the agent never took), while someone has pressed a key
+there within the last 1.5 s, and while a permission prompt or menu is on
+screen. docs/cortlandd.md, "Outbox delivery", has the whole of it.
+
+A message that waits for one of these when the reply is written has `held:
+true` and `why` in it, such as "it is busy: the message goes once it finishes
+its turn"; so does one behind it, for the same reason. It goes by itself later:
+don't send it again. One that is being typed, or only waits its turn behind one
+that is, has neither. While mail waits for unsent text in the box and the agent
+is at its prompt, the pane shows a notice saying so (`mail_held`,
+docs/cortlandd.md). Messages for a pane that closes are dropped. A worker's
+message to its lead goes to the lead's live `wait_children` instead, when there
+is one (below).
 
 **`wait_children`** blocks until a pane's workers have news:
 
@@ -2147,7 +2159,9 @@ CLI: `cortland-ctl run [--name n] [--direction right|down] [--cwd dir]
 `pane_id` = `$CORTLAND_PANE_ID`, `focus:false`, `report:true`, and the
 command, and prints `{"name","pane_id","state":"running"}` (`--bg` is
 accepted and ignored). `cortland-ctl send <pane> <message>` sends
-`pane_message`. `cortland-ctl wait children [--timeout ms] [--pane pane]`
+`pane_message`, and prints `Waiting: <why>. Don't send it again.` when it's
+held, or the `note` when no agent runs there (nothing otherwise; it exits 0 each
+time). `cortland-ctl wait children [--timeout ms] [--pane pane]`
 sends `wait_children` and prints the events, exiting 1 on timeout.
 
 ### 13.3 Tasks
@@ -3066,7 +3080,7 @@ that counts as a wait), began (the item's), progress? (while checks run, the que
 | `queue_send_back`, `queue_accept` with `for` | `id`, `for` (the verdict's key, as its message to the lead gives it), `text` (the feedback, or why it's done; required, under 20000 characters) | Only from the item's lead's pane, while the lead has its verdict (`lead_asked`, in review); once. Refused from any other pane (`"Only <id>'s lead decides a verdict it was sent …"`), with another key (`"That key isn't for the verdict <id> waits on now: …"`), and once the verdict isn't the lead's (`"<id>'s verdict is the person's now (…)"`, `"<id> has no verdict waiting on you (it's …)"`). Send back: as `queue_send_back`, `from="lead"`; replies `{id, state}`. Accept: only when the item's review mode is `accept` (`"Accepting <id> is the person's: escalate it."`), its branch is at the commit reviewed and no weakened tests hold it; done with `accepted_by` `lead`; replies `{id, state, branch, accepted_commit?}`. |
 | `queue_decide` | `id` | While the agent reviews the item: stop its reviewer (its pane closes, the task file logs "Review stopped: you decide without the reviewer.", its reviews get an entry with `action: "stopped"`); the item stays in review and is the person's. Fails when it isn't under agent review. Not from agent panes. |
 | `queue_verdict` | `id`, `verdict` (`accept` \| `follow_ups` \| `send_back` \| `needs_you`; dashes work too), `text` (required: the sign-off, the feedback, or what the person must decide; under 20000 characters), `claims` (what it ran; "What they ran", below) | Only from the pane of the item's current reviewer, while its review runs: anything else fails (`"A verdict comes only from the pane of <id>'s reviewer …"`, `"<id> has its verdict already"`, …). `follow_ups` needs a fix item of `id` added since the review started (`queue_add` with `fix_of`). The branch and worktree are compared with the item's `review_head` / `review_tree` first (git, off the event loop, so the reply waits for it): if the reviewer changed them, the verdict is recorded as `needs_you` with the text "The reviewer changed the worktree (<new commits; modified: files>), so its verdict (<label>) isn't acted on." and then the reviewer's text, nothing else happens, and the reply adds `changed` (the reason); the reviews entry has `not_acted_on: true`. Records the verdict on the item, in its reviews file and in its task log, closes the reviewer's pane, marks the follow-ups ready with `[queue] followups = "ready"`, and acts as the review mode lets (the runner, below). Replies `{id, verdict, action ("accepted" \| "sent_back" \| "for_lead" \| "for_you"), state, note? (for you: why), followups?, claims?, claims_note?}`. |
-| `queue_answer` | `id`, `text` (the answer, under 20000 characters), `for?` (the question's key, as its message to the lead gives it: the reply is refused once the worker has asked another question, `"<id>'s worker has asked another question since: …"`) | Only from the item's lead's pane, while its worker's question waits on the lead (`lead_asked`): anything else fails (`"Only <id>'s lead answers or escalates its questions, from its own pane …"`, `"<id> isn't waiting on a question …"`, `"<id>'s question is the person's now (…)"`). Types the answer into the worker's pane (`<cortland from="lead" task=… kind="answer">`), logs it in the task file and the item's answers, and the item runs again. Replies `{id, answered: true}`. |
+| `queue_answer` | `id`, `text` (the answer, under 20000 characters), `for?` (the question's key, as its message to the lead gives it: the reply is refused once the worker has asked another question, `"<id>'s worker has asked another question since: …"`) | Only from the item's lead's pane, while its worker's question waits on the lead (`lead_asked`): anything else fails (`"Only <id>'s lead answers or escalates its questions, from its own pane …"`, `"<id> isn't waiting on a question …"`, `"<id>'s question is the person's now (…)"`). Types the answer into the worker's pane (`<cortland from="lead" task=… kind="answer">`), logs it in the task file and the item's answers, and the item runs again. Replies `{id, answered: true}`, with `held: true` and `why` when the answer has to wait to be typed, as for `pane_message` (§13.2, "Delivery"). |
 | `queue_escalate` | `id`, `text` (why it's the person's), `reply?` (the answer the lead proposes the person sends, under 20000 characters), `for?` (as `queue_answer`) | As `queue_answer`, but the question becomes the person's: `lead_note` "The lead escalated: <text>" (cut to 300 characters; `queue_show`'s `lead_advice` has all of it, and `reply`), logged, and a needs-you event (kind `question`). On an item in review whose verdict the lead has, the same for that verdict: `for` is required, `reply` is the feedback it proposes, and the event's kind is `review`. Replies `{id, escalated: true, note}`. |
 | `queue_unsent_clear` | `id`, `look?`, `seen?` | Not from an agent's pane. You looked at the pane named in the item's `unsent_pane` and its input box is empty: clears `unsent`, `unsent_pane` and `unsent_note`, and lets mail go to that pane again (its input box counts as empty; a message never typed is typed once the agent is at its prompt, one typed before never again). With `look: true` nothing changes: replies `{id, seen, draft}`, what Cortland knows of the box as you look (`draft`: it may hold text). Send that `seen` with the confirm: it fails ("… Look again, then say it's empty.") when the box may hold text that came in since, yours or Cortland's. Without `seen` it fails when your own typing may be in the box. Replies `{id, cleared}` (`false`: nothing to clear). |
 | `queue_overrule` | `id`, `text` (your correction) | Not from an agent's pane. Needs a lead answer in the item's answers and its worker's pane open. Types "Correction from the person, overruling the lead: <text>" into the worker's pane (`<cortland from="the person" kind="correction">`), logs it (task file, answers: `{by: "you", kind: "overrule", text, overrules}`), and answers a blocked item. Replies `{id, sent: true}`. |

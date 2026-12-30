@@ -1010,6 +1010,7 @@ QJsonObject makeRequest(const QStringList& args) {
                       or returned by wait children when this pane is waiting
   send <pane> <message>                            type a message into an agent's pane, labeled
                                                    <cortland from="this pane">…</cortland>, then Enter
+                                                   (prints why, when it has to wait to be typed)
   wait children [--timeout ms] [--pane pane]       block until a worker started with run exits,
                                                    messages this pane, finishes a turn, or needs input;
                                                    prints what it said, which isn't typed here as well
@@ -1455,6 +1456,12 @@ int main(int argc, char** argv) {
         if (!result.value("matched").toBool()) return 1;
     } else if (a0 == "agent-list" || a0 == "agent-summary") {
         printJson(result.value("agents").isArray() ? result.value("agents") : QJsonValue(QJsonArray()));
+    } else if (a0 == "send") {
+        // Not typed yet: said, so nobody takes it for lost and sends it twice.
+        if (result.value("held").toBool())
+            printLine(QStringLiteral("Waiting: %1. Don't send it again.").arg(result.value("why").toString()));
+        else if (const QString note = result.value("note").toString(); !note.isEmpty())
+            printLine(note);
     } else if (a0 == "worktree" && a1 == "list") {
         printJson(result.value("worktrees").isArray() ? result.value("worktrees") : QJsonValue(QJsonArray()));
     } else if (a0 == "worktree" && a1 == "prune") {

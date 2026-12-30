@@ -1183,6 +1183,7 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
         addRefusedHosts(s, entry);
         entry[QStringLiteral("sessionId")] = s->id;
         entry[QStringLiteral("paneId")] = s->paneId();
+        if (s->mailHeld) entry[QStringLiteral("mailHeld")] = true;
         // Additive: a session started with no pane (task spawn --headless)
         // is listed in the window's Agents inbox from this.
         if (s->meta.value(QStringLiteral("headless")).toBool()) {
