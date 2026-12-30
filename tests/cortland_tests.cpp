@@ -25068,7 +25068,18 @@ private slots:
 
             // It needs you while it reads: the line says that, as today.
             agents.setRows({row("needs approval", "asking")});
-            QTRY_COMPARE(text(":state"), QString(" · needs approval"));
+            // Beside the label, or whole on a row of its own (without the dot)
+            // where the font is too wide for that, and only there.
+            QTRY_VERIFY2(text(":state").endsWith("needs approval"), qPrintable(text(":state")));
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            QQuickItem *line = h.find(name), *label = h.find(name + ":label"), *state = h.find(name + ":state");
+            const QString besideText = " · needs approval";
+            const qreal beside = QFontMetricsF(state->property("font").value<QFont>()).horizontalAdvance(besideText);
+            const bool fits = label->x() + qMin(label->implicitWidth(), 48.0) + beside <= line->width() + 1;
+            QCOMPARE(text(":state"), fits ? besideText : QString("needs approval"));
+            QCOMPARE(state->y(), fits ? 0.0 : label->height());
+            QVERIFY(state->x() + state->width() <= line->width() + 0.5);
+            QVERIFY(state->y() + state->height() <= line->height() + 0.5);
             QVERIFY(text(":starting").isEmpty());
             shot("7-needs-you");
             agents.setRows({row("idle", "quiet")});
