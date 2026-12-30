@@ -9,11 +9,13 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QStringMatcher>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QtConcurrent>
 
+#include <algorithm>
 #include <unistd.h>
 
 namespace {
@@ -599,23 +601,72 @@ QVariantMap EditorDocument::lineColumn(int position) const {
     return {{"line", block.blockNumber() + 1}, {"column", position - block.position() + 1}};
 }
 
-QVariantMap EditorDocument::find(const QString& term, int from, bool backward) const {
-    if (term.isEmpty()) return {};
-    const QString t = text();
-    qsizetype at = -1;
-    if (backward) {
-        at = from > 0 ? t.lastIndexOf(term, from - 1, Qt::CaseInsensitive) : -1;
-        if (at < 0) at = t.lastIndexOf(term, -1, Qt::CaseInsensitive);
-    } else {
-        at = t.indexOf(term, std::max(0, from), Qt::CaseInsensitive);
-        if (at < 0) at = t.indexOf(term, 0, Qt::CaseInsensitive);
-    }
-    if (at < 0) return {};
-    return {{"start", int(at)}, {"end", int(at + term.size())}};
+// Where `term` starts in `text`: any case, not overlapping, from the start.
+static QList<int> matchesOf(const QString& term, const QString& text) {
+    QList<int> out;
+    if (term.isEmpty()) return out;
+    const QStringMatcher matcher(term, Qt::CaseInsensitive);
+    for (qsizetype at = matcher.indexIn(text); at >= 0; at = matcher.indexIn(text, at + term.size())) out << int(at);
+    return out;
 }
 
-int EditorDocument::countOf(const QString& term) const {
-    return term.isEmpty() ? 0 : int(text().count(term, Qt::CaseInsensitive));
+QVariantMap EditorDocument::find(const QString& term, int from, bool backward) const {
+    const QList<int> matches = matchesOf(term, text());
+    if (matches.isEmpty()) return {};
+    const auto next = std::lower_bound(matches.cbegin(), matches.cend(), from);
+    int at = 0;
+    if (backward) at = next == matches.cbegin() ? matches.last() : *(next - 1);
+    else at = next == matches.cend() ? matches.first() : *next;
+    return {{"start", at}, {"end", at + int(term.size())}};
+}
+
+int EditorDocument::countOf(const QString& term) const { return int(matchesOf(term, text()).size()); }
+
+QVariantMap EditorDocument::replaceMatch(const QString& term, const QString& with, int start, int end) {
+    if (m_readOnly || !document()) return {};
+    if (end - start == term.size() && matchesOf(term, text()).contains(start)) {
+        applyEdit({start, end, with});
+        start += int(with.size());
+    }
+    return find(term, start, false);
+}
+
+int EditorDocument::replaceAllMatches(const QString& term, const QString& with) {
+    if (m_readOnly || !document()) return 0;
+    const QString t = text();
+    const QList<int> matches = matchesOf(term, t);
+    if (matches.isEmpty()) return 0;
+    const int size = int(term.size());
+    // Each match is an edit of its own, so cursors between them stay put. But
+    // Qt's time for a line grows with the square of the edits in it (a minute
+    // for a minified file), so a line with very many is done in one.
+    constexpr int kMaxEditsInLine = 1000;
+    QTextCursor c(document());
+    const auto replace = [&](int start, int end, const QString& text) {
+        c.setPosition(start);
+        c.setPosition(end, QTextCursor::KeepAnchor);
+        c.insertText(text);
+    };
+    c.beginEditBlock();
+    // Last first, so the places still to do don't move.
+    for (qsizetype last = matches.size() - 1; last >= 0;) {
+        const qsizetype lineStart = matches[last] > 0 ? t.lastIndexOf(u'\n', matches[last] - 1) + 1 : 0;
+        const qsizetype first = std::lower_bound(matches.cbegin(), matches.cend(), lineStart) - matches.cbegin();
+        if (last - first < kMaxEditsInLine) {
+            for (qsizetype i = last; i >= first; --i) replace(matches[i], matches[i] + size, with);
+        } else {
+            QString line = with;
+            for (qsizetype i = first + 1; i <= last; ++i) {
+                const int from = matches[i - 1] + size;
+                line += QStringView(t).mid(from, matches[i] - from);
+                line += with;
+            }
+            replace(matches[first], matches[last] + size, line);
+        }
+        last = first - 1;
+    }
+    c.endEditBlock();
+    return int(matches.size());
 }
 
 // --- Format Document ------------------------------------------------------------------
