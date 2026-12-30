@@ -18,18 +18,9 @@ Column {
     property var attempts: []
     property bool actions: true
     property bool showAttempts: false
-    // The headline; off where the checks' line above says it already (the review box).
-    property bool showHeadline: true
 
     spacing: qv.px(8)
 
-    function toneColor(t) {
-        if (t === "done") return qv.cDone
-        if (t === "danger") return qv.cDanger
-        if (t === "needs") return qv.cNeeds
-        if (t === "blocked") return qv.cBlocked
-        return qv.cSub
-    }
     function classColor(k) {
         if (k === "regression") return qv.cDanger
         if (k === "baseline") return qv.cNeeds
@@ -38,7 +29,8 @@ Column {
     }
     function shortSha(s) { return String(s || "").slice(0, 12) }
 
-    // The explanation: headline, why, time waiting apart from running, each
+    // The explanation (its headline is said above, among the exceptions or in
+    // Cortland's line): why, time waiting apart from running, each
     // failure with its class, the attempt it's from, and the next step.
     Column {
         objectName: "queueChecksExplain"
@@ -46,16 +38,6 @@ Column {
         width: checksList.width
         spacing: checksList.qv.px(6)
         readonly property var e: checksList.explain || ({})
-        Text {
-            objectName: "queueChecksHeadline"
-            visible: checksList.showHeadline
-            width: parent.width
-            wrapMode: Text.WordWrap
-            text: parent.e.headline || ""
-            color: checksList.toneColor(parent.e.tone)
-            font.pixelSize: checksList.qv.px(13)
-            font.weight: Font.DemiBold
-        }
         Text {
             objectName: "queueChecksReason"
             width: parent.width
@@ -226,7 +208,7 @@ Column {
                     color: passed ? checksList.qv.cDone : busy ? appTheme.warning : checksList.qv.cDanger
                 }
                 Text {
-                    width: parent.width - checksList.qv.px(60)
+                    width: parent.width - checksList.qv.px(27) - Math.max(checksList.qv.px(33), said.implicitWidth)
                     elide: Text.ElideRight
                     text: modelData.name || ""
                     color: checksList.qv.cText
@@ -234,7 +216,10 @@ Column {
                     font.pixelSize: checksList.qv.px(12)
                 }
                 Text {
-                    text: passed ? qsTr("pass") : busy ? qsTr("lock busy") : qsTr("fail")
+                    id: said
+                    objectName: "queueCheckSays:" + modelData.name
+                    // It passed with nothing to run: unchanged since its last pass.
+                    text: passed && modelData.unchanged ? qsTr("unchanged") : passed ? qsTr("pass") : busy ? qsTr("lock busy") : qsTr("fail")
                     color: passed ? checksList.qv.cDone : busy ? appTheme.warning : checksList.qv.cDanger
                     font.family: checksList.qv.mono
                     font.pixelSize: checksList.qv.px(12)

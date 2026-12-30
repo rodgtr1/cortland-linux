@@ -2,6 +2,7 @@
 #include "queuenext.h"
 #include "queueoverlap.h"
 #include "queuetimeline.h"
+#include "queueverification.h"
 
 #include "taskboard.h"
 
@@ -51,7 +52,7 @@ const QStringList kItemKeys = {
     QStringLiteral("reason"),   QStringLiteral("auto_rounds"), QStringLiteral("fixes"),    QStringLiteral("fix_of"),
     QStringLiteral("checked"),  QStringLiteral("checks_detail"), QStringLiteral("finished"), QStringLiteral("worktree_note"),
     QStringLiteral("sandbox_allow"), QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("weakened_tests"), QStringLiteral("reviewer"),
-    QStringLiteral("weakened_scanned"), QStringLiteral("weakened_found"), QStringLiteral("weakened_note"),
+    QStringLiteral("weakened_scanned"), QStringLiteral("weakened_found"), QStringLiteral("weakened_note"), QStringLiteral("report_claims"),
     QStringLiteral("review_model"), QStringLiteral("review_pending"), QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
     QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
     QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("accepted_commit"), QStringLiteral("pr_dismissed"), QStringLiteral("pr_dismissed_commit"), QStringLiteral("pr_url"),
@@ -354,6 +355,7 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     } else if (key == QLatin1String("weakened_scanned")) it.weakenedScanned = v;
     else if (key == QLatin1String("weakened_found")) it.weakenedFound = v;
     else if (key == QLatin1String("weakened_note")) it.weakenedNote = v;
+    else if (key == QLatin1String("report_claims")) it.reportClaims = v;
     else if (key == QLatin1String("reviewer")) it.reviewer = v;
     else if (key == QLatin1String("review_model")) it.reviewModel = v;
     else if (key == QLatin1String("review_pending")) it.reviewPending = v;
@@ -442,6 +444,7 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("weakened_scanned")) return formatString(it.weakenedScanned);
     if (key == QLatin1String("weakened_found")) return formatString(it.weakenedFound);
     if (key == QLatin1String("weakened_note")) return formatString(it.weakenedNote);
+    if (key == QLatin1String("report_claims")) return formatString(it.reportClaims);
     if (key == QLatin1String("reviewer")) return formatString(it.reviewer);
     if (key == QLatin1String("review_model")) return formatString(it.reviewModel);
     if (key == QLatin1String("review_pending")) return formatString(it.reviewPending);
@@ -647,7 +650,7 @@ QStringList limitAgentItem(Item& it) {
                          !it.finished.isEmpty() || !it.worktreeNote.isEmpty() || !it.reason.isEmpty() ||
                          it.autoRounds != 0 || it.commitRounds != 0 || !it.uncommitted.isEmpty() || !it.commitNote.isEmpty() ||
                          !it.weakenedScanned.isEmpty() || !it.weakenedFound.isEmpty() || !it.weakenedNote.isEmpty() ||
-                         !it.reviewer.isEmpty() || !it.reviewModel.isEmpty() ||
+                         !it.reportClaims.isEmpty() || !it.reviewer.isEmpty() || !it.reviewModel.isEmpty() ||
                          !it.reviewPending.isEmpty() || !it.reviewStarted.isEmpty() ||
                          it.reviewRound != 0 || !it.verdict.isEmpty() || !it.verdictText.isEmpty() ||
                          !it.followups.isEmpty() || !it.reviewHead.isEmpty() || !it.reviewTree.isEmpty() ||
@@ -960,8 +963,10 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         break;
     case Event::ChecksFail:
         it.checks = QStringLiteral("fail");
-        if (it.state == State::Running) ++it.autoRounds;
-        else it.reason = reason.isEmpty() ? QStringLiteral("checks failed") : reason;
+        if (it.state == State::Running) {
+            ++it.autoRounds;
+            it.reportClaims.clear();
+        } else it.reason = reason.isEmpty() ? QStringLiteral("checks failed") : reason;
         break;
     case Event::SendBack:
     case Event::Resume:
@@ -973,6 +978,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.checks.clear();
         it.reason.clear();
         it.autoRounds = 0;
+        it.reportClaims.clear();  // the next report's its own
         // This review is over; the next report gets a fresh one (its round
         // counts on, for max_review_rounds).
         it.reviewer.clear();
@@ -1019,6 +1025,7 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.worktree.clear();
         it.started.clear();
         it.reported.clear();
+        it.reportClaims.clear();
         it.checks.clear();
         it.checksDetail.clear();
         it.checked.clear();
@@ -1868,10 +1875,12 @@ QString evidenceMime(const QString& name) {
     return {};
 }
 
-std::optional<QByteArray> readEvidence(const QString& dir, const QString& id, const QString& name, QString* why) {
+// Opens the evidence file `name` as readEvidence says: -1, and `why`, for
+// anything but a regular file inside the folder. The caller closes it.
+static int openEvidence(const QString& dir, const QString& id, const QString& name, struct stat* st, QString* why) {
     auto no = [why](const QString& w) {
-        if (why) *why = w;
-        return std::nullopt;
+        *why = w;
+        return -1;
     };
     if (!isItemId(id)) return no(QStringLiteral("not an item id"));
     const QStringList parts = name.split(QLatin1Char('/'));
@@ -1890,13 +1899,27 @@ std::optional<QByteArray> readEvidence(const QString& dir, const QString& id, co
         at = next;
     }
     if (at < 0) return no(QStringLiteral("it's gone, a link or behind one, or can't be opened"));
-    const auto closeFile = qScopeGuard([at] { ::close(at); });
-    struct stat st{};
-    if (::fstat(at, &st) != 0 || !S_ISREG(st.st_mode)) return no(QStringLiteral("not a regular file"));
+    auto closeFile = qScopeGuard([at] { ::close(at); });
+    if (::fstat(at, st) != 0 || !S_ISREG(st->st_mode)) return no(QStringLiteral("not a regular file"));
     // Where they are now: a folder on the way may have been moved out.
     auto place = [](int fd) { return QFile::symLinkTarget(QStringLiteral("/proc/self/fd/%1").arg(fd)); };
     const QString top = place(folder);
     if (top.isEmpty() || !place(at).startsWith(top + QLatin1Char('/'))) return no(QStringLiteral("outside the evidence folder"));
+    closeFile.dismiss();
+    return at;
+}
+
+std::optional<QByteArray> readEvidence(const QString& dir, const QString& id, const QString& name, QString* why) {
+    QString unused;
+    if (!why) why = &unused;
+    auto no = [why](const QString& w) {
+        *why = w;
+        return std::nullopt;
+    };
+    struct stat st{};
+    const int at = openEvidence(dir, id, name, &st, why);
+    if (at < 0) return std::nullopt;
+    const auto closeFile = qScopeGuard([at] { ::close(at); });
     const QString tooBig = QStringLiteral("it's over 8 MiB, the most that can be read here");
     if (st.st_size > kMaxEvidenceBytes) return no(tooBig);
     QFile f;
@@ -1906,6 +1929,101 @@ std::optional<QByteArray> readEvidence(const QString& dir, const QString& id, co
     if (f.error() != QFileDevice::NoError) return no(f.errorString());
     if (data.size() > kMaxEvidenceBytes) return no(tooBig);
     return data;
+}
+
+// One line of a claim list: its text, or nothing and why not.
+static std::optional<QString> claimText(const QJsonValue& v, QString* why) {
+    const QString raw = v.toString().trimmed();
+    if (raw.isEmpty()) *why = QStringLiteral("it's missing, empty or not text");
+    else if (raw.contains(QLatin1Char('\n')) || raw.contains(QLatin1Char('\r'))) *why = QStringLiteral("it's more "
+                                                                                                       "than one line");
+    else {
+        // Nothing that changes how the line around it is drawn.
+        QString out;
+        for (const QChar c : raw)
+            if (c.isSpace()) out += QLatin1Char(' ');
+            else if (c.category() != QChar::Other_Control && c.category() != QChar::Other_Format) out += c;
+        if (out = out.simplified(); !out.isEmpty()) return out;
+        *why = QStringLiteral("it's empty");
+    }
+    return std::nullopt;
+}
+
+Claims parseClaims(const QString& dir, const QString& id, const QString& json) {
+    Claims out;
+    QJsonParseError error;
+    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8(), &error);
+    if (!doc.isObject()) {
+        out.problems << (error.error != QJsonParseError::NoError
+                             ? QStringLiteral("it isn't JSON (%1 at byte "
+                                              "%2)").arg(error.errorString()).arg(error.offset)
+                             : QStringLiteral("it isn't an object with \"claims\" and \"not_shown\""));
+        return out;
+    }
+    const QJsonObject o = doc.object();
+    const QString claimsKey = QStringLiteral("claims"), gapsKey = QStringLiteral("not_shown");
+    for (const QString& k : o.keys())
+        if (k != claimsKey && k != gapsKey)
+            out.problems << QStringLiteral("\"%1\" isn't one of its keys (claims, not_shown)").arg(k.left(40));
+    // The entries of one key, no more than `max`, each kept as `one` says.
+    auto each = [&](const QString& key, int max, auto one) {
+        const QJsonValue v = o.value(key);
+        if (v.isUndefined()) return;
+        if (!v.isArray()) {
+            out.problems << QStringLiteral("\"%1\" isn't a list").arg(key);
+            return;
+        }
+        const QJsonArray a = v.toArray();
+        QJsonArray kept;
+        for (int i = 0; i < std::min<int>(max, a.size()); ++i) {
+            QString why;
+            const QJsonValue good = one(a.at(i), QStringLiteral("%1 %2").arg(key).arg(i + 1), &why);
+            if (why.isEmpty()) kept << good;
+            else out.problems << QStringLiteral("%1 %2: %3").arg(key).arg(i + 1).arg(why);
+        }
+        if (a.size() > max) out.problems << QStringLiteral("%1 has %2, and only the first %3 are "
+                                                           "kept").arg(key).arg(a.size()).arg(max);
+        if (!kept.isEmpty()) out.kept[key] = kept;
+    };
+    auto tooLong = [](qsizetype n) { return QStringLiteral("it's %1 characters, over %2").arg(n).arg(kMaxClaimChars); };
+    each(claimsKey, kMaxClaims, [&](const QJsonValue& v, const QString& which, QString* why) -> QJsonValue {
+        const QJsonObject c = v.toObject();
+        QString bad;
+        const auto what = claimText(c.value(QStringLiteral("what")), &bad);
+        if (!what) return *why = QStringLiteral("\"what\": ") + bad, QJsonValue();
+        const auto result = claimText(c.value(QStringLiteral("result")), &bad);
+        if (!result) return *why = QStringLiteral("\"result\": ") + bad, QJsonValue();
+        if (const qsizetype n = what->size() + result->size(); n > kMaxClaimChars) return *why = tooLong(n), QJsonValue();
+        QJsonObject good{{QStringLiteral("what"), *what}, {QStringLiteral("result"), *result}};
+        if (const QJsonValue f = c.value(QStringLiteral("file")); !f.isUndefined() && !f.isNull()) {
+            // By its name in the folder, or its whole path there, as a report cites it.
+            QString name = f.toString();
+            if (const QString top = evidenceDir(dir, id) + QLatin1Char('/'); name.startsWith(top)) name = name.mid(top.size());
+            struct stat st{};
+            if (const int fd = openEvidence(dir, id, name, &st, &bad); fd >= 0) {
+                ::close(fd);
+                good[QStringLiteral("file")] = name;
+            } else {
+                out.problems << QStringLiteral("%1 is kept without its file (%2): %3").arg(which, name.left(200), bad);
+            }
+        }
+        return good;
+    });
+    each(gapsKey, kMaxGaps, [&](const QJsonValue& v, const QString&, QString* why) -> QJsonValue {
+        const auto gap = claimText(v, why);
+        if (gap && gap->size() > kMaxClaimChars) *why = tooLong(gap->size());
+        return gap.value_or(QString());
+    });
+    return out;
+}
+
+void noteClaims(QJsonObject& reply, const Claims& claims) {
+    reply[QStringLiteral("claims")] = int(claims.kept.value(QStringLiteral("claims")).toArray().size() +
+                                          claims.kept.value(QStringLiteral("not_shown")).toArray().size());
+    if (!claims.problems.isEmpty())
+        reply[QStringLiteral("claims_note")] =
+            QStringLiteral("Your text is in, but not all of the --claims list: %1. Don't send it again.")
+                .arg(claims.problems.join(QStringLiteral("; ")));
 }
 
 QString slug(const QString& title) {
@@ -1985,6 +2103,17 @@ static QString fixOrigin(const Item& it) {
         .arg(it.fixOf);
 }
 
+// The --claims list, as both briefs show it (parseClaims).
+static QString claimsForm() {
+    return QStringLiteral("{\"claims\": [{\"what\": \"<command>\", \"result\": \"<outcome>\", \"file\": \"<evidence "
+                          "file, "
+                          "optional>\"}], \"not_shown\": [\"<what you didn't show>\"]}: at most %1 and %2, a line "
+                          "under %3 characters each")
+        .arg(kMaxClaims)
+        .arg(kMaxGaps)
+        .arg(kMaxClaimChars);
+}
+
 QString workerPart(const Item& it, const QString& evidence) {
     QString part = QStringLiteral("Do queue item %1, as the request above describes, in this worktree").arg(it.id);
     if (!it.branch.isEmpty()) part += QStringLiteral(" (branch %1").arg(it.branch);
@@ -1995,46 +2124,48 @@ QString workerPart(const Item& it, const QString& evidence) {
                 ? QStringLiteral("never merge, rebase or push")
                 : QStringLiteral("merge %1 into it as the request says, and never merge anything else, rebase or push")
                       .arg(it.mergeTarget);
-    part += QStringLiteral(". Cortland runs the "
-                           "repository's checks when you report, and a person reviews the result. A report with "
-                           "uncommitted changes (new files included) comes back to you instead: commit first.\n"
-                           "Commits are the person's: Cortland gives git their name and email. If a commit fails "
-                           "because git doesn't know who you are, ask (cortland-ctl ask); never set an identity "
-                           "yourself (no git config user.*, no --author, no -c user.*).\n"
+    part += QStringLiteral(". Cortland runs the checks when you report, and a person reviews the result. A report with "
+                           "uncommitted changes (new files included) comes back to you: commit first.\n"
+                           "Commits are the person's: Cortland gives git their name and email. If git doesn't know who "
+                           "you are, ask (cortland-ctl ask); never set an identity yourself (no git config user.*, "
+                           "--author or -c user.*).\n"
                            "A bug outside your item that blocks you: ask. One that doesn't: first compare it with "
                            "the original task's goal. If this branch or stack broke something that worked, or "
                            "misses what its spec asks for, add a fix item for the "
-                           "person, cortland-ctl queue add --fix-of <id of the item whose work has the bug, such as one "
-                           "in the handoff> --test <each failing test> \"<what's wrong, where, how to tell it's "
-                           "fixed>\" (it waits as a draft), say so in your report, and carry on with your own item. "
+                           "person, cortland-ctl queue add --fix-of <id of the item whose work has the bug> --test "
+                           "<each failing test> \"<what's wrong, where, how to tell it's "
+                           "fixed>\", say so in your report, and carry on. "
                            "It's compared with the queue and the default branch first: if it isn't added because it "
-                           "may be known, compare the failing tests and causes, not titles, then do as it says: the same failure "
-                           "and cause already in the queue, add nothing and name that item in your report; fixed on the "
-                           "default branch but not here, don't fix it again, report that the branch needs it brought in "
-                           "(you never merge or rebase); your own fix is on the branch and the test still fails, or it's "
+                           "may be known, compare the failing tests and causes, not titles: the same failure "
+                           "and cause already in the queue, add nothing and report that item; fixed on the "
+                           "default branch but not here, report that it needs bringing in; "
+                           "your own fix is on the branch and the test still fails, or it's "
                            "another problem in the same test or file, add it with --distinct \"<why, naming each item>\"; "
                            "part of it known, add the rest alone; can't tell, add it with --uncertain \"<what you saw>\". "
-                           "Related fixes small enough to review in one sitting are one fix item. "
-                           "Write the fix in plain English, with no labels or code phrases. If the bug is an edge "
-                           "case that was there before, or a cleanup beside the goal, don't add a fix item: note it briefly in "
-                           "your report, so the person can decide whether to queue it separately. "
-                           "Never leave a finding out of your report.\n"
+                           "Related fixes small enough to review in one sitting are one item. "
+                           "Write it in plain English, with no labels or code phrases. If it's an edge case that was "
+                           "there before, or a cleanup beside the goal, don't add a fix item: note it briefly in "
+                           "your report. Never leave a finding out of your report.\n"
                            "If the sandbox denies something you need (a read-only file system, permission denied, no "
-                           "network, a path that isn't there), don't work around it: ask with cortland-ctl ask "
+                           "network, a missing path), don't work around it: ask with cortland-ctl ask "
                            "\"sandbox denied: <the path or command, and why you need it>\". Answers arrive in your "
-                           "input; a correction from the person overruling the lead replaces the lead's answer: follow "
-                           "it. If you're told to stop because your base changed, stop and commit nothing more.\n"
+                           "input; a correction from the person overruling the lead replaces the lead's answer. If "
+                           "you're told to stop because your base changed, stop and commit nothing more.\n"
                            "Long or background commands: run them under timeout (timeout 10m <command>). Give any "
-                           "polling or wait loop a deadline, and make it print why it stopped. Before you report, "
+                           "wait loop a deadline, and make it print why it stopped. Before you report, "
                            "stop every background process you started. Don't end your turn to wait on something you "
-                           "can't see making progress: a turn that ends without a report is noticed, you're "
-                           "reminded once, and then the item goes to the person.");
+                           "can't see making progress: a turn that ends without a report gets one reminder, then the "
+                           "item goes to the person.\n"
+                           "Report what changed and what the person should know, such as a \"done when\" point "
+                           "not met or anything done differently. "
+                           "What you ran or looked at goes in a list, not in the text too: add --claims - to "
+                           "cortland-ctl report, with JSON on stdin, ") +
+            claimsForm() + QLatin1Char('.');
     if (const QString origin = fixOrigin(it); !origin.isEmpty()) part += QLatin1Char('\n') + origin.trimmed();
     if (!evidence.isEmpty())
-        part += QStringLiteral("\nEvidence: save screenshots, recordings and other evidence of your work in %1 (not a "
-                               "scratch folder, which is gone by review) and cite each in your report by that path. "
-                               "The reviewer and the person look there; a change to the interface needs a "
-                               "screenshot of it.")
+        part += QStringLiteral("\nEvidence: save screenshots, recordings and other evidence of your work in %1 (a "
+                               "scratch folder is gone by review) and cite each in your list, or by that path in "
+                               "your report. A change to the interface needs a screenshot.")
                     .arg(evidence);
     return part;
 }
@@ -2532,6 +2663,7 @@ QJsonObject toJson(const Item& it, bool body) {
     put("pr_repair", it.prRepair);
     put("fix_started", it.fixStarted);
     put("reviewed_commit", it.reviewedCommit);
+    put("review_head", it.reviewHead);
     if (!it.fixOf.isEmpty()) put("fix_summary", fixSummary(it.body));
     if (const QString kind = blockedKind(it); !kind.isEmpty()) o[QStringLiteral("blocked_kind")] = kind;
     put("review_by", it.reviewBy);
@@ -2753,21 +2885,21 @@ QString reviewerPart(const Item& it, const QString& checks, const QString& evide
     const QString base = it.base.isEmpty() ? QStringLiteral("<base>") : it.base;
     const QString branch = it.branch.isEmpty() ? QStringLiteral("HEAD") : it.branch;
     QString part = QStringLiteral(
-                       "Review queue item %1, as the request above describes it: you are its reviewer, not its "
-                       "worker. A worker did it on branch %2, started from %3; this worktree is that branch.\n"
+                       "Review queue item %1, as the request above describes it: you are its reviewer. A worker did "
+                       "it on branch %2, started from %3; this worktree is that branch.\n"
                        "Read the change itself: git diff %3...%2 (and git log %3..%2), and the code around it. "
-                       "Judge it against the spec above and what it's done when. Don't go by the worker's report "
-                       "or its commit messages: check the work, with fresh eyes.\n"
+                       "Judge it against the spec above and what it's done when. Don't go by the worker's report, "
+                       "its list "
+                       "or its commit messages: check the work.\n"
                        "Ask what happens right after the changed step, and when it's quick with what's built, try the "
                        "situation the person described, through to the end, not only the part that changed (leave no files "
-                       "or processes behind, and never touch the person's running Cortland). Say in your sign-off what "
+                       "or processes behind, and never touch the person's running Cortland). List what "
                        "you tried, or that you only read it: trying nothing is no reason for send_back or needs_you.\n")
                        .arg(it.id, branch, base);
     part += QStringLiteral("Checks: %1\n").arg(checks.trimmed().isEmpty() ? QStringLiteral("none ran") : checks.trimmed());
     if (!evidence.isEmpty())
         part += QStringLiteral("Evidence: the worker's screenshots, recordings and other evidence are in %1 (you can "
-                               "read it, not change it). For a change to the interface, look at them: they're how you "
-                               "see it.\n")
+                               "read it, not change it). For a change to the interface, look at them.\n")
                     .arg(evidence);
     if (const QString weakened = weakenedText(it); !weakened.isEmpty())
         part += weakened + QStringLiteral(". ") +
@@ -2781,25 +2913,26 @@ QString reviewerPart(const Item& it, const QString& checks, const QString& evide
     part += fixOrigin(it);
     part += QStringLiteral(
         "Don't change anything: no edits, commits, checkouts, merges or pushes. You may run read-only "
-        "commands and the tests, leaving no new files. Cortland records the branch and the worktree as your "
-        "review starts: if either has changed when you give your verdict, it isn't acted on and goes to the "
-        "person.\n"
+        "commands and the tests, leaving no new files. If the branch or the worktree has changed when you give "
+        "your verdict, it isn't acted on and goes to the person.\n"
         "Keep the bar high for real bugs: always flag a regression this change introduced, or a requirement of the "
         "spec it misses, however many fixes came before.\n"
         "Before you add a fix item, check for drift, above all when this item is itself a fix or the stack already "
-        "has follow-ups: pause and compare what you found with the original task's intent. If it's an edge case "
-        "that was there before this work, or a cleanup beside the original goal, don't chain another fix onto the "
-        "stack, where it holds up the PR. It's no reason to send the work back either: if nothing else is left, "
-        "give accept. Note it briefly in the sign-off, so the person can decide whether to queue it separately.\n"
-        "Give exactly one verdict, with cortland-ctl queue verdict %1 <verdict> \"<text>\":\n"
-        "- accept: it does what the spec asks. The text is a short sign-off: what you checked and why it passes.\n"
+        "has follow-ups: compare what you found with the original task's intent. If it's an edge case "
+        "that was there before this work, or a cleanup beside the goal, don't chain another fix onto the "
+        "stack, nor send the work back for it: if nothing else is left, "
+        "give accept. Note it briefly in the sign-off.\n"
+        "Give exactly one verdict, with cortland-ctl queue verdict %1 <verdict> \"<text>\" --claims -. What you ran or "
+        "looked at goes in the list on stdin, not in the text too: %3.\n"
+        "- accept: it does what the spec asks. The text is a sign-off of at most two sentences: what you judged, and "
+        "any concern.\n"
         "- follow_ups: it passes, but something the original task needs is left. First add each as a fix item, "
         "cortland-ctl queue add --fix-of %1 --test <each failing test> \"<what's left, where, how to tell it's fixed>\", then give "
-        "follow_ups with a sign-off that names them. It's compared with the queue and the default branch first: "
-        "if it isn't added because it may be known, compare the failing tests and causes, not titles, then do as "
-        "it says: --distinct \"<why, naming each item>\" for another problem, --uncertain \"<what you saw>\" when "
+        "follow_ups, its sign-off naming them. It's compared with the queue and the default branch first: "
+        "if it isn't added because it may be known, compare the failing tests and causes, not titles: --distinct "
+        "\"<why, naming each item>\" for another problem, --uncertain \"<what you saw>\" when "
         "you can't tell, and the rest alone when part is known. Related fixes small enough to review in one sitting "
-        "are one fix item. Write each in plain English: what goes wrong, and when. No labels or code phrases. "
+        "are one item. Write each in plain English: what goes wrong, and when. No labels or code phrases. "
         "When all that's left is known already, give accept, naming what has it: follow_ups needs an item you added. "
         "Never leave a finding out: each is added or in your sign-off.\n"
         "- send_back: it doesn't do what the spec asks yet. The text is your feedback to the worker: what's "
@@ -2809,9 +2942,9 @@ QString reviewerPart(const Item& it, const QString& checks, const QString& evide
         "- needs_you: only for what isn't yours to decide or judge: a change of scope, a product choice, "
         "something you can't judge; and a change to the interface you can't see (no screenshots of it%2). The "
         "text says what the person must decide.\n"
-        "The verdict ends your review (your pane closes): don't report with cortland-ctl report, and don't ask "
+        "The verdict closes your pane: don't report with cortland-ctl report, and don't ask "
         "questions (a question is a needs_you).")
-                .arg(it.id, evidence.isEmpty() ? QString() : QStringLiteral(" in %1").arg(evidence));
+                .arg(it.id, evidence.isEmpty() ? QString() : QStringLiteral(" in %1").arg(evidence), claimsForm());
     return part;
 }
 
@@ -3287,7 +3420,7 @@ int prNumber(const QString& url) {
     return m.hasMatch() ? m.captured(1).toInt() : 0;
 }
 
-QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
+QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items, const QString& reviewMode) {
     QHash<QString, const Item*> byId;
     for (const Item& it : items) byId.insert(it.id, &it);
     QJsonArray phases, fixes, uncommitted;
@@ -3311,6 +3444,10 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
         put("accepted_by", it->acceptedBy);
         put("accepted_commit", it->acceptedCommit);
         put("finished", it->finished);
+        if (const QJsonArray but = verification(toJson(*it), {}, it->review.isEmpty() ? reviewMode : it->review, false)
+                                       .value(QStringLiteral("exceptions")).toArray();
+            !but.isEmpty())
+            o[QStringLiteral("exceptions")] = but;
         phases << o;
         if (it->worktreeNote == QLatin1String(kUncommittedNote))
             uncommitted << QJsonObject{{QStringLiteral("id"), id},
@@ -3343,6 +3480,23 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
         if (!it->acceptedCommit.isEmpty()) f[QStringLiteral("accepted_commit")] = it->acceptedCommit;
         fixes << f;
     }
+    // What's true of every phase ("No checks in this repo") is said once, of the stack.
+    QJsonArray shared;
+    if (phases.size() > 1) {
+        for (const QJsonValue& e : phases.first().toObject().value(QStringLiteral("exceptions")).toArray())
+            if (std::all_of(phases.begin(), phases.end(), [&](const QJsonValue& p) {
+                    return p.toObject().value(QStringLiteral("exceptions")).toArray().contains(e);
+                }))
+                shared << e;
+        for (QJsonValueRef p : phases) {
+            QJsonObject o = p.toObject();
+            QJsonArray own;
+            for (const QJsonValue& e : o.take(QStringLiteral("exceptions")).toArray())
+                if (!shared.contains(e)) own << e;
+            if (!own.isEmpty()) o[QStringLiteral("exceptions")] = own;
+            p = o;
+        }
+    }
     QJsonObject out{{QStringLiteral("branch"), r.branch},
                     {QStringLiteral("base"), r.base},
                     {QStringLiteral("dismissed"), r.dismissed},
@@ -3351,6 +3505,7 @@ QJsonObject stackReadyJson(const StackReady& r, const QList<Item>& items) {
                     {QStringLiteral("phases"), phases},
                     {QStringLiteral("fixes"), fixes},
                     {QStringLiteral("uncommitted"), uncommitted}};
+    if (!shared.isEmpty()) out[QStringLiteral("exceptions")] = shared;
     // The PR Open PR opened: its URL and number, and whether it has the
     // branch as it is now (false once a fix is accepted after it).
     // The commit a PR gets: the accepted commit of the item whose branch
@@ -4488,6 +4643,9 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
             if (const QString t = timingOf(id); !t.isEmpty()) s[QStringLiteral("timing")] = t;
         }
         s[QStringLiteral("label")] = label;
+        // cortlandd's; from an older one, what the item says of it.
+        if (!s.contains(QStringLiteral("verification")))
+            s[QStringLiteral("verification")] = verification(s, {}, str(s, "review"), false);
         return s;
     };
 
@@ -4565,36 +4723,28 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
         QString meta;
         if (r == QLatin1String("review")) {
             QStringList parts;
-            const QString checks = str(o, "checks");
-            // Failing, or a pass that isn't cleared (it was for an earlier
-            // commit): why, in the words the drawer and cortland-ctl queue why
-            // use (checks_explain), and the one thing to do next.
-            const QJsonObject explain = o.value(QStringLiteral("checks_explain")).toObject();
-            const bool explained = (checks == QLatin1String("fail") || checks == QLatin1String("pass")) &&
-                                   !explain.isEmpty() && !explain.value(QStringLiteral("cleared")).toBool() &&
-                                   !explain.value(QStringLiteral("headline")).toString().isEmpty();
-            parts << (explained                         ? explain.value(QStringLiteral("headline")).toString()
-                      : checks == QLatin1String("pass") ? QStringLiteral("Checks pass")
-                      : checks == QLatin1String("fail") ? QStringLiteral("Checks failing")
-                      : checks == QLatin1String("none") ? QStringLiteral("No checks")
-                                                         : str(o, "reason"));
-            if (explained) card[QStringLiteral("checks_explain")] = explain;
-            // "Checks passed · reviewed by agent (opus): approved"; the
-            // sign-off or feedback is the card's `signoff`.
-            const QString verdict = verdictLabel(str(o, "verdict"));
-            if (!verdict.isEmpty()) {
-                if (checks == QLatin1String("pass") && !explained) parts.first() = QStringLiteral("Checks passed");
-                const QString model = str(o, "review_model");
-                parts << (model.isEmpty() ? QStringLiteral("reviewed by agent: %1").arg(verdict)
-                                          : QStringLiteral("reviewed by agent (%1): %2").arg(model, verdict));
-                card[QStringLiteral("signoff")] = str(o, "verdict_text");
+            // How it was verified, in a line (queueverification.h). What's
+            // wrong with its checks starts it, with why and the one thing to
+            // do next (checks_explain) under it; the rest that needs a look
+            // has lines of its own.
+            const QJsonObject how = card.value(QStringLiteral("verification")).toObject();
+            const QString unclear = checksException(o);
+            QJsonArray exceptions = how.value(QStringLiteral("exceptions")).toArray();
+            if (!unclear.isEmpty() && exceptions.first() == unclear) exceptions.removeFirst();
+            if (!exceptions.isEmpty()) card[QStringLiteral("exceptions")] = exceptions;
+            parts << (str(o, "checks").isEmpty() ? str(o, "reason") : unclear) << str(how, "summary");
+            // A pass, or no checks at all: nothing more to explain.
+            if (str(o, "checks") == QLatin1String("none") || (str(o, "checks") == QLatin1String("pass") && unclear.isEmpty()))
+                card.remove(QStringLiteral("checks_explain"));
+            if (!verdictLabel(str(o, "verdict")).isEmpty()) {
                 card[QStringLiteral("verdict")] = str(o, "verdict");
+                // Feedback and a call left to you are acted on; an approval's
+                // sign-off is in the item's drawer.
+                if (str(o, "verdict") == QLatin1String("send_back") || str(o, "verdict") == QLatin1String("needs_you"))
+                    card[QStringLiteral("signoff")] = str(o, "verdict_text");
                 // What its lead said of it, or why the lead didn't decide it.
                 if (!str(o, "lead_note").isEmpty()) card[QStringLiteral("lead_note")] = str(o, "lead_note");
             }
-            // On its own line: a held accept's text has it too, but the card
-            // shows only that text's start.
-            if (const QString weakened = str(o, "weakened_text"); !weakened.isEmpty()) card[QStringLiteral("weakened")] = weakened;
             if (!str(o, "diff").isEmpty()) parts << str(o, "diff");
             parts << workerOf(o);
             parts.removeAll(QString());

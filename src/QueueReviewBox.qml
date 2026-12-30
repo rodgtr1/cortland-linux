@@ -3,13 +3,12 @@ import QtQuick.Controls
 
 // The compact review box (QueueView.qml), opened from a Needs you review
 // card: a decision, not the details. Over the dimmed panel: the item's
-// title and where it sits, its checks' result (Check output on demand), the
-// agent review's verdict and sign-off (its feedback fills the feedback box
-// when it would send it back), what it's done when, the worker's report in a
-// line, a feedback box, and Accept,
-// Send back and View diff (the drawer's own actions: QueueView.accept,
-// sendBack, openItemDiff). Full details opens the drawer on it; a tap
-// outside, the X or Escape closes it.
+// title and where it sits, the agent review's verdict (its feedback fills
+// the feedback box when it would send it back), how the work was verified in
+// one line that opens (QueueVerified.qml), what it's done when, a feedback
+// box, and Accept, Send back and View diff (the drawer's own actions:
+// QueueView.accept, sendBack, openItemDiff). Full details opens the drawer on
+// it; a tap outside, the X or Escape closes it.
 Item {
     id: box
     objectName: "queueReviewBox"
@@ -19,6 +18,8 @@ Item {
     readonly property var d: v.detail || ({})
     readonly property var checks: d.checks_results || []
     property bool showOutput: false
+    property bool showVerified: false  // how it was verified, open
+    readonly property var verification: v.verificationOf(it, d)
 
     visible: v.reviewOpen || opacity > 0
     opacity: v.reviewOpen ? 1 : 0
@@ -61,6 +62,7 @@ Item {
             box.newBox("")
             box.prefill()
             box.showOutput = false
+            box.showVerified = false
             flick.contentY = 0
         }
     }
@@ -180,7 +182,7 @@ Item {
                             elide: Text.ElideRight
                             textFormat: Text.StyledText
                             text: qsTr("Review") + "<font color='" + box.v.cSub + "'> · "
-                                  + box.v.esc(box.v.placeOf(box.it)) + "</font>"
+                                  + box.v.esc(box.v.placeOf(box.it) + (box.it.diff ? " · " + box.it.diff : "")) + "</font>"
                             color: box.v.cNeeds
                             font.pixelSize: box.v.px(12)
                             font.weight: Font.Medium
@@ -218,91 +220,92 @@ Item {
                     }
                 }
 
-                // Checks: the result in a line; Check output lists each one.
+                // The agent review's verdict (QueueVerdict.qml), with what's to act on.
+                QueueVerdict {
+                    objectName: "queueReviewVerdictBanner"
+                    width: parent.width
+                    qv: box.v
+                    verdict: box.v.verdict(box.it)
+                    signoff: box.v.verdictToAnswer(box.it, box.d)
+                }
+
+                // How it was verified: a line that opens to who did what, and
+                // under it, open or not, what needs a look first.
                 Column {
                     width: parent.width
                     spacing: box.v.px(8)
                     Item {
+                        objectName: "queueReviewVerified"
                         width: parent.width
-                        height: Math.max(checksText.implicitHeight, outputLink.visible ? outputLink.implicitHeight : 0)
-                        Rectangle {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: box.v.px(7); height: width; radius: width / 2
-                            color: box.v.checksTone(box.it)
-                        }
+                        height: verifiedText.implicitHeight
+                        Accessible.role: Accessible.Button
+                        Accessible.name: qsTr("How this was verified")
+                        Accessible.onPressAction: box.showVerified = !box.showVerified
                         Text {
-                            id: checksText
-                            objectName: "queueReviewChecks"
-                            x: box.v.px(15)
-                            width: parent.width - x - (outputLink.visible ? outputLink.implicitWidth + box.v.px(12) : 0)
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: box.v.checksLine(box.it) + (box.it.diff ? "  ·  " + box.it.diff : "")
-                            color: box.it.checks === "fail" ? box.v.cDanger : box.v.cText
-                            wrapMode: Text.Wrap
-                            maximumLineCount: 2
-                            elide: Text.ElideRight
+                            width: box.v.px(12)
+                            text: "›"
+                            rotation: box.showVerified ? 90 : 0
+                            horizontalAlignment: Text.AlignHCenter
+                            color: box.v.cSub
                             font.pixelSize: box.v.px(13)
                         }
-                        Link {
-                            id: outputLink
-                            objectName: "queueReviewCheckOutput"
-                            visible: box.checks.length > 0
-                            anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: box.showOutput ? qsTr("Hide output") : qsTr("Check output")
-                            onTapped: box.showOutput = !box.showOutput
+                        Text {
+                            id: verifiedText
+                            objectName: "queueReviewVerifiedText"
+                            x: box.v.px(18)
+                            width: parent.width - x
+                            text: (!box.showVerified && box.verification.summary) || qsTr("How this was verified")
+                            textFormat: Text.PlainText
+                            color: verifiedHover.hovered ? box.v.cText : box.v.cSub
+                            wrapMode: Text.Wrap
+                            font.pixelSize: box.v.px(13)
+                        }
+                        HoverHandler { id: verifiedHover; cursorShape: Qt.PointingHandCursor }
+                        TapHandler {
+                            gesturePolicy: TapHandler.ReleaseWithinBounds
+                            onPressedChanged: box.v.press(pressed)
+                            onTapped: box.showVerified = !box.showVerified
                         }
                     }
+                    QueueExceptions {
+                        objectName: "queueReviewExceptions"
+                        width: parent.width
+                        qv: box.v
+                        exceptions: box.v.exceptionsOf(box.it, box.d, box.v.verdictToAnswer(box.it, box.d))
+                        alarm: box.v.checksAlarm(box.it, box.d)
+                    }
+                    QueueVerified {
+                        by: "cortland"
+                        qv: box.v
+                        verification: box.showVerified ? box.verification : null
+                        opened: box.showOutput ? ["checks"] : []
+                        onAsked: box.showOutput = !box.showOutput
+                    }
                     // Failing, or a pass that isn't cleared: why, and the
-                    // next step (queueexplain.h), with each check; Check
-                    // output adds what each printed.
+                    // next step (queueexplain.h), with each check; Output
+                    // adds what each printed.
                     QueueChecks {
                         objectName: "queueReviewCheckList"
-                        visible: box.showOutput || ((box.it.checks === "fail" || box.it.checks === "pass")
-                                                    && !!explain && !explain.cleared)
+                        visible: (box.showVerified && box.showOutput) || (box.v.checksUnclear(box.it) && !!explain)
                         width: parent.width
                         qv: box.v
                         item: box.it
                         explain: (box.d.id === box.it.id && box.d.checks_explain) || box.it.checks_explain || null
                         attempts: box.d.check_attempts || []
-                        showHeadline: false
                         checks: box.checks
-                        showOutput: box.showOutput
+                        showOutput: box.showVerified && box.showOutput
                     }
-                }
-
-                // Weakened tests in its change, unless the verdict below says
-                // them (an agent's accept held for you).
-                Text {
-                    objectName: "queueReviewWeakened"
-                    visible: text.length > 0 && !box.v.verdictText(box.it, box.d).includes(text)
-                    width: parent.width
-                    text: box.it.weakened_text || ""
-                    textFormat: Text.PlainText
-                    color: box.v.cNeeds
-                    wrapMode: Text.Wrap
-                    font.pixelSize: box.v.px(13)
-                }
-
-                // The agent review: running, then its verdict and sign-off,
-                // in the verdict's colour (QueueVerdict.qml).
-                Text {
-                    objectName: "queueReviewVerdict"
-                    visible: box.it.agent_review === "reviewing" && text.length > 0
-                    width: parent.width
-                    text: box.v.reviewLine(box.it)
-                    color: box.v.cText
-                    wrapMode: Text.Wrap
-                    font.pixelSize: box.v.px(13)
-                    font.weight: Font.Medium
-                }
-                QueueVerdict {
-                    objectName: "queueReviewVerdictBanner"
-                    width: parent.width
-                    qv: box.v
-                    verdict: box.it.agent_review === "reviewing" ? "" : (box.it.verdict || "")
-                    detail: box.v.verdictDetail(box.it)
-                    signoff: box.v.verdictText(box.it, box.d)
+                    Repeater {
+                        model: ["reviewer", "worker", "not_shown"]
+                        delegate: QueueVerified {
+                            required property string modelData
+                            by: modelData
+                            qv: box.v
+                            verification: box.showVerified ? box.verification : null
+                            onAsked: (what) => box.v.showVerified(what)
+                            onFileAsked: (name) => box.v.openEvidenceNamed(box.d, name)
+                        }
+                    }
                 }
                 // What its lead said of that verdict, or why the lead didn't decide it.
                 QueueVerdict {
@@ -334,51 +337,6 @@ Item {
                         onOpenUrl: (url) => Qt.openUrlExternally(url)
                         onOpenFile: (path) => box.v.openFile(path)
                         onUnresolved: (link) => box.v.say(qsTr("Can't open %1: no such file.").arg(link), true)
-                    }
-                }
-
-                // The worker's report, in a line; and its evidence, a link
-                // to the drawer's Evidence ("3 screenshots").
-                Column {
-                    width: parent.width
-                    spacing: box.v.px(6)
-                    // The link beside Report, or under it when both don't fit.
-                    Item {
-                        id: reportHead
-                        readonly property bool below: evidenceLink.visible
-                            && reportLabel.implicitWidth + box.v.px(12) + evidenceLink.implicitWidth > width
-                        width: parent.width
-                        height: below ? evidenceLink.y + evidenceLink.height
-                                      : Math.max(reportLabel.implicitHeight, evidenceLink.visible ? evidenceLink.implicitHeight : 0)
-                        Text {
-                            id: reportLabel
-                            objectName: "queueReviewReportLabel"
-                            text: qsTr("Report")
-                            color: box.v.cSub
-                            font.pixelSize: box.v.px(12)
-                            font.weight: Font.DemiBold
-                        }
-                        Link {
-                            id: evidenceLink
-                            objectName: "queueReviewEvidence"
-                            visible: text.length > 0
-                            x: reportHead.below ? 0 : parent.width - width
-                            y: reportHead.below ? reportLabel.implicitHeight + box.v.px(4) : 0
-                            text: box.v.evidenceLine(box.d)
-                            onTapped: box.v.showEvidence()
-                        }
-                    }
-                    Text {
-                        objectName: "queueReviewSummary"
-                        width: parent.width
-                        text: box.v.reportSummary(box.d.report)
-                              || (box.d.id ? qsTr("No report.") : "…")
-                        color: box.v.cText
-                        wrapMode: Text.Wrap
-                        maximumLineCount: 3
-                        elide: Text.ElideRight
-                        lineHeight: 1.15
-                        font.pixelSize: box.v.px(13)
                     }
                 }
 

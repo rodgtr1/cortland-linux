@@ -228,10 +228,16 @@ QString brief(const Task& t, const Worker& w) {
                "commands yourself. If it has none, they can't run, or they don't cover what you need, run your own.\n"
                "If something is unclear, ask instead of guessing: cortland-ctl ask \"<question>\" (the answer "
                "arrives in your input).\n"
-               "When you finish, report against \"done when\", each point met or not with evidence, plus anything you "
-               "did differently from this brief: cortland-ctl report \"<report>\". The lead reviews your work and may "
-               "send feedback; keep going until it accepts.\n")
-               .arg(t.file);
+               "%2\n")
+               .arg(t.file,
+                    isQueueReviewer(t, w) ? QStringLiteral("When you finish, give your verdict as your part says.")
+                    : isQueueTask(t)
+                        ? QStringLiteral("When you finish, report as your part says: cortland-ctl report \"<report>\". The "
+                                         "lead reviews your work and may send feedback; keep going until it accepts.")
+                        : QStringLiteral("When you finish, report against \"done when\", each point met or not with "
+                                         "evidence, plus anything you did differently from this brief: cortland-ctl report "
+                                         "\"<report>\". The lead reviews your work and may send feedback; keep going until "
+                                         "it accepts."));
     // The queue's workers and reviewers show their work through the queue
     // (checks, the reviewer, the person's review), not proof.
     if (!isQueueTask(t))

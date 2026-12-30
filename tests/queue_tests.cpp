@@ -20,6 +20,7 @@
 #include "queuefollowup.h"
 #include "followupfixture.h"
 #include "queueexplain.h"
+#include "queueverification.h"
 #include "agentactivity.h"
 #include "queuetimeline.h"
 
@@ -2940,7 +2941,7 @@ private slots:
         QVERIFY(part.startsWith(QStringLiteral("Do queue item q7k2m")));
         QVERIFY2(part.contains(QStringLiteral("save screenshots, recordings and other evidence of your work in ") + dir),
                  qPrintable(part));
-        QVERIFY(part.contains(QStringLiteral("cite each in your report by that path")));
+        QVERIFY(part.contains(QStringLiteral("cite each in your list, or by that path in your report")));
         QVERIFY(!workerPart(it).contains(QStringLiteral("Evidence")));
         const QString review = reviewerPart(it, QStringLiteral("all pass"), dir);
         QVERIFY(review.contains(QStringLiteral("Its first sentence stands alone")));
@@ -3548,10 +3549,10 @@ private slots:
         auto card = [](const Item& i) {
             return panelView({toJson(i)}, {}, 0).value(QStringLiteral("needs")).toArray().first().toObject();
         };
-        QCOMPARE(card(back).value(QStringLiteral("weakened")).toString(), weakenedText(back));
+        QCOMPARE(card(back).value(QStringLiteral("exceptions")).toArray(), QJsonArray{weakenedText(back)});
         Item clean = back;
         recordWeakened(clean, QStringLiteral("abc"), {}, {});
-        QVERIFY(!card(clean).contains(QStringLiteral("weakened")));
+        QVERIFY(!card(clean).contains(QStringLiteral("exceptions")));
 
         // Each way a review ends clears it; what the spec allows stays.
         for (const Event e : {Event::SendBack, Event::Resume, Event::Recheck, Event::Retry}) {
@@ -3581,7 +3582,7 @@ private slots:
         QVERIFY(part.contains(QStringLiteral("what happens right after the changed step")));
         QVERIFY(part.contains(QStringLiteral("when it's quick with what's built")));
         QVERIFY(part.contains(QStringLiteral("leave no files or processes behind, and never touch the person's running Cortland")));
-        QVERIFY(part.contains(QStringLiteral("Say in your sign-off what you tried, or that you only read it")));
+        QVERIFY(part.contains(QStringLiteral("List what you tried, or that you only read it")));
         QVERIFY(part.contains(QStringLiteral("trying nothing is no reason for send_back or needs_you")));
         QVERIFY(part.contains(QStringLiteral("checks passed (build, tests)")));
         QVERIFY(part.contains(QStringLiteral("Don't change anything")));
@@ -3610,6 +3611,130 @@ private slots:
         QVERIFY(part.size() < 8000);  // task_spawn's limit
         QVERIFY(ofFix.size() < 8000);
         QVERIFY(reviewerDoneWhen(it).contains(QStringLiteral("queue verdict")));
+    }
+
+    // Both briefs give the list's one form, which parses as it's shown, and
+    // say that it isn't repeated in the text.
+    void briefsAskForTheList() {
+        const Item it = make(QStringLiteral("q7k2m"), State::Review);
+        for (const QString& part : {workerPart(it), reviewerPart(it, QStringLiteral("all pass"))}) {
+            QVERIFY(part.contains(QStringLiteral("--claims -")));
+            QVERIFY(part.contains(QStringLiteral("not in the text too")));
+            const qsizetype from = part.indexOf(QStringLiteral("{\"claims\"")), to = part.indexOf(QStringLiteral("]}"), from);
+            QString form = part.mid(from, to + 2 - from);
+            QVERIFY(QJsonDocument::fromJson(form.toUtf8()).isObject());
+            form.remove(QStringLiteral(", \"file\": \"<evidence file, optional>\""));
+            const Claims c = parseClaims({}, it.id, form);
+            QVERIFY2(c.problems.isEmpty(), qPrintable(c.problems.join('\n')));
+            QCOMPARE(c.kept.size(), 2);
+        }
+        QVERIFY(reviewerPart(it, {}).contains(QStringLiteral("a sign-off of at most two sentences")));
+        QVERIFY(workerPart(it).contains(QStringLiteral("Report what changed and what the person should know")));
+    }
+
+    // The list a report or a verdict carries (parseClaims): what's right in it
+    // is kept, and what isn't is left out and said.
+    void claimsAreParsed_data() {
+        QTest::addColumn<QString>("json");
+        QTest::addColumn<QString>("kept");
+        QTest::addColumn<QStringList>("problems");  // a part of each
+        const auto claim = [](const QString& what, const QString& result) {
+            return QStringLiteral("{\"result\":\"%2\",\"what\":\"%1\"}").arg(what, result);
+        };
+        const QString gapsOf = "{\"not_shown\":[%1]}";
+        const QString one = claim("bin/test", "9 passed"), x60(60, 'x'), x120(120, 'x');
+        const auto claims = [](const QStringList& l) { return QStringLiteral("{\"claims\":[%1]}").arg(l.join(',')); };
+        QTest::newRow("claims and gaps") << "{\"claims\":[" + one + "],\"not_shown\":[\"never seen failing\"]}"
+                                         << "{\"claims\":[" + one + "],\"not_shown\":[\"never seen failing\"]}" << QStringList{};
+        QTest::newRow("nothing in it") << "{\"claims\":[]}" << "{}" << QStringList{};
+        QTest::newRow("not JSON") << "ran the tests" << "{}" << QStringList{"it isn't JSON"};
+        QTest::newRow("empty") << "" << "{}" << QStringList{"it isn't JSON"};
+        QTest::newRow("a list") << "[" + one + "]" << "{}" << QStringList{"it isn't an object"};
+        QTest::newRow("not lists") << "{\"claims\":\"a\",\"not_shown\":{}}" << "{}"
+                                   << QStringList{"\"claims\" isn't a list", "\"not_shown\" isn't a list"};
+        QTest::newRow("another key") << "{\"claims\":[" + one + "],\"checks\":\"pass\"}" << claims({one}) << QStringList{"\"checks\" isn't one of its keys"};
+        QTest::newRow("no result") << claims({"{\"what\":\"a\"}", one}) << claims({one}) << QStringList{"claims 1: \"result\": it's missing"};
+        QTest::newRow("not text") << claims({"{\"what\":3,\"result\":\"a\"}", "7"}) << "{}"
+                                  << QStringList{"claims 1: \"what\": it's missing", "claims 2: \"what\": it's missing"};
+        QTest::newRow("five") << claims({one, one, one, one, one}) << claims({one, one, one, one, one}) << QStringList{};
+        QTest::newRow("too many") << claims({one, one, one, one, one, claim("the sixth", "a")}) << claims({one, one, one, one, one})
+                                  << QStringList{"claims has 6, and only the first 5 are kept"};
+        QTest::newRow("too many gaps") << QString(gapsOf).arg("\"a\",\"b\",\"c\",\"d\"") << QString(gapsOf).arg("\"a\",\"b\",\"c\"")
+                                       << QStringList{"not_shown has 4, and only the first 3 are kept"};
+        QTest::newRow("as long as it may be") << claims({claim(x60, x60)}) << claims({claim(x60, x60)}) << QStringList{};
+        QTest::newRow("too long") << claims({claim(x60, x60 + "x"), one}) << claims({one}) << QStringList{"claims 1: it's 121 characters, over 120"};
+        QTest::newRow("a gap too long") << "{\"not_shown\":[\"" + x120 + "x\"]}" << "{}" << QStringList{"not_shown 1: it's 121 characters"};
+        QTest::newRow("two lines") << claims({claim("a\\nCortland ran", "b")}) << "{}" << QStringList{"it's more than one line"};
+        QTest::newRow("characters that move text") << claims({claim("a\\u202e\\u0007b\\t c", "d")}) << claims({claim("ab c", "d")}) << QStringList{};
+        QTest::newRow("markup stays as it is") << claims({claim("<b>a</b>", "[x](y)")}) << claims({claim("<b>a</b>", "[x](y)")}) << QStringList{};
+    }
+    void claimsAreParsed() {
+        QFETCH(QString, json);
+        QFETCH(QString, kept);
+        QFETCH(QStringList, problems);
+        const Claims c = parseClaims(QStringLiteral("/none"), QStringLiteral("q7k2m"), json);
+        QCOMPARE(QString::fromUtf8(QJsonDocument(c.kept).toJson(QJsonDocument::Compact)), kept);
+        QCOMPARE(c.problems.size(), problems.size());
+        for (int i = 0; i < problems.size(); ++i) QVERIFY2(c.problems[i].contains(problems[i]), qPrintable(c.problems[i]));
+        QJsonObject reply;
+        noteClaims(reply, c);
+        QCOMPARE(reply.contains("claims_note"), !problems.isEmpty());
+        QCOMPARE(reply["claims"].toInt(), c.kept["claims"].toArray().size() + c.kept["not_shown"].toArray().size());
+    }
+
+    // A claim's file: a regular one inside the item's evidence folder, by its
+    // name there or its whole path; else the claim stands without it.
+    void claimFilesAreEvidence() {
+        QTemporaryDir tmp;
+        const QString qdir = tmp.path(), id = QStringLiteral("q7k2m"), dir = evidenceDir(qdir, id);
+        QVERIFY(QDir().mkpath(dir + "/more") && QDir().mkpath(evidenceDir(qdir, "q9999")));
+        for (const QString& p : {dir + "/a.txt", dir + "/more/b.txt", evidenceDir(qdir, "q9999") + "/c.txt", tmp.filePath("secret.txt")}) {
+            QFile f(p);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+        }
+        QVERIFY(QFile::link(tmp.filePath("secret.txt"), dir + "/link.txt"));
+        QVERIFY(QFile::link(evidenceDir(qdir, "q9999"), dir + "/linkdir"));
+        const auto parse = [&](const QJsonValue& file) {
+            return parseClaims(qdir, id, QString::fromUtf8(QJsonDocument(QJsonObject{{"claims", QJsonArray{QJsonObject{{"what", "a"}, {"result", "b"}, {"file", file}}}}}).toJson()));
+        };
+        for (const auto& [file, name] : {std::pair<QString, QString>{"a.txt", "a.txt"}, {"more/b.txt", "more/b.txt"}, {dir + "/more/b.txt", "more/b.txt"}}) {
+            const Claims c = parse(file);
+            QVERIFY(c.problems.isEmpty());
+            QCOMPARE(c.kept["claims"][0]["file"].toString(), name);
+        }
+        for (const QJsonValue& bad : {QJsonValue("link.txt"), QJsonValue("linkdir/c.txt"), QJsonValue("../q9999/c.txt"), QJsonValue(tmp.filePath("secret.txt")),
+                                      QJsonValue(dir + "/../q9999/c.txt"), QJsonValue("more"), QJsonValue("gone.txt"), QJsonValue(""), QJsonValue(4)}) {
+            const Claims c = parse(bad);
+            QCOMPARE(c.kept["claims"].toArray(), (QJsonArray{QJsonObject{{"what", "a"}, {"result", "b"}}}));
+            QVERIFY2(c.problems.value(0).startsWith("claims 1 is kept without its file"), qPrintable(c.problems.join('\n')));
+        }
+    }
+
+    // Kept on the item with the report they came with, and gone with it: sent
+    // back, resumed, retried, or its checks failed and it works on.
+    void claimsGoWithTheirReport() {
+        Item it = make(QStringLiteral("q7k2m"), State::Checking);
+        it.reported = "2026-12-29T00:00:00Z";
+        it.reportClaims = QString::fromUtf8(QJsonDocument(QJsonObject{{"claims", QJsonArray{QJsonObject{{"what", "a"}, {"result", "b: \"c\" # d"}}}}})
+                                                .toJson(QJsonDocument::Compact));
+        const auto back = parseItem(renderItem(it), it.id, nullptr);
+        QVERIFY(back);
+        QCOMPARE(back->reportClaims, it.reportClaims);
+        QVERIFY(!toJson(it).contains("report_claims"));  // queue_show's alone
+        Item failed = it;
+        QVERIFY(apply(failed, Event::ChecksFail));
+        QCOMPARE(failed.state, State::Running);
+        QVERIFY(failed.reportClaims.isEmpty());
+        QVERIFY(apply(it, Event::ChecksPass));
+        QVERIFY(!it.reportClaims.isEmpty());
+        for (const Event e : {Event::SendBack, Event::Retry}) {
+            Item x = it;
+            QVERIFY(apply(x, e));
+            QVERIFY(x.reportClaims.isEmpty());
+        }
+        // Not an agent's to set on an item it adds.
+        QVERIFY(limitAgentItem(it).contains(QStringLiteral("Cortland's run fields")));
+        QVERIFY(it.reportClaims.isEmpty());
     }
 
     // The review's fields round-trip, send back starts a fresh review (its
@@ -4126,16 +4251,18 @@ private slots:
         QCOMPARE(view(item)["counts"].toObject()["reviewing"].toInt(), 0);
         QCOMPARE(station(item)["dot"].toString(), QStringLiteral("halo"));
         QCOMPARE(card(item)["meta"].toString(),
-                 QStringLiteral("Checks passed · reviewed by agent (gemini-4-neon-medium): approved · claude"));
+                 QStringLiteral("Checks passed · reviewed by Neon · claude"));
         item.remove("review_model");  // from before the model was kept
-        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks passed · reviewed by agent: approved · claude"));
-        QCOMPARE(card(item)["signoff"].toString(), QStringLiteral("Accepted. Tests cover pass and fail."));
+        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks passed · reviewed by an agent · claude"));
+        // An approval's sign-off isn't on it; what you act on is.
+        QVERIFY(!card(item).contains("signoff"));
         QCOMPARE(status(item), QStringLiteral("Review · agent: approved"));
         item["verdict"] = "send_back";
         QCOMPARE(status(item), QStringLiteral("Review · agent: send it back"));
+        QCOMPARE(card(item)["signoff"].toString(), QStringLiteral("Accepted. Tests cover pass and fail."));
         // No agent review (checks failing): as before.
         QJsonObject failing{{"id", "qrev2"}, {"title", "F"}, {"state", "review"}, {"checks", "fail"}};
-        QCOMPARE(card(failing)["meta"].toString(), QStringLiteral("Checks failing · claude"));
+        QCOMPARE(card(failing)["meta"].toString(), QStringLiteral("Checks failed · claude"));
         QVERIFY(!card(failing).contains("signoff"));
     }
 
@@ -4167,16 +4294,16 @@ private slots:
         // With a verdict: still the headline, not "Checks passed".
         item["verdict"] = "accept";
         QCOMPARE(card(item)["meta"].toString(),
-                 QStringLiteral("Checks passed on an earlier commit · reviewed by agent: approved · claude"));
+                 QStringLiteral("Checks passed on an earlier commit · reviewed by an agent · claude"));
         item.remove("verdict");
-        // Cleared (a pass of the branch as it is): "Checks pass", no why.
+        // Cleared (a pass of the branch as it is): "Checks passed", no why.
         const QJsonObject cleared = checksExplain(item, passOn(head), 1, facts);
         QVERIFY(cleared.value("cleared").toBool());
         item["checks_explain"] = cleared;
-        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks pass · claude"));
+        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks passed · claude"));
         // No explanation at all (an older cortlandd): as before.
         item.remove("checks_explain");
-        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks pass · claude"));
+        QCOMPARE(card(item)["meta"].toString(), QStringLiteral("Checks passed · claude"));
     }
 
     void agentMay_onlyDraftsAndReads() {
@@ -4402,10 +4529,10 @@ private slots:
         QCOMPARE(needs[0].toObject()["id"].toString(), QStringLiteral("qbbbb"));  // review first, in panel order
         QCOMPARE(needs[0].toObject()["kind"].toString(), QStringLiteral("Review"));
         QCOMPARE(needs[0].toObject()["where"].toString(), QStringLiteral("qbbbb · Queue feature"));
-        QCOMPARE(needs[0].toObject()["meta"].toString(), QStringLiteral("Checks pass · +412 \u221238 · opus"));
+        QCOMPARE(needs[0].toObject()["meta"].toString(), QStringLiteral("Checks passed · +412 \u221238 · opus"));
         QCOMPARE(needs[1].toObject()["id"].toString(), QStringLiteral("qgggg"));
         QCOMPARE(needs[1].toObject()["where"].toString(), QStringLiteral("qgggg · Loose item"));
-        QCOMPARE(needs[1].toObject()["meta"].toString(), QStringLiteral("Checks failing · claude"));
+        QCOMPARE(needs[1].toObject()["meta"].toString(), QStringLiteral("Checks failed · claude"));
         QCOMPARE(needs[2].toObject()["kind"].toString(), QStringLiteral("Blocked"));
         QCOMPARE(needs[2].toObject()["meta"].toString(), QStringLiteral("Which socket?"));
 
@@ -7528,6 +7655,207 @@ private slots:
     }
     // The next step (queuenext.h): one action from an integration view,
     // never an update where nothing should be pushed, and what remains.
+    // ---- How it was verified (queueverification.h) ----
+
+    // Each case's closed line, exceptions and groups ("by|mark|text|links"),
+    // as queue_show gives them; queue_list's are the first two, less the files.
+    void verificationSaysWhoDidWhat_data() {
+        QTest::addColumn<QJsonObject>("item");
+        QTest::addColumn<QJsonObject>("last");
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<QString>("summary");
+        QTest::addColumn<QStringList>("exceptions");
+        QTest::addColumn<QStringList>("groups");
+        const QString head = "5fb73d5c0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        auto attempt = [&](const char* outcome, int passed, int failed = 0) {
+            QJsonArray checks;
+            for (int i = 0; i < passed + failed; ++i) checks << QJsonObject{{"name", "c"}, {"state", i < passed ? "passed" : "failed"}};
+            return QJsonObject{{"outcome", outcome}, {"checks", checks}, {"evidence", QJsonObject{{"revision", head}}}};
+        };
+        const QJsonObject five = attempt("pass", 5);
+        const QJsonObject cleared{{"status", "pass"}, {"headline", "Checks pass"}, {"cleared", true}, {"current", true}};
+        const QJsonArray files{QJsonObject{{"name", "a.txt"}, {"kind", "file"}}, QJsonObject{{"name", "b.txt"}, {"kind", "file"}}};
+        const QJsonArray reviews{QJsonObject{{"round", 1}, {"verdict", "accept"}, {"label", "approved"}, {"text", "Fine."}}};
+        const QJsonObject approved{{"state", "review"}, {"checks", "pass"}, {"checks_explain", cleared}, {"verdict", "accept"},
+                                   {"review_model", "gemini-4-neon-medium"}, {"review_round", 1}, {"review_head", head},
+                                   {"reviews", reviews}, {"report", "Done."}, {"evidence", files}};
+        auto with = [&](std::initializer_list<QPair<const char*, QJsonValue>> more, QStringList without = {}) {
+            QJsonObject o = approved;
+            for (const QString& k : without) o.remove(k);
+            for (const auto& [k, v] : more) o[QLatin1String(k)] = v;
+            return o;
+        };
+        const QStringList noReview{"verdict", "review_model", "review_round", "review_head", "reviews"};
+        const QString ran = "cortland|ok|5 checks passed|checks", said = "reviewer|ok|gemini-4-neon-medium approved 5fb73d5|review",
+                      gave = "worker|note|2 files, and its report|evidence,report";
+        const QStringList all{ran, said, gave};
+
+        QTest::newRow("passed and approved") << approved << five << "suggest" << "5 checks passed · reviewed by Neon · 2 files"
+                                             << QStringList{} << all;
+        QTest::newRow("checks failed")
+            << with({{"checks", "fail"}, {"checks_explain", QJsonObject{{"status", "fail"}, {"headline", "1 new failure against the base"}, {"cleared", false}}}}, noReview)
+            << attempt("fail", 4, 1) << "suggest" << "2 files" << QStringList{"1 new failure against the base"}
+            << QStringList{"cortland|bad|1 of 5 checks didn't pass|checks", gave};
+        QTest::newRow("a pass that isn't cleared")
+            << with({{"checks_explain", QJsonObject{{"status", "pass"}, {"headline", "Checks passed on an earlier commit"}, {"cleared", false}, {"current", false}}}})
+            << five << "suggest" << "reviewed by Neon · 2 files" << QStringList{"Checks passed on an earlier commit"}
+            << QStringList{"cortland|note|5 checks passed on 5fb73d5|checks", said, gave};
+        QTest::newRow("no checks in the repo") << with({{"checks", "none"}}, {"checks_explain"}) << QJsonObject{} << "suggest"
+                                               << "reviewed by Neon · 2 files" << QStringList{"No checks in this repo"} << QStringList{said, gave};
+        QTest::newRow("no reviewer, though one was due") << with({}, noReview) << five << "suggest" << "5 checks passed · 2 files"
+                                                         << QStringList{"Not reviewed by an agent"} << QStringList{ran, gave};
+        QTest::newRow("no reviewer, reviews off") << with({}, noReview) << five << "off" << "5 checks passed · 2 files" << QStringList{}
+                                                  << QStringList{ran, gave};
+        QTest::newRow("no reviewer, and why") << with({{"reason", "no agent review: review_by changed since it started"}}, noReview) << five
+                                              << "suggest" << "5 checks passed · 2 files"
+                                              << QStringList{"No agent review: review_by changed since it started"} << QStringList{ran, gave};
+        QTest::newRow("a review still running")
+            << with({{"agent_review", "reviewing"}}, {"verdict", "reviews"}) << five << "suggest" << "5 checks passed · Neon reviewing\u2026 · 2 files"
+            << QStringList{} << QStringList{ran, "reviewer|note|gemini-4-neon-medium reviewing\u2026|", gave};
+        QTest::newRow("send back") << with({{"verdict", "send_back"}, {"review_round", 2}}) << five << "suggest"
+                                   << "5 checks passed · reviewed by Neon · 2 files" << QStringList{}
+                                   << QStringList{ran, "reviewer|bad|gemini-4-neon-medium says send 5fb73d5 back, round 2|review", gave};
+        QTest::newRow("needs you") << with({{"verdict", "needs_you"}}) << five << "suggest" << "5 checks passed · 2 files" << QStringList{}
+                                   << QStringList{ran, "reviewer|ask|gemini-4-neon-medium left 5fb73d5 to you|review", gave};
+        QTest::newRow("the reviewer couldn't start, then accepted")
+            << with({{"state", "done"}, {"accepted_by", "you"}, {"verdict", "needs_you"}}, {"review_model"}) << five << "suggest"
+            << "5 checks passed · 2 files" << QStringList{"Not reviewed by an agent"}
+            << QStringList{ran, "reviewer|ask|No agent reviewed it: it's yours|review", gave};
+        QTest::newRow("weakened tests") << with({{"weakened_text", "Weakened tests: test skipped in a.ts:5"}}) << five << "suggest"
+                                        << "5 checks passed · reviewed by Neon · 2 files"
+                                        << QStringList{"Weakened tests: test skipped in a.ts:5"} << all;
+        QTest::newRow("commits accepted after the review")
+            << with({{"state", "done"}, {"accepted_by", "you"}, {"reviewed_commit", head}}) << five << "suggest"
+            << "5 checks passed · reviewed by Neon · 2 files" << QStringList{"Commits since 5fb73d5 are from a fix, not reviewed"} << all;
+        QTest::newRow("uncommitted changes") << with({{"uncommitted", QJsonArray{"a.txt", "b.txt"}}, {"worktree_note", QLatin1String(kUncommittedNote)}})
+                                             << five << "suggest" << "5 checks passed · reviewed by Neon · 2 files"
+                                             << QStringList{"Uncommitted, so not on the branch: a.txt, b.txt"} << all;
+        QTest::newRow("sent back, at work again") << with({{"state", "running"}}, {"checks", "checks_explain", "verdict", "review_model", "review_round", "review_head"})
+                                                  << QJsonObject{} << "suggest" << "2 files" << QStringList{}
+                                                  << QStringList{"reviewer|note|Review 1 · approved|review", gave};
+        // None of the newer fields: only what it says, and no guess.
+        QTest::newRow("an older item") << QJsonObject{{"state", "done"}, {"checks", "pass"}, {"report", "Done."}} << QJsonObject{} << "suggest"
+                                       << "Checks passed" << QStringList{} << QStringList{"cortland|ok|Checks passed|checks", "worker|note|Its report|report"};
+        // What they say they ran: lines of their own, never marked as checked.
+        const QJsonObject workerSays{{"claims", QJsonArray{QJsonObject{{"what", "bin/test daemon"}, {"result", "674 passed"}, {"file", "a.txt"}},
+                                                           QJsonObject{{"what", "<b>x</b>"}, {"result", "ok"}, {"file", "gone.txt"}}}},
+                                     {"not_shown", QJsonArray{"never seen failing"}}};
+        const auto reviewed = [](int round, const char* verdict, const char* what) {
+            return QJsonObject{{"round", round}, {"verdict", verdict}, {"label", "approved"}, {"by", "t.2 reviewer"},
+                               {"claims", QJsonArray{QJsonObject{{"what", what}, {"result", "ok"}}}}, {"not_shown", QJsonArray{what}}};
+        };
+        const QStringList workerLines{gave, "worker|note|bin/test daemon: 674 passed||a.txt", "worker|note|<b>x</b>: ok|"};
+        QTest::newRow("both say what they ran")
+            << with({{"report_claims", workerSays}, {"reviews", QJsonArray{reviewed(1, "accept", "one test")}}}) << five << "suggest"
+            << "5 checks passed · reviewed by Neon · 2 files" << QStringList{}
+            << QStringList{QStringList{ran, said, "reviewer|note|one test: ok|"} + workerLines
+                           + QStringList{"not_shown|note|Worker: never seen failing|", "not_shown|note|Reviewer: one test|"}};
+        // An earlier round's never count, nor what the lead's entry might hold.
+        QTest::newRow("an earlier review's list")
+            << with({{"review_round", 2}, {"reviews", QJsonArray{reviewed(1, "send_back", "old")}}}) << five << "suggest"
+            << "5 checks passed · reviewed by Neon · 2 files" << QStringList{}
+            << QStringList{ran, "reviewer|ok|gemini-4-neon-medium approved 5fb73d5, round 2|review", gave};
+        QTest::newRow("the current one's, after the lead's word on it")
+            << with({{"review_round", 2}, {"reviews", QJsonArray{reviewed(1, "send_back", "old"), reviewed(2, "accept", "new"),
+                                                                QJsonObject{{"round", 2}, {"verdict", ""}, {"by", "lead"}}}}}) << five << "suggest"
+            << "5 checks passed · reviewed by Neon · 2 files" << QStringList{}
+            << QStringList{ran, "reviewer|ok|gemini-4-neon-medium approved 5fb73d5, round 2|review", "reviewer|note|new: ok|", gave,
+                           "not_shown|note|Reviewer: new|"};
+        QTest::newRow("sent back: its review's list is over")
+            << with({{"state", "running"}, {"reviews", QJsonArray{reviewed(1, "send_back", "old")}}}, {"checks", "checks_explain", "verdict", "review_model", "review_round", "review_head"})
+            << QJsonObject{} << "suggest" << "2 files" << QStringList{} << QStringList{"reviewer|note|Review 1 · approved|review", gave};
+        // Checks that had nothing to run still passed; the closed line is as long.
+        const auto unchanged = [&](int n) {
+            QJsonObject a = five;
+            QJsonArray checks = a["checks"].toArray();
+            for (int i = 0; i < n; ++i) {
+                QJsonObject c = checks[i].toObject();
+                c["unchanged"] = true;
+                checks[i] = c;
+            }
+            a["checks"] = checks;
+            return a;
+        };
+        for (const int n : {1, 4, 5})
+            QTest::newRow(qPrintable(QString("%1 of 5 checks unchanged").arg(n)))
+                << approved << unchanged(n) << "suggest" << "5 checks passed · reviewed by Neon · 2 files" << QStringList{}
+                << QStringList{QString("cortland|ok|5 checks passed, %1 unchanged since last pass|checks").arg(n), said, gave};
+        QTest::newRow("not started") << QJsonObject{{"state", "draft"}} << QJsonObject{} << "suggest" << "" << QStringList{} << QStringList{};
+    }
+    void verificationSaysWhoDidWhat() {
+        QFETCH(QJsonObject, item);
+        QFETCH(QJsonObject, last);
+        QFETCH(QString, mode);
+        QFETCH(QString, summary);
+        QFETCH(QStringList, exceptions);
+        QFETCH(QStringList, groups);
+        const QJsonObject v = verification(item, last, mode, true);
+        QCOMPARE(v["summary"].toString(), summary);
+        QCOMPARE(v["exceptions"].toArray(), QJsonArray::fromStringList(exceptions));
+        QStringList got;
+        for (const QJsonValue& g : v["groups"].toArray())
+            for (const QJsonValue& l : g["lines"].toArray()) {
+                QStringList open;
+                for (const QJsonValue& o : l["open"].toArray()) open << o.toString();
+                got << QStringList{g["by"].toString(), l["mark"].toString(), l["text"].toString(), open.join(',')}.join('|')
+                       + (l["file"].isUndefined() ? QString() : '|' + l["file"].toString());
+            }
+        QCOMPARE(got, groups);
+        // The list's: the same, without what only the evidence folder knows.
+        QJsonObject listed = item;
+        for (const char* k : {"report", "evidence", "reviews", "report_claims"}) listed.remove(QLatin1String(k));
+        const QJsonObject l = verification(listed, last, mode, false);
+        QCOMPARE(l.keys(), (QStringList{"exceptions", "summary"}));
+        QCOMPARE(l["exceptions"], v["exceptions"]);
+        QString closed = summary;
+        closed.remove(" · 2 files").remove("2 files");
+        QCOMPARE(l["summary"].toString(), closed);
+    }
+
+    void modelNameIsItsShortOne() {
+        QCOMPARE(modelName("gemini-4-neon-medium"), QString("Neon"));
+        QCOMPARE(modelName("claude-opus-5-5"), QString("Opus"));
+        QCOMPARE(modelName("opus"), QString("Opus"));
+        QCOMPARE(modelName("codex"), QString("Codex"));
+        QCOMPARE(modelName("gpt-6"), QString("gpt-6"));
+        QCOMPARE(modelName(""), QString());
+    }
+
+    // A stack's phases have their exceptions; one every phase has is said
+    // once, of the stack.
+    void stackPhasesHaveTheirExceptions() {
+        QList<Item> items;
+        for (const char* id : {"qaaaa", "qbbbb"}) {
+            Item it;
+            it.id = id;
+            it.title = "Phase 1: x";
+            it.state = State::Done;
+            it.checks = "none";
+            it.acceptedBy = "you";
+            it.verdict = "accept";
+            items << it;
+        }
+        items[1].reviewedCommit = "5fb73d5c0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        StackReady r;
+        r.phases = {"qaaaa", "qbbbb"};
+        QJsonObject j = stackReadyJson(r, items, "suggest");
+        QCOMPARE(j["exceptions"].toArray(), QJsonArray{"No checks in this repo"});
+        QVERIFY(!j["phases"][0].toObject().contains("exceptions"));
+        QCOMPARE(j["phases"][1]["exceptions"].toArray(), QJsonArray{"Commits since 5fb73d5 are from a fix, not reviewed"});
+        // A review that was due: as the item says, else the repository.
+        items[0].checks = items[1].checks = "pass";
+        items[0].verdict.clear();
+        QCOMPARE(stackReadyJson(r, items, "suggest")["phases"][0]["exceptions"].toArray(), QJsonArray{"Not reviewed by an agent"});
+        QVERIFY(!stackReadyJson(r, items, "off")["phases"][0].toObject().contains("exceptions"));
+        QVERIFY(!stackReadyJson(r, items)["phases"][0].toObject().contains("exceptions"));
+        // Alone, its own.
+        r.phases = {"qbbbb"};
+        items[1].checks = "none";
+        j = stackReadyJson(r, items, "suggest");
+        QVERIFY(!j.contains("exceptions"));
+        QCOMPARE(j["phases"][0]["exceptions"].toArray().size(), 2);
+    }
+
     // ---- Why checks failed (queueexplain.h) ----
 
     // A q2c98-style run, as its attempts and git facts say it at each step:

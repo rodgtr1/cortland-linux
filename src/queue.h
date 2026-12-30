@@ -143,6 +143,9 @@ struct Item {
     QString weakenedScanned;  // weakened_scanned
     QString weakenedFound;    // weakened_found
     QString weakenedNote;     // weakened_note
+    // report_claims: the list its worker gave with the report (parseClaims),
+    // as compact JSON; cleared when that report no longer stands.
+    QString reportClaims;
     // Added by Cortland: the review of this run.
     QString reviewer;       // the reviewer's worker id ("tk3f9.2")
     QString reviewModel;    // review_model: its model as the sign-off names it ("opus", "gemini-4-neon-medium")
@@ -615,6 +618,25 @@ QString evidenceMime(const QString& name);
 constexpr qint64 kMaxEvidenceBytes = 8 * 1024 * 1024;
 std::optional<QByteArray> readEvidence(const QString& queueDir, const QString& id, const QString& name, QString* why = nullptr);
 
+// The short list a worker's report or a reviewer's verdict can carry (--claims;
+// docs/queue.md, "What they ran"), as sent:
+//   {"claims": [{"what", "result", "file"?}], "not_shown": ["…"]}
+// `kept`: what's right in it, in the same form ({} for nothing), `file` by its
+// name in the item's evidence folder, where it's a regular file now
+// (readEvidence's checks). `problems`: what was left out, and why. The report
+// or verdict stands whatever they are.
+constexpr int kMaxClaims = 5;
+constexpr int kMaxGaps = 3;
+constexpr int kMaxClaimChars = 120;  // a claim's what and result together, or a gap
+struct Claims {
+    QJsonObject kept;
+    QStringList problems;
+};
+Claims parseClaims(const QString& queueDir, const QString& id, const QString& json);
+// What the reply to a report or verdict with a list says of it: `claims` (how
+// many lines were kept) and, when some weren't, `claims_note`.
+void noteClaims(QJsonObject& reply, const Claims& claims);
+
 // "Sort results by updated_at!" → "sort-results-by-updated-at", at most 40
 // characters, "item" when nothing is left.
 QString slug(const QString& title);
@@ -980,13 +1002,15 @@ QString ghFailure(const QString& output);
 // queue_list's stacks[].ready (stacks[].held for a held stack, `held`
 // true): {branch, base, dismissed, open_fixes, held,
 // phases: [{id, title, label ("1 · title"), branch, verdict, verdict_label,
-// verdict_text, accepted_by, finished}], fixes: [{id, title, state, fix_of,
+// verdict_text, accepted_by, finished, exceptions (queueverification.h)}],
+// exceptions: [those every phase has, said once], fixes: [{id, title, state, fix_of,
 // from_review, open, and on a held stack's pending draft: pending, reason}], uncommitted: [{id, label ("Phase 2 · title" or
 // "Fix · title")}]}: uncommitted lists each phase and fix whose worktree was
 // left on accept with changes never committed, so not on `branch`. With a
 // PR opened from the card: pr_url, pr_number, pr_current (it has `branch`).
-// cortlandd adds what git and the folder know.
-QJsonObject stackReadyJson(const StackReady& ready, const QList<Item>& items);
+// cortlandd adds what git and the folder know. `reviewMode`: the repository's
+// (reviewModeName), empty when it isn't known.
+QJsonObject stackReadyJson(const StackReady& ready, const QList<Item>& items, const QString& reviewMode = {});
 // A GitHub PR URL's number (…/pull/12 → 12), else 0.
 int prNumber(const QString& url);
 // GitHub's page for opening a PR of `branch` onto `base`:
@@ -1171,7 +1195,8 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 // queue_list returns: `items` in panel order and their `stacks`. Returns
 //   needs:  stacks ready for a PR (stacks[].ready, not dismissed or merged), then review,
 //           blocked and stale items, as cards {id, title, kind, role, where, meta,
-//           signoff? (the reviewer's sign-off or feedback, once it gave a verdict)}; a
+//           signoff? (the reviewer's feedback, or why it left the call to you), exceptions?
+//           (its verification's, less what's wrong with its checks, which starts meta)}; a
 //           stack's card has role stack_ready, id and stack its id, and its `ready`.
 //           A stack or loose item held by draft fixes (stacks[].held with a pending fix) gets,
 //           after them, a card of role stack_held: id and stack its id, `loose`, `pr_state`

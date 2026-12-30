@@ -234,6 +234,34 @@ QString textArg(const QStringList& words) {
     return words.join(' ');
 }
 
+// `--claims <file | ->` out of a report's or verdict's words, into the
+// request: the list is sent as it is, and cortlandd says what's wrong with it.
+// One that can't be read is left out and said so here: the text still goes.
+void takeClaims(QStringList& words, QJsonObject& r) {
+    const qsizetype at = words.indexOf(QStringLiteral("--claims"));
+    if (at < 0) return;
+    const QString path = words.value(at + 1);
+    words.remove(at, std::min<qsizetype>(2, words.size() - at));
+    constexpr qint64 kMost = 64 * 1024;
+    QString why;
+    QFile in(path == "-" ? QString() : expandTilde(path));
+    if (path.isEmpty()) why = QStringLiteral("--claims needs a file, or - for stdin");
+    else if (path == "-" && words == QStringList{"-"}) why = QStringLiteral("the text and the list can't both come from stdin");
+    else if (path == "-" ? !in.open(stdin, QIODevice::ReadOnly) : !in.open(QIODevice::ReadOnly))
+        why = QStringLiteral("couldn't read %1: %2").arg(path, in.errorString());
+    const QByteArray json = why.isEmpty() ? in.read(kMost + 1) : QByteArray();
+    if (json.size() > kMost) why = QStringLiteral("it's over 64 KiB");
+    if (why.isEmpty()) r["claims"] = QString::fromUtf8(json);
+    else warn(QStringLiteral("The --claims list isn't sent: %1").arg(why));
+}
+
+// What cortlandd made of that list, after the text went.
+void sayClaims(const QJsonObject& request, const QJsonObject& result) {
+    if (!request.contains("claims")) return;
+    if (!result.contains("claims")) warn("The --claims list wasn't taken: the running Cortland doesn't know it");
+    else if (result.contains("claims_note")) warn(result.value("claims_note").toString());
+}
+
 QJsonObject taskRequest(const QStringList& args) {
     const QString sub = args.value(0);
     if (sub == "new") {
@@ -645,7 +673,10 @@ QJsonObject queueRequest(QStringList args) {
             throw CliError{"queue verdict requires the verdict (accept | follow_ups | send_back | needs_you) and its "
                            "text (or - to read it from stdin)"};
         r["verdict"] = args[2];
-        r["text"] = textArg(args.mid(3));
+        QStringList words = args.mid(3);
+        takeClaims(words, r);
+        if (words.isEmpty()) throw CliError{"queue verdict requires its text, besides --claims"};
+        r["text"] = textArg(words);
         return r;
     }
     if (sub == "answer" || sub == "escalate") {
@@ -903,7 +934,12 @@ QJsonObject makeRequest(const QStringList& args) {
     if (cmd == "queue") return queueRequest(args.mid(1));
     if (cmd == "ask" || cmd == "report") {
         if (args.size() < 2) throw CliError{cmd + " requires the text (or - to read it from stdin)"};
-        return {{"action", "task_" + cmd}, {"text", textArg(args.mid(1))}};
+        QJsonObject r{{"action", "task_" + cmd}};
+        QStringList words = args.mid(1);
+        if (cmd == "report") takeClaims(words, r);
+        if (words.isEmpty()) throw CliError{"report requires the text, besides --claims"};
+        r["text"] = textArg(words);
+        return r;
     }
     if (cmd == "proof") {
         if (args.size() > 2 || (args.size() == 2 && args[1] != "-"))
@@ -1047,8 +1083,9 @@ QJsonObject makeRequest(const QStringList& args) {
   queue resume <id>       yours: an item in review or blocked whose worker's session is gone: its
                           worker again, in its own conversation, worktree and sandbox; it runs again
   queue allow <id> <path> after "sandbox denied": let this item's sandbox write <path>, and run it again
-  queue verdict <id> accept|follow_ups|send_back|needs_you <text | ->
-                          from the item's reviewer only: its one verdict, with a sign-off or feedback
+  queue verdict <id> accept|follow_ups|send_back|needs_you <text | -> [--claims <file | ->]
+                          from the item's reviewer only: its one verdict, with a sign-off or feedback;
+                          --claims: what it ran, as report takes it
   queue answer <id> [--for <key>] <answer | ->
   queue escalate <id> [--for <key>] <why | -> [--reply <text>]
                           from the item's lead only (the pane that added it): answer its worker's
@@ -1072,7 +1109,13 @@ QJsonObject makeRequest(const QStringList& args) {
                           path; saved with changes, it becomes a draft
   queue … --repo <path>   any queue command, for that repository's queue instead of this folder's
                           (a worktree's is its main checkout's; a sandboxed pane only ever gets its own)
-  ask <question | ->   report <report | ->           from a worker: to its lead, logged in the task file
+  ask <question | ->   report <report | -> [--claims <file | ->]
+                                                   from a worker: to its lead, logged in the task file;
+                      --claims (a queue item's worker): what it ran or looked at, as JSON, at most 5
+                      claims and 3 gaps, a line each (120 characters); file: in the evidence folder.
+                      What's wrong in it is said and left out; the report goes in all the same:
+                      {"claims": [{"what": "bin/test daemon", "result": "674 passed", "file": "daemon.txt"}],
+                       "not_shown": ["the new failure message was never seen failing"]}
   … | proof                                        show the work works, as JSON on stdin
                       (if you need a file, put it in $CORTLAND_PROOF_DIR, never in the checkout):
                       {"summary": "<one sentence: what was done>",
@@ -1516,6 +1559,7 @@ int main(int argc, char** argv) {
         if (result.contains("errors"))
             for (const QJsonValue& e : result.value("errors").toArray()) warn(e.toString());
         if (result.contains("note")) warn(result.value("note").toString());
+        if (a1 == "verdict") sayClaims(request, result);
     } else if (a0 == "proof") {
         printLine(result.contains("task") ? QStringLiteral("Proof saved with task %1.").arg(result.value("task").toString())
                                           : QStringLiteral("Proof saved."));
@@ -1539,6 +1583,7 @@ int main(int argc, char** argv) {
             printLine(QStringLiteral("The JSON came from a file in the checkout: delete %1 now. Next time: %2")
                           .arg(proofFile(), proof::inputNote()));
     } else if (a0 == "ask" || a0 == "report") {
+        sayClaims(request, result);
         // Say it went, so a worker doesn't send its report again.
         const bool delivered = result.value("delivered").toBool();
         const bool queued = result.value("queued").toBool();

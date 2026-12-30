@@ -433,8 +433,8 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
     if (text.isEmpty())
         return conn->reply(qFail(*verdict == queue::Verdict::SendBack
                                      ? QStringLiteral("send_back needs your feedback for the worker")
-                                     : QStringLiteral("The verdict needs its text: a sign-off (what you checked, why "
-                                                      "it passes), or what the person must decide")));
+                                     : QStringLiteral("The verdict needs its text: a sign-off (what you judged, any "
+                                                      "concern), or what the person must decide")));
     if (text.size() > 20000) return conn->reply(qFail(QStringLiteral("Keep the verdict's text under 20000 characters")));
     if (*verdict == queue::Verdict::FollowUps) {
         const QList<queue::Item> items = queue::loadItems(qdir);
@@ -449,6 +449,9 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
                                                     "already, so none was added, give accept and name what has it")
                                          .arg(id)));
     }
+    // Its list, if it gave one: what's wrong in it is said, and stops nothing.
+    std::optional<queue::Claims> claims;
+    if (const QJsonValue v = r.value(QStringLiteral("claims")); !v.isUndefined()) claims = queue::parseClaims(qdir, id, v.toString());
     // Acted on only if the reviewer left the branch and worktree as they
     // were when its review started.
     QueueRunner& run = m_queues[root];
@@ -481,7 +484,7 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
             return c;
         },
         [this, reply, root, id, taskId, workerId, by, headBefore, treeBefore, filesBefore, started, round,
-         verdict = *verdict, text](const Change& c) {
+         verdict = *verdict, text, claims](const Change& c) {
             m_queues[root].verdicts.remove(id);
             const QString qdir = queue::queueDir(root);
             auto fresh = queue::loadItem(qdir, id);
@@ -505,6 +508,7 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
                 queue::reviewModeOf(*fresh, m_config ? m_config->queueReview() : QString()) == queue::ReviewMode::Accept &&
                 !(queue::allowsWeakenedTests(*fresh) && queue::privilegedTrusted(queue::TrustStore(), root, *fresh)))
                 held = queue::weakenedHold(*fresh, c.now.head);
+            const QJsonObject list = claims ? claims->kept : QJsonObject();
             QJsonObject out;
             if (!held.isEmpty()) {
                 // The reviewer's words go in last, as they are ('%' and all).
@@ -514,24 +518,25 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
                                       QStringLiteral(", so its verdict (%1) isn't acted on.\n\n")
                                           .arg(queue::verdictLabel(queue::verdictName(verdict))) +
                                       text + QStringLiteral("\n\n") + held;
-                out = queueApplyVerdict(root, *fresh, queue::Verdict::NeedsYou, whole, by, held);
+                out = queueApplyVerdict(root, *fresh, queue::Verdict::NeedsYou, whole, by, held, QString(), list);
             } else if (changed.isEmpty()) {
-                out = queueApplyVerdict(root, *fresh, verdict, text, by, QString(), c.now.head);
+                out = queueApplyVerdict(root, *fresh, verdict, text, by, QString(), c.now.head, list);
             } else {
                 QString reason = changed;
                 reason[0] = reason[0].toUpper();
                 const QString whole = QStringLiteral("%1, so its verdict (%2) isn't acted on.\n\n%3")
                                           .arg(reason, queue::verdictLabel(queue::verdictName(verdict)), text);
-                out = queueApplyVerdict(root, *fresh, queue::Verdict::NeedsYou, whole, by, changed);
+                out = queueApplyVerdict(root, *fresh, queue::Verdict::NeedsYou, whole, by, changed, QString(), list);
                 out[QStringLiteral("changed")] = changed;
             }
+            if (claims) queue::noteClaims(out, *claims);
             if (reply) reply->reply(qOk(out));
         });
 }
 
 QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& item, queue::Verdict verdict,
                                             const QString& text, const QString& by, const QString& forYou,
-                                            const QString& head) {
+                                            const QString& head, const QJsonObject& claims) {
     const QString qdir = queue::queueDir(root);
     const queue::ReviewMode mode = queue::reviewModeOf(item, m_config ? m_config->queueReview() : QString());
     const int maxRounds = m_config ? m_config->queueMaxReviewRounds() : 2;
@@ -648,6 +653,7 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
                       {QStringLiteral("mode"), queue::reviewModeName(mode)},
                       {QStringLiteral("action"), acted},
                       {QStringLiteral("at"), now()}};
+    for (auto c = claims.begin(); c != claims.end(); ++c) entry[c.key()] = c.value();  // claims, not_shown
     if (!item.reviewModel.isEmpty()) entry[QStringLiteral("review_model")] = item.reviewModel;
     if (acted == QLatin1String("for_you")) entry[QStringLiteral("why")] = d.why;
     if (!forYou.isEmpty()) entry[QStringLiteral("not_acted_on")] = true;

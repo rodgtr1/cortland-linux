@@ -19,6 +19,7 @@
 #include "queueoverlap.h"
 #include "queuererun.h"
 #include "queueexplain.h"
+#include "queueverification.h"
 #include "taskboard.h"
 #include "verify.h"
 #include "worktrees.h"
@@ -634,7 +635,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         inBackground(
             this,
             [root, qdir, wantState, wantStack, id, show, refresh, cache, checkWaits, windowWaits, reviewWaits, checks,
-             tasks]() -> QJsonObject {
+             tasks, reviewMode = queue::reviewModeName(queue::reviewModeOf({}, m_config->queueReview()))]() -> QJsonObject {
                 QStringList errors;
                 const QList<queue::Item> items = queue::loadItems(qdir, &errors);
                 const QString def = defaultBranch(root);
@@ -740,6 +741,8 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         addOverlap();
                         const QString report = readText(queue::reportPath(qdir, it.id));
                         if (!report.isEmpty()) o[QStringLiteral("report")] = report;
+                        if (const QJsonObject c = QJsonDocument::fromJson(it.reportClaims.toUtf8()).object(); !c.isEmpty())
+                            o[QStringLiteral("report_claims")] = c;
                         // The last checks, one entry each (name, state, exit_code, output_tail).
                         const QJsonDocument checks = QJsonDocument::fromJson(
                             readText(queue::reportPath(qdir, it.id).chopped(3) + QStringLiteral(".checks.json")).toUtf8());
@@ -790,7 +793,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 // A ready stack's (or loose item's) card: what stackReadyJson
                 // says, with what git and the evidence folders know.
                 auto readyJson = [&](const queue::StackReady& rd) {
-                    QJsonObject ro = queue::stackReadyJson(rd, items);
+                    QJsonObject ro = queue::stackReadyJson(rd, items, reviewMode);
                     const bool exists = refs->local(rd.branch);
                     ro[QStringLiteral("exists")] = exists;
                     ro[QStringLiteral("merged")] = exists && isMerged(rd.branch);
@@ -962,7 +965,9 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                 if (res.contains(QStringLiteral("error"))) return c->reply(qFail(res.value(QStringLiteral("error")).toString()));
                 // The worker's and its reviewer's panes, for the panel's Open;
                 // and the background shells its turn ended with, while it runs.
-                auto withPane = [this, root](QJsonObject o) {
+                const QString reviewMode = queue::reviewModeName(queue::reviewModeOf({}, m_config->queueReview()));
+                const bool whole = res.contains(QStringLiteral("item"));
+                auto withPane = [this, root, reviewMode, whole](QJsonObject o) {
                     if (const auto q = m_queues.constFind(root);
                         q != m_queues.cend() && o.value(QStringLiteral("state")).toString() == QLatin1String("running"))
                         if (const int n = q->shells.value(o.value(QStringLiteral("id")).toString()); n > 0)
@@ -976,6 +981,7 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         !reviewer.isEmpty() && m_tasks.contains(task) ? m_tasks[task].worker(reviewer) : nullptr;
                     if (rw && !rw->paneId.isEmpty() && findSessionByPaneId(rw->paneId))
                         o[QStringLiteral("reviewer_pane")] = rw->paneId;
+                    QJsonObject lastChecks;
                     // Why its checks came to what they did, and what to do next:
                     // one object the panel and cortland-ctl both say (queueexplain.h).
                     if (o.contains(QStringLiteral("_checks_facts"))) {
@@ -987,7 +993,12 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                         if (const auto q = m_queues.constFind(root); q != m_queues.cend())
                             f[QStringLiteral("updating")] = q->updating.contains(o.value(QStringLiteral("id")).toString());
                         o[QStringLiteral("checks_explain")] = queue::checksExplain(o, last, n, f);
+                        lastChecks = last;
                     }
+                    // How it was verified (queueverification.h), from what's here already.
+                    const QString review = o.value(QStringLiteral("review")).toString();
+                    o[QStringLiteral("verification")] =
+                        queue::verification(o, lastChecks, review.isEmpty() ? reviewMode : review, whole);
                     // Move to draft: offered while nothing stands in the way
                     // now; else why not (the panel says it if you try anyway).
                     if (o.contains(QStringLiteral("_unready_blocker"))) {

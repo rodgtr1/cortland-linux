@@ -642,6 +642,10 @@ QString stateName(State s) {
 bool repairable(State s) { return s == State::Failed || s == State::TimedOut; }
 bool failedState(State s) { return repairable(s) || s == State::WaitTimedOut; }
 
+bool saysUnchanged(const QString& output) {
+    return output.trimmed().section(QLatin1Char('\n'), -1).trimmed() == QLatin1String(kUnchangedMarker);
+}
+
 QString exitKind(State s, int exitCode) {
     switch (s) {
     case State::Passed: return QStringLiteral("passed");
@@ -1076,6 +1080,7 @@ QVariantMap toVariant(const CheckResult& c) {
             {QStringLiteral("replayDurationMs"), c.replayDurationMs},
             {QStringLiteral("replayTail"), c.replayTail},
             {QStringLiteral("replayNote"), c.replayNote},
+            {QStringLiteral("unchanged"), c.unchanged},
             {QStringLiteral("intermittent"), intermittent(c)}};
 }
 
@@ -1113,6 +1118,8 @@ QJsonObject checkJson(const QVariantMap& m) {
     }
     if (const QString note = m.value(QStringLiteral("replayNote")).toString(); !note.isEmpty())
         o[QStringLiteral("replay_unavailable")] = note;
+    // It passed with nothing to run.
+    if (m.value(QStringLiteral("unchanged")).toBool()) o[QStringLiteral("unchanged")] = true;
     // Evidence of an intermittent failure: it still failed (state).
     if (m.value(QStringLiteral("intermittent")).toBool()) o[QStringLiteral("intermittent")] = true;
     return o;
@@ -2298,6 +2305,7 @@ void VerifyModel::finishCommand(const QString& root, int index, State state, int
         c.lockWaitMs = run->job->waitedMs();
         c.lockName = run->job->lockName();
         c.outputTail = redact(tidyOutput(run->job->tail, kTailLines), run->env);
+        c.unchanged = state == State::Passed && saysUnchanged(c.outputTail);
         // The failing tests, from all the output kept (its start and its end).
         if (state == State::Failed && !run->commands[index].tests.isEmpty())
             c.tests = failingTests(stripAnsi(QString::fromUtf8(run->job->head + run->job->tail)),

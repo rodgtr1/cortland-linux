@@ -309,6 +309,8 @@ struct CheckResult {
     QString lockName = {};  // the lock it waited for last ("build/.lock")
     bool waiting = false;   // running, and waiting for lockName now
     QString reason = {};    // how it ended, when that needs saying (a timeout)
+    // It passed, and said it had nothing to run (kUnchangedMarker).
+    bool unchanged = false;
     // Failing tests read from its output (Command::tests), when that format
     // is known; safe identifiers only.
     QStringList tests = {};
@@ -322,6 +324,13 @@ struct CheckResult {
     // Why it failed and wasn't replayed (replayUnavailable).
     QString replayNote = {};
 };
+// A check that passed without running anything, because nothing it covers has
+// changed since it last passed, says so with this as the last line it prints
+// (docs/queue.md, "Checks that had nothing to run"). Last, so that a check
+// which goes on to run something after such a step isn't taken for one.
+inline constexpr char kUnchangedMarker[] = "cortland-check: unchanged since last pass";
+// Whether `output` (tidied) ends with that line, blank lines aside.
+bool saysUnchanged(const QString& output);
 // How a check ended, as evidence: "passed", "exit" (a non-zero exit code),
 // "crashed" (a signal, or it couldn't start), "timeout", "wait_timeout",
 // "cancelled"; empty while it hasn't ended.

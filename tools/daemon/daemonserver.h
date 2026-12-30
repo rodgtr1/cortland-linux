@@ -1058,7 +1058,8 @@ private:
     // Worktrees an earlier cortlandd's checks left: removed.
     void queueCandidateSweep(const QString& root);
     // A worker's report: its uncommitted changes go back to it, else its checks run.
-    void queueReportCommitted(const QString& root, const QString& id, const QString& task, const QString& report);
+    void queueReportCommitted(const QString& root, const QString& id, const QString& task, const QString& report,
+                              const QJsonObject& claims);
     // The queue tab `tab` was opened (its first pane `opened`, or none: it
     // failed): once that pane is in a window, the panes waiting on it
     // (tabWaiters) go on.
@@ -1235,8 +1236,10 @@ private:
     // `forYou`: not acted on whatever the mode, for this reason (the
     // reviewer changed the worktree, or it stopped).
     // `head`: the branch's commit as the verdict came, which an accept keeps.
+    // `claims`: the reviewer's list with it (queue::parseClaims), kept in its entry.
     QJsonObject queueApplyVerdict(const QString& root, queue::Item& item, queue::Verdict verdict, const QString& text,
-                                  const QString& by, const QString& forYou = QString(), const QString& head = QString());
+                                  const QString& by, const QString& forYou = QString(), const QString& head = QString(),
+                                  const QJsonObject& claims = {});
     // What the item's reviewer sends its lead: a report or question isn't a
     // verdict, an exit or a second turn without one hands it to you.
     // The host refused by its sandbox that stopped the pane's turn, just over

@@ -10,6 +10,7 @@
 #include "queuererun.h"
 #include "queuemodel.h"
 #include "queuetimeline.h"
+#include "queueverification.h"
 #include "theme.h"
 
 #include <QDateTime>
@@ -20,6 +21,7 @@
 #include <QQuickItem>
 #include <QQuickView>
 #include <QRegularExpression>
+#include <QTextLayout>
 #include <QtQuickTest/quicktest.h>
 #include <QtTest>
 
@@ -69,6 +71,8 @@ public:
     QHash<QString, QJsonObject> integ;  // unit → what its integration view says over "not_published"
     QHash<QString, QJsonObject> ready;  // unit → what its card says over the plain one
     QHash<QString, QJsonObject> extra;  // item → what it says besides
+    QString older;                    // the item an older cortlandd would list: no `verification`
+    QHash<QString, QJsonObject> lastChecks;  // item → its checks' last attempt
     QHash<QString, QString> baseCommit;  // item → the commit it was branched from
     QStringList units{"sone1"};       // the stacks with a card
     // A loose item and its fixes, its card and view as cortlandd makes them
@@ -104,12 +108,16 @@ private:
     void send(int i, const QJsonObject& o) {
         if (waiting.value(i)) waiting[i]->reply(o);
     }
-    QJsonObject item(const QString& id, const QString& stack) const {
+    QJsonObject item(const QString& id, const QString& stack, bool whole = false) const {
         QJsonObject o{{"id", id}, {"title", "Item " + id}, {"state", state.value(id, "draft")}};
         if (!stack.isEmpty()) o["stack"] = stack;
         if (baseCommit.contains(id)) o["base_commit"] = baseCommit[id];
         const QJsonObject more = extra.value(id);
         for (auto i = more.begin(); i != more.end(); ++i) o[i.key()] = i.value();
+        // As cortlandd says it: the list's without what it would have to read.
+        if (id != older) o["verification"] = queue::verification(o, lastChecks.value(id), "suggest", whole);
+        if (!whole)
+            for (const char* k : {"report", "reviews", "evidence", "checks_results", "check_attempts", "spec"}) o.remove(QLatin1String(k));
         return o;
     }
     QJsonObject looseView() const {
@@ -189,7 +197,7 @@ private:
             return c->reply({{"ok", true}, {"result", QJsonObject{{"running", true}, {"gh", gh}, {"has_checks", true}}}});
         if (action == "queue_show") {
             const QString id = r["id"].toString();
-            QJsonObject o = item(id, {});
+            QJsonObject o = item(id, {}, true);
             for (const queue::Item& it : std::as_const(loose))
                 if (it.id == id) {
                     o = queue::toJson(it);
@@ -335,6 +343,131 @@ void show(Panel& p, const char* state, const QList<QJsonObject>& steps, const QS
     p.settle();
 }
 }  // namespace TimelineSteps
+
+// One finished item and one finished stack on every surface that says how
+// work was verified (docs/queue.md, "How it was verified"), and what each of
+// those surfaces takes up: its height, and the words on it.
+namespace Verified {
+const QString kModel = "gemini-4-neon-medium";
+const QString kHead = "5fb73d5c0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+const QString kSignoff =
+    "Accepted. Each step now says how long it took, and the running one counts up from its own start. I read the diff "
+    "against the spec, ran the suites it names on the branch, and tried the drawer at both widths. The times add up to "
+    "the item's own, also over a restart. The fold keeps its place when the item changes. No tests were removed or "
+    "skipped. One small thing for later, not worth a round: the tooltip repeats the step's name.";
+const QString kReport =
+    "Done, and committed. Every step in the drawer now says how long it took.\n\n- The running step counts up.\n"
+    "- Earlier rounds fold into one row.\n\nChecks pass, and both files are in the evidence folder.";
+
+// Words as they're drawn: of a text cut short, only what its lines hold.
+int wordsIn(QQuickItem* text) {
+    static const QRegularExpression markup("<[^>]*>"), space("\\s+");
+    QString all = text->property("text").toString();
+    if (text->property("textFormat").toInt() != Qt::PlainText) all.remove(markup);
+    if (text->property("truncated").toBool()) {
+        QTextLayout layout(QString(all).replace('\n', QChar::LineSeparator), text->property("font").value<QFont>());
+        layout.beginLayout();
+        int end = 0;
+        for (int i = 0; i < text->property("lineCount").toInt(); ++i) {
+            QTextLine line = layout.createLine();
+            if (!line.isValid()) break;
+            line.setLineWidth(text->width());
+            end = line.textStart() + line.textLength();
+        }
+        layout.endLayout();
+        all = all.left(end);
+    }
+    int n = 0;
+    for (const QString& w : all.split(space, Qt::SkipEmptyParts))
+        if (std::any_of(w.cbegin(), w.cend(), [](QChar c) { return c.isLetterOrNumber(); })) ++n;
+    return n;
+}
+// The words shown in `in`, and the bottom of its lowest one, from its top.
+void measure(QQuickItem* in, QQuickItem* top, int& words, qreal& bottom) {
+    if (!in->isVisible() || in->opacity() == 0) return;
+    if ((in->inherits("QQuickText") || in->inherits("QQuickTextEdit")) && !in->property("text").toString().isEmpty()) {
+        words += wordsIn(in);
+        bottom = std::max(bottom, in->mapToItem(top, QPointF(0, in->height())).y());
+    }
+    for (QQuickItem* c : in->childItems()) measure(c, top, words, bottom);
+}
+
+// The item, in review with its checks passed and its agent review in.
+QJsonObject item() {
+    return {{"title", "Phase 2: Say how long each step took"}, {"checks", "pass"}, {"verdict", "accept"},
+            {"verdict_label", "approved"}, {"verdict_text", kSignoff}, {"review_model", kModel}, {"review_round", 1},
+            {"review_head", kHead}, {"diff", "+412 \u221238"}, {"worker", "claude"}, {"worktree", "/tmp/none"},
+            {"branch", "queue/qrev1"}, {"spec", "Show each step's time.\n\n## Done when\n\nThe checks pass, and each step says its time."},
+            {"report", kReport},
+            {"reviews", QJsonArray{QJsonObject{{"round", 1}, {"verdict", "accept"}, {"label", "approved"}, {"text", kSignoff},
+                                               {"by", "reviewer"}, {"action", "for_you"}, {"review_model", kModel}}}},
+            {"checks_results", QJsonArray{QJsonObject{{"name", "build"}, {"state", "passed"}, {"output_tail", "ok"}},
+                                          QJsonObject{{"name", "app"}, {"state", "passed"}}, QJsonObject{{"name", "queue"}, {"state", "passed"}},
+                                          QJsonObject{{"name", "queueui"}, {"state", "passed"}}, QJsonObject{{"name", "panel"}, {"state", "passed"}}}},
+            {"evidence", QJsonArray{QJsonObject{{"name", "before.txt"}, {"path", "/tmp/none/before.txt"}, {"kind", "file"}},
+                                    QJsonObject{{"name", "after.txt"}, {"path", "/tmp/none/after.txt"}, {"kind", "file"}}}}};
+}
+// Its checks' last attempt: five passed.
+QJsonObject fivePassed() {
+    QJsonArray checks;
+    for (const char* n : {"build", "app", "queue", "queueui", "panel"}) checks << QJsonObject{{"name", n}, {"state", "passed"}};
+    return {{"outcome", "pass"}, {"checks", checks}, {"evidence", QJsonObject{{"revision", kHead}}}};
+}
+// The same item, with what its worker and its reviewer say they ran, and four
+// of its checks with nothing to run.
+QJsonObject withClaims() {
+    QJsonObject o = item();
+    const auto claim = [](const char* what, const char* result, const char* file = nullptr) {
+        QJsonObject c{{"what", what}, {"result", result}};
+        if (file) c["file"] = file;
+        return c;
+    };
+    o["report_claims"] = QJsonObject{{"claims", QJsonArray{claim("bin/test daemon", "674 passed", "after.txt"), claim("The drawer at 240 px", "<b>nothing</b> cut off")}},
+                                     {"not_shown", QJsonArray{"the new failure message was never seen failing"}}};
+    QJsonObject r = o["reviews"][0].toObject();
+    r["claims"] = QJsonArray{claim("The one new test, by itself", "passed"), claim("before.txt against after.txt", "[only](x) the times differ", "before.txt")};
+    r["not_shown"] = QJsonArray{"a restart in the middle of a step"};
+    o["reviews"] = QJsonArray{r};
+    QJsonArray results = o["checks_results"].toArray();
+    for (int i = 1; i < results.size(); ++i) {
+        QJsonObject c = results[i].toObject();
+        c["unchanged"] = true;
+        results[i] = c;
+    }
+    o["checks_results"] = results;
+    return o;
+}
+QJsonObject fourUnchanged() {
+    QJsonObject last = fivePassed();
+    last["checks"] = withClaims()["checks_results"];
+    return last;
+}
+// A stack of three accepted phases, the second with uncommitted changes left
+// behind (its card made as cortlandd makes it).
+QJsonObject stack(const std::function<void(QList<queue::Item>&)>& change = {}) {
+    QList<queue::Item> items;
+    for (int i = 0; i < 3; ++i) {
+        queue::Item it;
+        it.id = QString("qph%1a").arg(i + 1);
+        it.title = QStringList{"Phase 1: Keep each step's start", "Phase 2: Say how long each step took", "Phase 3: Fold earlier rounds"}[i];
+        it.state = queue::State::Done;
+        it.checks = "pass";
+        it.verdict = "accept";
+        it.verdictText = kSignoff;
+        it.reviewModel = kModel;
+        it.acceptedBy = "you";
+        it.branch = "queue/" + it.id;
+        items << it;
+    }
+    items[1].worktreeNote = "left in place: it has uncommitted changes";
+    if (change) change(items);
+    queue::StackReady r;
+    r.branch = "queue/qph3a";
+    r.base = "main";
+    r.phases = {"qph1a", "qph2a", "qph3a"};
+    return queue::stackReadyJson(r, items);
+}
+}  // namespace Verified
 
 // cortlandd with several repositories: each request answered from the one its
 // `cwd` names, and every action recorded whole.
@@ -1101,6 +1234,334 @@ private slots:
             }
     }
 
+    // How it was verified, on each surface: one line that opens to who did
+    // what, exceptions in view when it's closed, and what you act on whole.
+    void howItWasVerified_data() {
+        QTest::addColumn<QJsonObject>("more");       // over an approved item
+        QTest::addColumn<QString>("closed");         // the line in the review box
+        QTest::addColumn<QStringList>("exceptions");  // in the drawer and the box
+        QTest::addColumn<QString>("acted");          // the verdict's text in view
+        QTest::newRow("approved") << QJsonObject{} << "5 checks passed · reviewed by Neon · 2 files" << QStringList{} << "";
+        QTest::newRow("checks failed")
+            << QJsonObject{{"checks", "fail"}, {"verdict", ""}, {"checks_explain", QJsonObject{{"status", "fail"}, {"tone", "danger"}, {"headline", "1 new failure against the base"},
+                                                                                            {"reason", "app: a fails here."}, {"cleared", false},
+                                                                                            {"next", QJsonObject{{"action", "review"}, {"text", "Send it back."}}}}}}
+            << "2 files" << QStringList{"1 new failure against the base"} << "";
+        QTest::newRow("no checks") << QJsonObject{{"checks", "none"}} << "reviewed by Neon · 2 files" << QStringList{"No checks in this repo"} << "";
+        QTest::newRow("no reviewer") << QJsonObject{{"verdict", ""}, {"reviews", QJsonArray{}}} << "5 checks passed · 2 files"
+                                     << QStringList{"Not reviewed by an agent"} << "";
+        QTest::newRow("send back") << QJsonObject{{"verdict", "send_back"}, {"verdict_text", "Handle <b>none</b>."}, {"reviews", QJsonArray{}}}
+                                   << "5 checks passed · reviewed by Neon · 2 files" << QStringList{} << "Handle <b>none</b>.";
+        QTest::newRow("needs you") << QJsonObject{{"verdict", "needs_you"}, {"verdict_text", "Is *this* the default?"}, {"reviews", QJsonArray{}}}
+                                   << "5 checks passed · 2 files" << QStringList{} << "Is *this* the default?";
+        QTest::newRow("weakened tests") << QJsonObject{{"weakened_text", "Weakened tests: <i>a</i> skipped"}}
+                                        << "5 checks passed · reviewed by Neon · 2 files" << QStringList{"Weakened tests: <i>a</i> skipped"} << "";
+        QTest::newRow("commits after the review") << QJsonObject{{"reviewed_commit", Verified::kHead}} << "5 checks passed · reviewed by Neon · 2 files"
+                                                  << QStringList{"Commits since 5fb73d5 are from a fix, not reviewed"} << "";
+        QTest::newRow("uncommitted") << QJsonObject{{"uncommitted", QJsonArray{"a.txt"}}} << "5 checks passed · reviewed by Neon · 2 files"
+                                     << QStringList{"Uncommitted, so not on the branch: a.txt"} << "";
+    }
+    void howItWasVerified() {
+        QFETCH(QJsonObject, more);
+        QFETCH(QString, closed);
+        QFETCH(QStringList, exceptions);
+        QFETCH(QString, acted);
+        const QString tag = QString(QTest::currentDataTag()).replace(' ', '-');
+        Panel p;
+        QJsonObject item = Verified::item();
+        for (auto i = more.begin(); i != more.end(); ++i) item[i.key()] = i.value();
+        p.daemon.extra["qrev1"] = item;
+        p.daemon.lastChecks["qrev1"] = Verified::fivePassed();
+        p.open(240, 1300);
+        const auto said = [&](const QString& list) {
+            QStringList out;
+            for (int i = 0; p.shown(list + ":" + QString::number(i)); ++i) out << p.text(QString("%1:%2:text").arg(list).arg(i));
+            return out;
+        };
+        // The card: what's wrong with its checks starts its line, the rest is under it.
+        const bool checksWrong = item["checks"] != "pass";
+        QCOMPARE(said("queueNeedsExceptions:qrev1"), checksWrong ? exceptions.mid(1) : exceptions);
+        if (checksWrong) QVERIFY(p.text("queueNeedsMeta:qrev1").startsWith(exceptions.first()));
+        QCOMPARE(p.text("queueNeedsVerdict:qrev1Signoff"), acted);
+
+        QMetaObject::invokeMethod(p.view, "openReview", Q_ARG(QVariant, "qrev1"), Q_ARG(QVariant, false));
+        QTRY_COMPARE(p.text("queueReviewVerifiedText"), closed);
+        p.settle();
+        QCOMPARE(said("queueReviewExceptions"), exceptions);
+        QCOMPARE(p.text("queueReviewVerdictBannerSignoff"), acted);
+        QCOMPARE(p.shown("queueReviewCheckList"), item["checks"] == "fail");  // why, and what's next
+        p.shot("case-" + tag + "-box");
+        p.tap("queueReviewVerified");
+        p.settle();
+        p.shot("case-" + tag + "-box-open");
+        QCOMPARE(p.text("queueReviewVerifiedText"), QString("How this was verified"));
+        QCOMPARE(said("queueReviewExceptions"), exceptions);
+
+        QMetaObject::invokeMethod(p.view, "fullDetails");
+        QTRY_COMPARE(p.text("queueFoldVerifiedSummary"), closed);
+        p.settle();
+        QTest::qWait(250);
+        QCOMPARE(said("queueDrawerExceptions"), exceptions);
+        QCOMPARE(p.shown("queueDrawerChecksWhy"), item["checks"] == "fail");
+        // Sent back, its feedback fills the box instead.
+        const bool back = item["verdict"] == "send_back";
+        QCOMPARE(p.text("queueDrawerVerdictBannerSignoff"), back ? QString() : acted);
+        if (back) QCOMPARE(p.text("queueFeedback"), acted);
+        p.shot("case-" + tag + "-drawer");
+        // Two clicks to everything it names.
+        QVERIFY(!p.shown("queueDrawerChecks") && !p.shown("queueDrawerReview") && !p.shown("queueEvidence") && !p.shown("queueReport"));
+        QQuickItem* drawer = p.find("queueDrawer");
+        p.tap("queueFoldVerifiedRow");
+        p.settle();
+        const QList<QPair<const char*, const char*>> all{{"checks", "queueDrawerChecks"}, {"review", "queueDrawerReview"},
+                                                         {"evidence", "queueEvidence"}, {"report", "queueReport"}};
+        for (const auto& [what, shows] : all) {
+            const QString link = QString("queueVerifiedOpen:") + what;
+            const bool has = !(what == QByteArray("checks") && item["checks"] == "none") && !(what == QByteArray("review") && item["verdict"] == "" && item["reviews"].toArray().isEmpty());
+            QQuickItem* l = p.find(link, drawer);
+            QCOMPARE(l && l->isVisible(), has);
+            if (!has) continue;
+            QMetaObject::invokeMethod(drawer, "toggleVerified", Q_ARG(QVariant, what));
+            p.settle();
+            QVERIFY2(p.shown(shows), shows);
+        }
+        p.shot("case-" + tag + "-drawer-open");
+        // A refresh keeps them open.
+        p.daemon.changed();
+        p.settle();
+        QVERIFY(p.shown("queueReport") && p.shown("queueEvidence"));
+    }
+
+    // The review box's links go where they did: Output there, the rest to the
+    // drawer, open at it.
+    void verifiedLinksOpenWhatTheyName() {
+        for (const auto& [what, shows] : {std::pair{"review", "queueDrawerReview"}, {"evidence", "queueEvidence"}, {"report", "queueReport"}}) {
+            Panel p;
+            p.daemon.extra["qrev1"] = Verified::item();
+            p.daemon.lastChecks["qrev1"] = Verified::fivePassed();
+            p.open(240, 900);
+            QMetaObject::invokeMethod(p.view, "openReview", Q_ARG(QVariant, "qrev1"), Q_ARG(QVariant, false));
+            QTRY_VERIFY(p.text("queueReviewVerifiedText").endsWith("2 files"));
+            p.settle();
+            p.tap("queueReviewVerified");
+            p.settle();
+            QQuickItem* box = p.find("queueReviewBox");
+            const auto tap = [&](const QString& name, QQuickItem* in) {
+                QQuickItem* l = p.find(name, in);
+                QVERIFY2(l && l->isVisible(), qPrintable(name));
+                QTest::mouseClick(&p.window, Qt::LeftButton, {}, l->mapToScene(QPointF(l->width() / 2, l->height() / 2)).toPoint());
+            };
+            tap("queueVerifiedOpen:checks", box);
+            p.settle();
+            QVERIFY(p.shown("queueReviewCheckList") && p.view->property("reviewOpen").toBool());
+            tap(QString("queueVerifiedOpen:") + what, box);
+            QTRY_VERIFY(p.view->property("drawerOpen").toBool());
+            p.settle();
+            QTRY_VERIFY(p.shown(shows));
+            const qreal y = p.find(shows)->mapToScene(QPointF(0, 0)).y();
+            QVERIFY2(y >= 0 && y < 900, qPrintable(QString("%1 at %2").arg(shows).arg(y)));
+            // A tap on it again hides it.
+            tap(QString("queueVerifiedOpen:") + what, p.find("queueDrawer"));
+            QTRY_VERIFY(!p.shown(shows));
+        }
+    }
+
+    // What the worker and the reviewer say they ran: lines in their own groups
+    // once it's open, as they wrote them, and nothing more when it's closed. A
+    // file one names opens as evidence does.
+    void verifiedSaysWhatTheyRan() {
+        for (const int width : {240, 1100}) {
+            Panel p;
+            p.daemon.extra["qrev1"] = Verified::item();
+            p.daemon.lastChecks["qrev1"] = Verified::fivePassed();
+            p.open(width, 1500);
+            // Closed, it's as tall as without a list or a skipped check.
+            QMetaObject::invokeMethod(p.view, "openReview", Q_ARG(QVariant, "qrev1"), Q_ARG(QVariant, false));
+            QTRY_VERIFY(p.text("queueReviewVerifiedText").endsWith("2 files"));
+            p.settle();
+            const qreal boxHeight = p.find("queueReviewCard")->height(), cardHeight = p.find("queueNeedsCard:qrev1")->height();
+            p.daemon.extra["qrev1"] = Verified::withClaims();
+            p.daemon.lastChecks["qrev1"] = Verified::fourUnchanged();
+            p.daemon.changed();
+            QTRY_VERIFY(QJsonDocument::fromVariant(p.view->property("detail")).toJson().contains("report_claims"));
+            p.settle();
+            QCOMPARE(p.find("queueReviewCard")->height(), boxHeight);
+            QCOMPARE(p.find("queueNeedsCard:qrev1")->height(), cardHeight);
+            QSignalSpy opened(p.view, SIGNAL(openFile(QString)));
+            QVERIFY(opened.isValid());
+            const auto textIn = [&](QQuickItem* in, const QString& name) {
+                QQuickItem* i = p.find(name, in);
+                if (i && i->isVisible() && i->property("textFormat").toInt() != Qt::PlainText) return QString("not plain text");
+                return i && i->isVisible() ? i->property("text").toString() : QString();
+            };
+            const auto tapIn = [&](QQuickItem* in, const QString& name) {
+                QQuickItem* i = p.find(name, in);
+                QVERIFY2(i && i->isVisible(), qPrintable(name));
+                QTest::mouseClick(&p.window, Qt::LeftButton, {}, i->mapToScene(QPointF(i->width() / 2, i->height() / 2)).toPoint());
+            };
+            const auto says = [&](QQuickItem* in) {
+                QCOMPARE(textIn(in, "queueVerifiedLine:cortland"), QString("5 checks passed, 4 unchanged since last pass"));
+                QCOMPARE(textIn(in, "queueVerifiedLine:cortland:1"), QString());
+                QCOMPARE(textIn(in, "queueVerifiedLine:reviewer:1"), QString("The one new test, by itself: passed"));
+                QCOMPARE(textIn(in, "queueVerifiedLine:reviewer:2"), QString("before.txt against after.txt: [only](x) the times differ"));
+                QCOMPARE(textIn(in, "queueVerifiedLine:worker:1"), QString("bin/test daemon: 674 passed"));
+                QCOMPARE(textIn(in, "queueVerifiedLine:worker:2"), QString("The drawer at 240 px: <b>nothing</b> cut off"));
+                QCOMPARE(textIn(in, "queueVerifiedLine:not_shown"), QString("Worker: the new failure message was never seen failing"));
+                QCOMPARE(textIn(in, "queueVerifiedLine:not_shown:1"), QString("Reviewer: a restart in the middle of a step"));
+            };
+            const QString shot = width == 240 ? "240" : "full";
+            const QString closed = "5 checks passed · reviewed by Neon · 2 files";
+            QMetaObject::invokeMethod(p.view, "openReview", Q_ARG(QVariant, "qrev1"), Q_ARG(QVariant, false));
+            QTRY_COMPARE(p.text("queueReviewVerifiedText"), closed);
+            p.settle();
+            p.shot("claims-box-closed-" + shot);
+            p.tap("queueReviewVerified");
+            p.settle();
+            p.shot("claims-box-open-" + shot);
+            QQuickItem* box = p.find("queueReviewBox");
+            says(box);
+            tapIn(box, "queueVerifiedOpen:checks");
+            p.settle();
+            p.shot("claims-box-open-output-" + shot);
+            QCOMPARE(p.find("queueCheckSays:build", p.find("queueReviewCheckList", box))->property("text").toString(), QString("pass"));
+            QCOMPARE(p.find("queueCheckSays:queueui", p.find("queueReviewCheckList", box))->property("text").toString(), QString("unchanged"));
+            tapIn(box, "queueVerifiedOpen:file:before.txt");
+            QTRY_COMPARE(opened.count(), 1);
+            QCOMPARE(opened[0][0].toString(), QString("/tmp/none/before.txt"));
+
+            QMetaObject::invokeMethod(p.view, "fullDetails");
+            QTRY_COMPARE(p.text("queueFoldVerifiedSummary"), closed);
+            p.settle();
+            QTest::qWait(250);
+            p.shot("claims-drawer-closed-" + shot);
+            p.tap("queueFoldVerifiedRow");
+            p.settle();
+            p.shot("claims-drawer-open-" + shot);
+            QQuickItem* drawer = p.find("queueDrawer");
+            says(drawer);
+            tapIn(drawer, "queueVerifiedOpen:file:after.txt");
+            QTRY_COMPARE(opened.count(), 2);
+            QCOMPARE(opened[1][0].toString(), QString("/tmp/none/after.txt"));
+        }
+    }
+
+    // Past runs: the same row, read only, with nothing to press in it.
+    void verifiedInPastRuns() {
+        Panel p;
+        QJsonObject item = Verified::item();
+        item["accepted_by"] = "you";
+        item["reviewed_commit"] = Verified::kHead;
+        item["checks_explain"] = QJsonObject{{"status", "pass"}, {"headline", "Checks passed on an earlier commit"}, {"reason", "Moved."}, {"cleared", false},
+                                             {"current", false}, {"next", QJsonObject{{"action", "recheck"}, {"label", "Recheck"}, {"enabled", true}}}};
+        p.daemon.extra["qone1"] = item;
+        p.daemon.lastChecks["qone1"] = Verified::fivePassed();
+        p.open(1000, 1500);
+        QMetaObject::invokeMethod(p.view, "selectPast", Q_ARG(QVariant, "qone1"));
+        QTRY_COMPARE(p.text("queueFoldVerifiedSummary"), QString("reviewed by Neon · 2 files"));
+        p.settle();
+        QCOMPARE(p.text("queueDrawerExceptions:1:text"), QString("Commits since 5fb73d5 are from a fix, not reviewed"));
+        QVERIFY(!p.shown("queueDrawerChecksWhy") && !p.shown("queueDrawerAccept"));
+        for (const char* what : {"checks", "review", "evidence", "report"})
+            QMetaObject::invokeMethod(p.find("queueDrawer"), "scrollToVerified", Q_ARG(QVariant, what));
+        p.settle();
+        for (const char* shows : {"queueDrawerChecks", "queueDrawerReview", "queueEvidence", "queueReport"}) QVERIFY2(p.shown(shows), shows);
+        QVERIFY(!p.shown("queueChecksRecheck"));
+        p.shot("case-past-run");
+    }
+
+    // A review still running, and an item from before any of this was kept
+    // (with an older cortlandd, which doesn't say how it was verified).
+    void verifiedWithLessToSay() {
+        Panel p;
+        QJsonObject item = Verified::item();
+        for (const char* k : {"verdict", "verdict_label", "verdict_text", "reviews"}) item.remove(QLatin1String(k));
+        item["agent_review"] = "reviewing";
+        p.daemon.extra["qrev1"] = item;
+        p.daemon.lastChecks["qrev1"] = Verified::fivePassed();
+        p.daemon.extra["qdon1"] = QJsonObject{{"checks", "pass"}, {"report", "Did it."}};
+        p.daemon.older = "qdon1";
+        p.open(240, 1300);
+        QVERIFY(!p.shown("queueNeedsCard:qrev1"));  // not yours yet
+        QMetaObject::invokeMethod(p.view, "select", Q_ARG(QVariant, "qrev1"));
+        QTRY_COMPARE(p.text("queueFoldVerifiedSummary"), QString("5 checks passed · Neon reviewing\u2026 · 2 files"));
+        QVERIFY(!p.shown("queueDrawerExceptions"));
+        QMetaObject::invokeMethod(p.view, "select", Q_ARG(QVariant, "qdon1"));
+        QTRY_COMPARE(p.text("queueFoldVerifiedSummary"), QString("Checks passed"));
+        QVERIFY(!p.shown("queueDrawerExceptions"));
+        QMetaObject::invokeMethod(p.find("queueDrawer"), "scrollToVerified", Q_ARG(QVariant, "report"));
+        QTRY_VERIFY(p.shown("queueReport"));
+    }
+
+    // Stack ready: full width, a line for each phase with its exceptions
+    // under it; in the sidebar the counts, and the exceptions naming theirs.
+    void stackReadySaysItsExceptions() {
+        for (const int width : {240, 1000}) {
+            Panel p;
+            p.daemon.ready["sone1"] = Verified::stack([](QList<queue::Item>& items) { items[1].reviewedCommit = Verified::kHead; });
+            p.open(width);
+            const bool wide = width > 620;
+            QCOMPARE(p.shown("queueStackPhase:qph1a"), wide);
+            QCOMPARE(p.shown("queueStackPhase:qph2a"), wide);
+            const QString phase = wide ? "" : "Phase 2: ";
+            QCOMPARE(p.text("queueStackPhaseExceptions:qph2a:0:text"), phase + "Commits since 5fb73d5 are from a fix, not reviewed");
+            QCOMPARE(p.text("queueStackPhaseExceptions:qph2a:1:text"), phase + "Uncommitted changes left in its worktree");
+            QVERIFY(!p.shown("queueStackPhaseExceptions:qph1a") && !p.shown("queueStackPhaseExceptions:qph3a"));
+            QVERIFY(!p.shown("queueStackUncommitted:qph2a"));
+            QVERIFY(p.text("queueNeedsMeta:sone1").startsWith("3 phases accepted"));
+            p.shot(QString("case-stack-two-exceptions-%1").arg(width));
+        }
+    }
+
+    // Every surface that says how work was verified, at both widths, dark and
+    // light, and what it takes up (CORTLAND_QUEUE_UI_SHOTS: pictures and sizes.tsv).
+    void verificationShots() {
+        const QString to = qEnvironmentVariable("CORTLAND_QUEUE_UI_SHOTS");
+        if (to.isEmpty()) QSKIP("CORTLAND_QUEUE_UI_SHOTS isn't set");
+        QFile sizes(to + "/sizes.tsv");
+        QVERIFY(sizes.open(QIODevice::WriteOnly));
+        sizes.write("surface\twidth\theight\twords\n");
+        for (const bool light : {false, true})
+            for (const int width : {240, 1100}) {
+                Panel p;
+                p.daemon.extra["qrev1"] = Verified::item();
+                p.daemon.lastChecks["qrev1"] = Verified::fivePassed();
+                p.daemon.ready["sone1"] = Verified::stack();
+                p.open(width, 1500);
+                if (light) {
+                    QDir().mkpath(p.themeDir.path() + "/theme");
+                    QFile f(p.themeDir.path() + "/theme/colors.toml");
+                    QVERIFY(f.open(QIODevice::WriteOnly));
+                    f.write("mode = \"light\"\nbackground = \"#eff1f5\"\nforeground = \"#4c4f69\"\naccent = \"#1e66f5\"\n"
+                            "red = \"#d20f39\"\ngreen = \"#40a02b\"\nyellow = \"#df8e1d\"\nblue = \"#1e66f5\"\nmagenta = \"#ea76cb\"\n");
+                    f.close();
+                    QTRY_VERIFY(!p.theme.dark());  // it watches its folder
+                }
+                // The surface alone, and its size.
+                const auto take = [&](const char* name, const QString& object, bool whole) {
+                    p.settle();
+                    QTest::qWait(250);
+                    QQuickItem* surface = p.find(object);
+                    QVERIFY2(surface && surface->isVisible(), qPrintable(object));
+                    int words = 0;
+                    qreal bottom = 0;
+                    Verified::measure(surface, surface, words, bottom);
+                    const qreal height = whole ? surface->height() : bottom;
+                    const QRectF at = surface->mapRectToScene(QRectF(0, 0, surface->width(), std::min(surface->height(), height + 16)));
+                    const QImage all = p.window.grabWindow();
+                    const qreal dpr = all.devicePixelRatio();
+                    QVERIFY(all.copy(QRectF(at.topLeft() * dpr, at.size() * dpr).toAlignedRect().intersected(all.rect()))
+                                .save(QString("%1/%2-%3-%4.png").arg(to, name, width == 240 ? "240" : "full", light ? "light" : "dark")));
+                    if (!light) sizes.write(QString("%1\t%2\t%3\t%4\n").arg(name).arg(width).arg(qRound(height)).arg(words).toUtf8());
+                };
+                take("needs-you-card", "queueNeedsCard:qrev1", true);
+                take("stack-ready-card", "queueNeedsCard:sone1", true);
+                QMetaObject::invokeMethod(p.view, "openReview", Q_ARG(QVariant, "qrev1"), Q_ARG(QVariant, false));
+                take("review-box", "queueReviewCard", true);
+                QMetaObject::invokeMethod(p.view, "fullDetails");
+                take("drawer", "queueDrawer", false);
+            }
+    }
+
     // An answer lands between press and release. The cards are made anew for
     // it, so it waits for the release: the click counts.
     void aRefreshMidPressKeepsTheClick() {
@@ -1490,9 +1951,8 @@ private slots:
         p.daemon.ok(0, {{"url", "https://example.invalid/pull/9"}, {"accepted_commit", tip}});
         p.settle();
         QMetaObject::invokeMethod(p.view, "selectPast", Q_ARG(QVariant, "qone1"));
-        QTRY_VERIFY(p.shown("queueDrawerNotReviewed"));
+        QTRY_COMPARE(p.text("queueDrawerExceptions:0:text"), QString("Commits since aaaaaaa are from a fix, not reviewed"));
         QTest::qWait(350);
-        QCOMPARE(p.find("queueDrawerNotReviewed")->property("value").toString(), QString("commits after aaaaaaa, from a fix you accepted"));
         p.shot(QString("fix-accepted-drawer-%1").arg(width));
     }
 

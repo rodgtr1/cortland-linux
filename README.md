@@ -487,6 +487,12 @@ check, doesn't count against its timeout, and is bounded by
 as **lock busy** and isn't sent to the agent to fix. Panes on a remote host
 don't run checks; workers there with no pane do.
 
+A command that passed because nothing had changed can end its output with the
+line `cortland-check: unchanged since last pass`, as `bin/test --changed-only`
+does here: the check still passes, and the queue says it was unchanged instead
+of only "pass" (see [docs/queue.md](docs/queue.md), "Checks that had nothing to
+run").
+
 A repository with a part that stands alone can name the one check that covers
 it, so a [queue](docs/queue.md) item that changes nothing else skips the rest:
 
@@ -1134,7 +1140,8 @@ or rustfmt for Format Document.
 bin/build          # fetches libghostty-vt and the tree-sitter grammars on first run
 build/cortland
 bin/test           # the test suites, offscreen (bin/test git app for some;
-                   # --changed-only skips a suite unchanged since it passed)
+                   # --changed-only skips a suite unchanged since it passed,
+                   # and says so to Cortland when that's all of them)
 bin/pre-publish    # both, in full: run it before opening a pull request
 ```
 

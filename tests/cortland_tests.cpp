@@ -58,6 +58,7 @@
 #include "nestedfixstack.h"
 #include "queue.h"
 #include "queueexplain.h"
+#include "queueverification.h"
 #include "queuecandidate.h"
 #include "queuenext.h"
 #include "queueoverlap.h"
@@ -1051,7 +1052,10 @@ struct QueueHarness {
         window.show();
     }
     // Opens a closed section of the drawer, as a tap on its row does.
+    // What the work was verified with ("checks", "review", "evidence", "report")
+    // is in How this was verified.
     void openFold(const char* name) {
+        QMetaObject::invokeMethod(find("queueDrawer"), "setOpen", Q_ARG(QVariant, "verified"), Q_ARG(QVariant, true));
         QMetaObject::invokeMethod(find("queueDrawer"), "setOpen", Q_ARG(QVariant, QString::fromLatin1(name)), Q_ARG(QVariant, true));
         QTest::qWait(30);  // laid out with the next frame
     }
@@ -1177,6 +1181,13 @@ struct AdviceDrawer {
         h.window.grabWindow().save(QString(base).replace(".png", "-" + name + ".png"));
     }
 };
+// An item (queue_list's, or `whole`, queue_show's) with its `verification`, as
+// cortlandd puts it there.
+static QVariantMap verified(QVariantMap item, bool whole = true) {
+    const QJsonObject o = QJsonObject::fromVariantMap(item);
+    item["verification"] = queue::verification(o, o["check_attempts"].toArray().last().toObject(), "suggest", whole).toVariantMap();
+    return item;
+}
 // Restores the fake queue after one of these.
 static auto adviceReset() {
     return qScopeGuard([] {
@@ -4211,7 +4222,11 @@ private slots:
         for (const taskboard::Worker& w : t.workers) {
             const QString b = taskboard::brief(t, w);
             QVERIFY2(!b.contains("cortland-ctl proof"), qPrintable(w.id));
-            QVERIFY(b.contains("cortland-ctl report"));
+            // A worker reports; a reviewer gives a verdict, never a report.
+            const bool reviewer = taskboard::isQueueReviewer(t, w);
+            QCOMPARE(reviewer, w.role == "reviewer");
+            QCOMPARE(b.contains("cortland-ctl report"), !reviewer);
+            QCOMPARE(b.contains("give your verdict as your part says"), reviewer);
             QVERIFY(b.contains("Messages in <cortland from="));
         }
         // From before the item field: the queue lead alone says so.
@@ -22583,8 +22598,8 @@ private slots:
             QVERIFY(QTest::qWaitForWindowExposed(&h.window));
             QCOMPARE(h.view->property("narrow").toBool(), width < 620);
             QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
-            h.view->setProperty("detail", QVariantMap{{"id", "q3"}, {"spec", spec}, {"file", repo.path() + "/q3.md"},
-                                                     {"report", "# Done\n\n* **Built** it; ran `make`."}});
+            h.view->setProperty("detail", verified({{"id", "q3"}, {"spec", spec}, {"file", repo.path() + "/q3.md"},
+                                                    {"report", "# Done\n\n* **Built** it; ran `make`."}}));
             QTRY_VERIFY(h.view->property("drawerOpen").toBool());
             h.openFold("spec");
             h.openFold("report");
@@ -22817,45 +22832,49 @@ private slots:
                          {"verdict_text", "It weakens tests, so its verdict (approved) isn't acted on. The sort is right and covered. " + found}};
         QVariantMap off{{"id", "qh2"}, {"title", "Allowed, no reviewer"}, {"state", "review"}, {"status", "review"}, {"role", "review"},
                         {"dot", "ring"}, {"checks", "pass"}, {"weakened_tests", "allow"}, {"weakened_text", found}};
+        held = verified(held, false);
+        off = verified(off, false);
         FakeQueueModel::s_loose = {held, off};
         QVariantMap heldCard = held, offCard = off;
-        heldCard.insert({{"kind", "Review"}, {"meta", "Checks passed · reviewed by agent (opus): needs you"}, {"signoff", held["verdict_text"]}, {"weakened", found}});
-        offCard.insert({{"kind", "Review"}, {"meta", "Checks pass"}, {"weakened", found}});
+        heldCard.insert({{"kind", "Review"}, {"meta", "Checks passed"}, {"signoff", held["verdict_text"]}, {"exceptions", QStringList{found}}});
+        offCard.insert({{"kind", "Review"}, {"meta", "Checks passed"}, {"exceptions", QStringList{found, "Not reviewed by an agent"}}});
         FakeQueueModel::s_needs = {heldCard, offCard};
         AdviceDrawer a(1000);
         QVERIFY(QTest::qWaitForWindowExposed(&a.h.window));
-        QTRY_VERIFY(a.shown("queueNeedsWeakened:qh2"));
-        QCOMPARE(a.text("queueNeedsWeakened:qh2"), found);
-        QVERIFY(a.shown("queueNeedsWeakened:qh1"));
+        QTRY_VERIFY(a.shown("queueNeedsExceptions:qh2:0:text"));
+        QCOMPARE(a.text("queueNeedsExceptions:qh2:0:text"), found);
+        QCOMPARE(a.text("queueNeedsExceptions:qh2:1:text"), QString("Not reviewed by an agent"));
+        QVERIFY(!a.shown("queueNeedsExceptions:qh1"));  // its verdict's text says it
         a.shot("cards");
         QMetaObject::invokeMethod(a.h.view, "openReview", Q_ARG(QVariant, "qh2"), Q_ARG(QVariant, false));
-        QTRY_VERIFY(a.shown("queueReviewWeakened"));
-        QCOMPARE(a.text("queueReviewWeakened"), found);
+        QTRY_VERIFY(a.shown("queueReviewExceptions:0:text"));
+        QCOMPARE(a.text("queueReviewExceptions:0:text"), found);
         a.shot("review-no-agent");
         QMetaObject::invokeMethod(a.h.view, "openReview", Q_ARG(QVariant, "qh1"), Q_ARG(QVariant, false));
-        QTRY_VERIFY(!a.shown("queueReviewWeakened"));
+        QTRY_VERIFY(!a.shown("queueReviewExceptions"));
         a.shot("review-held");
         QMetaObject::invokeMethod(a.h.view, "fullDetails");
-        QTRY_VERIFY(a.shown("queueDrawerWeakened"));
-        QVERIFY(a.h.findText(found));
+        QTRY_VERIFY(a.shown("queueDrawerVerdictBanner"));
+        QVERIFY(!a.shown("queueDrawerExceptions"));
         QVERIFY(!a.shown("queueDrawerWeakenedAllowed"));
         a.shot("drawer");
         QVERIFY(a.open({}, "qh2"));
         QTRY_VERIFY(a.shown("queueDrawerWeakenedAllowed"));
+        QCOMPARE(a.text("queueDrawerExceptions:0:text"), found);
         a.shot("drawer-allowed");
     }
 
     // Files the worker left uncommitted when its checks ran anyway (after
-    // two rounds sent back), or why they couldn't be looked for, show in the
-    // drawer as Leftover; none, no line.
+    // two rounds sent back) are one of its exceptions in the drawer; why they
+    // couldn't be looked for shows as Leftover; none, no line.
     void queueDrawerShowsLeftoverFiles() {
         auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
         FakeQueueModel::s_loose = {
             QVariantMap{{"id", "qu1"}, {"title", "committed"}, {"state", "review"}, {"status", "review"},
                         {"role", "review"}, {"dot", "ring"}, {"checks", "pass"}},
-            QVariantMap{{"id", "qu2"}, {"title", "left some"}, {"state", "review"}, {"status", "review"},
-                        {"role", "review"}, {"dot", "ring"}, {"checks", "pass"}, {"commit_rounds", 2},
-                        {"uncommitted", QVariantList{"notes.txt", "src/new.cpp"}}},
+            verified({{"id", "qu2"}, {"title", "left some"}, {"state", "review"}, {"status", "review"},
+                      {"role", "review"}, {"dot", "ring"}, {"checks", "pass"}, {"commit_rounds", 2},
+                      {"uncommitted", QVariantList{"notes.txt", "src/new.cpp"}}}, false),
             QVariantMap{{"id", "qu3"}, {"title", "no worktree"}, {"state", "review"}, {"status", "review"},
                         {"role", "review"}, {"dot", "ring"}, {"checks", "pass"},
                         {"commit_note", "couldn't check for uncommitted changes: its worktree /tmp/x is gone"}}};
@@ -22869,9 +22888,8 @@ private slots:
         QVERIFY(!shown("queueDrawerUncommitted"));
 
         QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qu2"));
-        QTRY_VERIFY(shown("queueDrawerUncommitted"));
-        QVERIFY(h.findText("uncommitted, so not on the branch: notes.txt, src/new.cpp"));
-        QVERIFY(h.findText("Leftover"));
+        QTRY_VERIFY(h.findText("Uncommitted, so not on the branch: notes.txt, src/new.cpp"));
+        QVERIFY(shown("queueDrawerExceptions") && !shown("queueDrawerUncommitted"));
 
         QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "qu3"));
         QTRY_VERIFY(h.findText("Cortland couldn't check for uncommitted changes: its worktree /tmp/x is gone"));
@@ -23961,8 +23979,8 @@ private slots:
     }
 
     // A Needs you review card opens the compact review box, not the drawer:
-    // the title, the checks' result, what it's done when (the spec's own
-    // section), the report in a line, and Accept, Send back and View diff,
+    // the title, how it was verified in a line, what it's done when (the
+    // spec's own section), and Accept, Send back and View diff,
     // which send what the drawer's do. Full details opens the drawer, which
     // shows Done when for an item in review.
     void queueReviewCardOpensTheReviewBox() {
@@ -23975,10 +23993,10 @@ private slots:
         auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_needs.clear(); });
         const QString spec = "## Goal\n\nA box.\n\n## How to tell it's done\n\n- the **box** opens\n- it has Accept\n\n"
                              "## Notes\n\nNot this.\n";
-        const QVariantMap detail{
+        const QVariantMap detail = verified({
             {"id", "q8"}, {"state", "review"}, {"spec", spec}, {"checks", "pass"},
             {"report", "# Report\n\n**Built** the review box, with `tests`. Then more words that aren't the summary.\n"},
-            {"checks_results", QVariantList{QVariantMap{{"name", "build"}, {"state", "passed"}, {"output_tail", "built ok"}}}}};
+            {"checks_results", QVariantList{QVariantMap{{"name", "build"}, {"state", "passed"}, {"output_tail", "built ok"}}}}});
         auto plain = [](QQuickItem* md) {
             return md->property("edit").value<QQuickItem*>()->property("textDocument")
                 .value<QQuickTextDocument*>()->textDocument()->toPlainText();
@@ -24001,12 +24019,11 @@ private slots:
             h.view->setProperty("detail", detail);
 
             QCOMPARE(h.find("queueReviewTitle")->property("text").toString(), QString("Make the box"));
-            QCOMPARE(h.find("queueReviewChecks")->property("text").toString(), QString("All checks pass."));
+            QCOMPARE(h.find("queueReviewVerifiedText")->property("text").toString(), QString("Checks passed"));
             QString done;
             QTRY_VERIFY((done = plain(h.find("queueReviewDoneWhen"))).contains("box opens"));
             QVERIFY2(done.contains("it has Accept") && !done.contains("Not this") && !done.contains("A box.")
                      && !done.contains("**"), qPrintable(done));
-            QCOMPARE(h.find("queueReviewSummary")->property("text").toString(), QString("Built the review box, with tests."));
             for (const char* name : {"queueReviewAccept", "queueReviewSendBack", "queueReviewDiff", "queueReviewFullDetails",
                                      "queueReviewFeedback"}) {
                 QQuickItem* b = h.find(name);
@@ -24014,11 +24031,15 @@ private slots:
                 const QRectF r = b->mapRectToItem(box, QRectF(0, 0, b->width(), b->height()));
                 QVERIFY2(r.left() >= 0 && r.right() <= box->width() && r.top() >= 0 && r.bottom() <= box->height(), name);
             }
-            // Check output lists each check with what it printed.
+            // Output, in how it was verified, lists each check with what it printed.
             QQuickItem* list = h.find("queueReviewCheckList");
             QVERIFY(!list->isVisible());
-            h.tap(h.find("queueReviewCheckOutput"));
+            h.tap(h.find("queueReviewVerified"));
+            QTRY_VERIFY(h.find("queueVerifiedOpen:checks", box));
+            h.tapVisible(h.find("queueVerifiedOpen:checks", box));
             QTRY_VERIFY(list->isVisible() && list->height() > 0);
+            h.tapVisible(h.find("queueReviewVerified"));
+            QTRY_VERIFY(!list->isVisible());
 
             // Accept, Send back (only with feedback), View diff.
             FakeQueueModel::s_requests.clear();
@@ -24107,7 +24128,7 @@ private slots:
         FakeQueueModel::s_loose = {review};
         FakeQueueModel::s_needs = {review};
         auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_needs.clear(); });
-        const QVariantMap detail{
+        const QVariantMap detail = verified({
             {"id", "q8"}, {"state", "review"}, {"spec", "A box."}, {"checks", "pass"},
             {"lead_advice", QVariantMap{{"text", note}, {"reply", "Drop the cache and its setting."}, {"at", "x"}}},
             {"reviews", QVariantList{QVariantMap{{"round", 2}, {"verdict", "send_back"}, {"label", "send it back"},
@@ -24118,7 +24139,7 @@ private slots:
                                                  {"action", "for_lead"}, {"text", "The cache is never cleared."}, {"review_model", "opus"}},
                                      QVariantMap{{"round", 3}, {"verdict", ""}, {"label", "lead"}, {"by", "lead"},
                                                  {"action", "lead_escalated"}, {"text", note},
-                                                 {"reply", "Drop the cache and its setting."}}}}};
+                                                 {"reply", "Drop the cache and its setting."}}}}});
         QueueHarness h(1000);
         QVERIFY(h.view);
         QVERIFY(QTest::qWaitForWindowExposed(&h.window));
@@ -24145,8 +24166,8 @@ private slots:
         QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
         QTRY_VERIFY(h.view->property("drawerOpen").toBool());
         h.view->setProperty("detail", detail);
-        QTRY_VERIFY(h.find("queueDrawerAgentReview")->isVisible());
         h.openFold("review");
+        QTRY_VERIFY(h.find("queueDrawerReview")->isVisible());
         QTRY_COMPARE(h.find("queueDrawerLeadVerdict")->property("signoff").toString(), note);
         QTRY_COMPARE(h.find("queueFeedback")->property("text").toString(), QString("Drop the cache and its setting."));
         QVERIFY(h.find("queueFeedbackLabel")->property("text").toString().contains("proposed by the lead"));
@@ -24249,11 +24270,11 @@ private slots:
                                  {"review_round", 3}, {"review_model", "opus"}};
         FakeQueueModel::s_loose = {review};
         auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); });
-        const QVariantMap detail{
+        const QVariantMap detail = verified({
             {"id", "q8"}, {"state", "review"}, {"spec", "A box."}, {"checks", "pass"},
             {"reviews", QVariantList{QVariantMap{{"round", 3}, {"verdict", "send_back"}, {"label", "send it back"},
                                                  {"action", "for_lead"}, {"text", "The cache is never cleared."},
-                                                 {"review_model", "opus"}}}}};
+                                                 {"review_model", "opus"}}}}});
         QueueHarness h(1000);
         QVERIFY(h.view);
         QVERIFY(QTest::qWaitForWindowExposed(&h.window));
@@ -24274,10 +24295,8 @@ private slots:
     }
 
     // The agent review on the review card, the review box and the drawer:
-    // the verdict in a line ("Checks passed · reviewed by agent: …") and its
-    // sign-off or feedback; a send back fills Send back with the reviewer's
-    // whole feedback, once; the drawer lists every verdict; while it runs,
-    // "agent reviewing…".
+    // the verdict and its feedback; a send back fills Send back with the
+    // reviewer's whole feedback, once; the drawer lists every verdict.
     void queueReviewShowsTheAgentVerdict() {
         const QString feedback = "The empty case isn't handled.\n\nAdd it to `parse()` and a test for it.";
         const QVariantMap review{{"id", "q8"}, {"title", "Make the box"}, {"state", "review"}, {"status", "review"},
@@ -24290,13 +24309,13 @@ private slots:
         FakeQueueModel::s_loose = {review};
         FakeQueueModel::s_needs = {review};
         auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_needs.clear(); });
-        const QVariantMap detail{
+        const QVariantMap detail = verified({
             {"id", "q8"}, {"state", "review"}, {"spec", "## Goal\n\nA box.\n"}, {"checks", "pass"},
             {"reviews", QVariantList{QVariantMap{{"round", 1}, {"verdict", "send_back"}, {"label", "send it back"},
                                                  {"action", "sent_back"}, {"text", "First: no tests."}},
                                      QVariantMap{{"round", 2}, {"verdict", "send_back"}, {"label", "send it back"},
                                                  {"action", "for_you"}, {"text", feedback},
-                                                 {"review_model", "opus"}}}}};
+                                                 {"review_model", "opus"}}}}});
         QueueHarness h(1000);
         QVERIFY(h.view);
         QVERIFY(QTest::qWaitForWindowExposed(&h.window));
@@ -24305,7 +24324,6 @@ private slots:
         QTRY_VERIFY((cardVerdict = h.find("queueNeedsVerdict:q8")) && cardVerdict->isVisible());
         QCOMPARE(cardVerdict->property("headline").toString(), QString("Agent says send it back"));
         QCOMPARE(cardVerdict->property("signoff").toString(), review.value("signoff").toString());
-        QVERIFY(!h.find("queueNeedsSignoff:q8")->isVisible());
         QVERIFY(h.find("queueNeedsSendBack:q8")->property("primary").toBool());
         QVERIFY(!h.find("queueNeedsAccept:q8")->property("primary").toBool());
         QCOMPARE(h.find("queueNeedsMeta:q8")->property("text").toString(), QString("Checks passed · reviewed by agent: send it back"));
@@ -24313,10 +24331,8 @@ private slots:
         QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, false));
         QTRY_VERIFY(h.view->property("reviewOpen").toBool());
         h.view->setProperty("detail", detail);
-        QCOMPARE(h.find("queueReviewVerdict")->property("text").toString(), QString("Checks passed · reviewed by agent: send it back"));
         QQuickItem* banner = h.find("queueReviewVerdictBanner");
         QVERIFY(banner->isVisible());
-        QVERIFY(!h.find("queueReviewVerdict")->isVisible());
         QCOMPARE(banner->property("headline").toString(), QString("Agent says send it back"));
         QTRY_COMPARE(banner->property("signoff").toString(), feedback);
         // What the reviewer recommends is the filled button.
@@ -24337,8 +24353,8 @@ private slots:
         QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
         QTRY_VERIFY(h.view->property("drawerOpen").toBool());
         h.view->setProperty("detail", detail);
-        QTRY_VERIFY(h.find("queueDrawerAgentReview")->isVisible());
         h.openFold("review");
+        QTRY_VERIFY(h.find("queueDrawerReview")->isVisible());
         QVERIFY(h.find("queueDrawerVerdictBanner")->isVisible());
         QCOMPARE(h.find("queueDrawerVerdictBanner")->property("headline").toString(), QString("Agent says send it back"));
         QVERIFY(h.find("queueDrawerSendBack")->property("primary").toBool());
@@ -24349,26 +24365,15 @@ private slots:
         QVERIFY(h.findText("Review 2 (opus) · send it back · left for you"));
         QTRY_COMPARE(h.find("queueFeedback")->property("text").toString(), feedback);
 
-        // While the agent reviews: said so, no sign-off, nothing filled.
+        // While the agent reviews: no feedback, nothing filled.
         QVariantMap running = review;
         for (const char* k : {"verdict", "verdict_label", "verdict_text", "signoff"}) running.remove(k);
         running["agent_review"] = "reviewing";
         QCOMPARE(h.view->property("detail").toMap().value("id").toString(), QString("q8"));
-        QVariant line;
-        QMetaObject::invokeMethod(h.view, "reviewLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, running));
-        QCOMPARE(line.toString(), QString("Checks passed · agent reviewing…"));
-        QVariantMap waits = running;
-        waits["waits_for_window"] = true;
-        QMetaObject::invokeMethod(h.view, "reviewLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, waits));
-        QCOMPARE(line.toString(), QString("Checks passed · review waits for a window"));
         QVariant text;
         QMetaObject::invokeMethod(h.view, "verdictText", Q_RETURN_ARG(QVariant, text), Q_ARG(QVariant, running),
                                   Q_ARG(QVariant, detail));
         QVERIFY(text.toString().isEmpty());
-        // No agent review (checks failing): no line.
-        const QVariantMap failing{{"checks", "fail"}};
-        QMetaObject::invokeMethod(h.view, "reviewLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, failing));
-        QVERIFY(line.toString().isEmpty());
     }
 
     // The drawer's timeline (docs/queue.md, "The timeline"): what needs you,
@@ -24408,10 +24413,10 @@ private slots:
             // The sidebar's row: the step alone.
             if (width < 620) QTRY_VERIFY(h.findText("q8 · Fixing what the reviewer found"));
             QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
-            QVariantMap detail{{"id", "q8"}, {"spec", "The whole ask."}, {"report", "What came of it."}, {"timeline", QVariantMap{{"steps", steps}}},
+            QVariantMap detail = verified({{"id", "q8"}, {"checks", "pass"}, {"spec", "The whole ask."}, {"report", "What came of it."}, {"timeline", QVariantMap{{"steps", steps}}},
                                {"checks_results", QVariantList{QVariantMap{{"name", "app"}, {"state", "passed"}}}},
                                {"evidence", QVariantList{QVariantMap{{"name", "log.txt"}, {"kind", "text"}, {"path", "/tmp/log.txt"}}}},
-                               {"reviews", QVariantList{QVariantMap{{"round", 1}, {"label", "send it back"}, {"text", "Whole."}}}}};
+                               {"reviews", QVariantList{QVariantMap{{"round", 1}, {"label", "send it back"}, {"text", "Whole."}}}}});
             h.view->setProperty("detail", detail);
             QTRY_VERIFY(h.view->property("drawerOpen").toBool());
             QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
@@ -24432,8 +24437,7 @@ private slots:
             QVERIFY(reason->property("lineCount").toInt() <= 2);
             // The long text under it, in order and closed.
             double y = h.find("queueStep:7")->mapToScene(QPointF(0, 0)).y();
-            for (const char* name : {"queueFoldSpec", "queueDrawerDoneWhen", "queueFoldReport", "queueEvidence", "queueDrawerAgentReview",
-                                     "queueFoldChecks"}) {
+            for (const char* name : {"queueFoldSpec", "queueDrawerDoneWhen", "queueFoldVerified"}) {
                 QQuickItem* fold = h.find(name);
                 QVERIFY2(fold && fold->isVisible() && !fold->property("open").toBool(), name);
                 const double at = fold->mapToScene(QPointF(0, 0)).y();
@@ -24484,7 +24488,8 @@ private slots:
         h.view->setProperty("detail", QVariantMap{{"id", "q8"}, {"spec", "x"}, {"timeline", QVariantMap{{"steps", steps}}}});
         QTRY_VERIFY(h.find("queueStep:0") && h.find("queueStep:0")->isVisible());
         QTRY_VERIFY(h.find("queueDrawerVerdictBanner")->isVisible());
-        QCOMPARE(h.find("queueDrawerVerdictBanner")->property("signoff").toString(), QString("Looks right."));
+        // An approval's sign-off is behind the reviewer's line.
+        QCOMPARE(h.find("queueDrawerVerdictBanner")->property("signoff").toString(), QString());
         for (const char* name : {"queueDrawerVerdictBanner", "queueDrawerAccept", "queueDrawerSendBack"})
             QTRY_VERIFY2(h.find(name)->mapToScene(QPointF(0, 0)).y() < h.find("queueStep:0")->mapToScene(QPointF(0, 0)).y(), name);
     }
@@ -24543,7 +24548,7 @@ private slots:
                          {"role", "review"}, {"dot", "filled"}, {"where", "loose"}, {"checks", "pass"},
                          {"agent_review", "reviewing"}, {"review_model", "gemini-4-neon-medium"},
                          {"worktree", "/tmp/wt-q9"}, {"base", "main"}};
-        FakeQueueModel::s_loose = {item};
+        FakeQueueModel::s_loose = {verified(item)};
         FakeQueueModel::s_needs = {};
         auto reset = qScopeGuard([] { FakeQueueModel::s_loose.clear(); FakeQueueModel::s_needs.clear(); });
         QueueHarness h(1000);
@@ -24556,8 +24561,9 @@ private slots:
         QVERIFY(!h.find("queueDrawerAccept")->isVisible());
         QVERIFY(!h.find("queueDrawerSendBack")->isVisible());
         QVERIFY(!h.find("queueFeedback")->isVisible());
-        QCOMPARE(h.find("queueDrawerVerdict")->property("text").toString(),
-                 QString("Checks passed · agent (gemini-4-neon-medium) reviewing…"));
+        QCOMPARE(h.find("queueFoldVerified")->property("summary").toString(), QString("Checks passed · Neon reviewing…"));
+        h.openFold("review");
+        QTRY_VERIFY(h.findText("gemini-4-neon-medium reviewing…"));
         h.tap(h.find("queueDrawerReviewMore"));
         QQuickItem* decide = nullptr;
         QTRY_VERIFY((decide = h.find("queueDrawerDecide", h.window.contentItem())) && decide->isVisible());
@@ -24575,15 +24581,16 @@ private slots:
         item["verdict_label"] = "approved";
         item["verdict_text"] = "Accepted. Tests cover it.";
         QVariantMap v = FakeQueueModel::s_view;
-        v["loose"] = QVariantList{item};
+        v["loose"] = QVariantList{verified(item)};
         h.setView(v);
         QTRY_VERIFY(h.find("queueDrawerAccept")->isVisible());
         QVERIFY(h.find("queueDrawerSendBack")->isVisible());
         // ⋯ stays for Change lead…, now without Decide without the reviewer.
         QVERIFY(h.find("queueDrawerReviewMore")->isVisible());
         QVERIFY(!h.find("queueDrawer")->property("agentReviewing").toBool());
-        QCOMPARE(h.find("queueDrawerVerdict")->property("text").toString(),
-                 QString("Checks passed · reviewed by agent (gemini-4-neon-medium): approved"));
+        QCOMPARE(h.find("queueFoldVerified")->property("summary").toString(), QString("Checks passed · reviewed by Neon"));
+        // Its sign-off, though no review was kept with it.
+        QVERIFY(h.findText("gemini-4-neon-medium approved it") && h.findText("Accepted. Tests cover it."));
         QTRY_COMPARE(h.find("queueDrawerVerdictBanner")->property("headline").toString(), QString("Agent approved it"));
         QVERIFY(h.find("queueDrawerAccept")->property("primary").toBool());
         QVERIFY(!h.find("queueDrawerSendBack")->property("primary").toBool());
@@ -25014,7 +25021,7 @@ private slots:
     }
 
     // Stack ready: one card for the stack's PR, first in Needs you, listing
-    // each phase's sign-off and who accepted it, the fix items with their
+    // each phase, its verdict and who accepted it, the fix items with their
     // state (an open one flagged), the branch onto its base; Copy branch,
     // Open diff (the whole stack, in the checkout cortlandd names), Open PR
     // (only with gh: the page cortlandd names, in the browser) and Dismiss.
@@ -25052,9 +25059,8 @@ private slots:
                      QString("onto main · behind main by 3 · +120 −14"));
             QCOMPARE(h.find("queueStackPhase:qa")->property("text").toString(),
                      QString("1 · tokens · review (gemini-4-neon-medium): approved · accepted by agent · 2 evidence files"));
-            QCOMPARE(h.find("queueStackSignoff:qa")->property("text").toString(), QString("Tokens covered, tests pass."));
+            QVERIFY(!h.findText("Tokens covered, tests pass."));
             QCOMPARE(h.find("queueStackPhase:qb")->property("text").toString(), QString("2 · grammar · accepted by you"));
-            QVERIFY(!h.find("queueStackSignoff:qb")->isVisible());
             QQuickItem* open = h.find("queueStackFix:qf");
             QCOMPARE(open->property("text").toString(),
                      QString("Fix: Cover the empty case · draft, not on this branch yet · from the review"));
@@ -25768,19 +25774,20 @@ private slots:
     }
 
     // Stack ready with items accepted while their worktrees had uncommitted
-    // changes (ready.uncommitted): a warning-coloured line for each, and a
-    // tap opens that item's drawer, found through the card's items (a
-    // finished stack has no track), with its Worktree line.
+    // changes: a warning-coloured line for each, a phase's under it (one of
+    // its exceptions), and a tap opens that item's drawer, found through the card's items (a
+    // finished stack has no track).
     void queueStackReadyWarnsUncommitted() {
         auto reset = qScopeGuard([] { FakeQueueModel::s_needs.clear(); });
         const QString note = "left in place: it has uncommitted changes";  // queue::kUncommittedNote
         auto done = [&](const char* id, const char* title, const char* label) {
-            return QVariantMap{{"id", id}, {"title", title}, {"label", label}, {"state", "done"}, {"role", "done"},
-                               {"dot", "filled"}, {"status", "Done"}, {"where", "Parser"}, {"stack", "sstak"},
-                               {"worktree_note", note}};
+            return verified({{"id", id}, {"title", title}, {"label", label}, {"state", "done"}, {"role", "done"},
+                             {"dot", "filled"}, {"status", "Done"}, {"where", "Parser"}, {"stack", "sstak"},
+                             {"worktree_note", note}}, false);
         };
         const QVariantList phases{QVariantMap{{"id", "qu"}, {"label", "1 · tokens"}, {"accepted_by", "you"}},
-                                  QVariantMap{{"id", "qv"}, {"label", "2 · grammar"}, {"accepted_by", "agent"}}};
+                                  QVariantMap{{"id", "qv"}, {"label", "2 · grammar"}, {"accepted_by", "agent"},
+                                              {"exceptions", QStringList{"Uncommitted changes left in its worktree"}}}};
         const QVariantList fixes{QVariantMap{{"id", "qw"}, {"title", "Cover the empty case"}, {"state", "done"},
                                              {"fix_of", "qv"}, {"from_review", true}, {"open", false}}};
         const QVariantList uncommitted{QVariantMap{{"id", "qv"}, {"label", "Phase 2 · grammar"}},
@@ -25796,10 +25803,10 @@ private slots:
         QueueHarness h(1000);
         QVERIFY(h.view);
         QVERIFY(QTest::qWaitForWindowExposed(&h.window));
-        QQuickItem* phase = h.find("queueStackUncommitted:qv");
+        QVERIFY(!h.find("queueStackUncommitted:qv"));  // said once
+        QQuickItem* phase = h.find("queueStackPhaseExceptions:qv:0:text");
         QVERIFY(phase && phase->isVisible());
-        QCOMPARE(phase->property("text").toString(),
-                 QString("Phase 2 · grammar: uncommitted changes"));
+        QCOMPARE(phase->property("text").toString(), QString("Uncommitted changes left in its worktree"));
         QCOMPARE(phase->property("color").value<QColor>(), h.view->property("cBlocked").value<QColor>());
         QCOMPARE(h.find("queueStackUncommitted:qw")->property("text").toString(),
                  QString("Fix · Cover the empty case: uncommitted changes"));
@@ -25812,16 +25819,13 @@ private slots:
         h.tap(phase);
         QTRY_COMPARE(h.view->property("selected").toString(), QString("qv"));
         QTRY_VERIFY(h.view->property("drawerOpen").toBool());
-        QTRY_VERIFY(h.findText(note));  // the drawer's Worktree line, once it's slid in
+        QTRY_VERIFY(h.find("queueDrawerExceptions:0:text"));  // the drawer says it too
+        QCOMPARE(h.find("queueDrawerExceptions:0:text")->property("text").toString(), QString("Uncommitted changes left in its worktree"));
         QTest::qWait(300);
         if (const QString shot = qEnvironmentVariable("CORTLAND_QUEUE_SHOT"); !shot.isEmpty())
             h.window.grabWindow().save(QString(shot).replace(".png", "-drawer.png"));
     }
 
-    // The worker's evidence (queue_show's evidence): the drawer shows its
-    // pictures as thumbnails and its other files as links, and a tap opens
-    // one (pictures and text in the editor, the rest outside); the review
-    // box's "N screenshots" opens the drawer at Evidence.
     // Why checks failed (queueexplain.h): the drawer's Checks, the review
     // box and the Needs you card say the item's checks_explain, as
     // cortland-ctl queue why does: the headline and why, wait apart from
@@ -25852,12 +25856,12 @@ private slots:
         const QJsonObject explain = queue::checksExplain(item, second, 2, facts);
         QVERIFY(explain.value("update").toObject().value("enabled").toBool());
 
-        const QVariantMap row{{"id", "q2c9"}, {"title", "Open PR never aims at a base GitHub doesn't have"}, {"state", "review"},
+        const QVariantMap row = verified({{"id", "q2c9"}, {"title", "Open PR never aims at a base GitHub doesn't have"}, {"state", "review"},
                               {"status", "review"}, {"role", "review"}, {"dot", "ring"}, {"kind", "Review"}, {"where", "loose"},
                               {"checks", "fail"}, {"checks_detail", "app: AppTests::queueDrawerChangesTheLead: baseline"},
                               {"meta", explain.value("headline").toString() + " · +210 −12 · claude"},
                               {"checks_explain", explain.toVariantMap()}, {"worktree", "/tmp/wt-q2c9"}, {"base", "main"},
-                              {"pane", "p9"}};
+                              {"pane", "p9"}}, false);
         FakeQueueModel::s_loose = {row};
         FakeQueueModel::s_needs = {row};
         FakeQueueModel::s_requestOk = true;
@@ -25876,16 +25880,21 @@ private slots:
         QVERIFY(h.find("queueNeedsChecksWhy:q2c9")->property("text").toString().contains("Next: Update onto main and recheck"));
         if (!shot.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QString(shot).replace(".png", "-card.png")); }
 
-        const QVariantMap detail{{"id", "q2c9"}, {"state", "review"}, {"spec", "Open PR aims only at a base on origin."},
+        const QVariantMap detail = verified({{"id", "q2c9"}, {"state", "review"}, {"spec", "Open PR aims only at a base on origin."},
                                  {"checks", "fail"}, {"checks_explain", explain.toVariantMap()},
                                  {"check_attempts", QVariantList{first.toVariantMap(), second.toVariantMap()}},
                                  {"checks_results", QVariantList{QVariantMap{{"name", "app"}, {"state", "failed"},
-                                                                             {"output_tail", "FAIL!  : AppTests::queueDrawerChangesTheLead()"}}}}};
+                                                                             {"output_tail", "FAIL!  : AppTests::queueDrawerChangesTheLead()"}}}}});
         QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q2c9"));
         h.view->setProperty("detail", detail);
         QTRY_VERIFY(h.view->property("drawerOpen").toBool());
         QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        // Closed, it still says that they failed, why, and the next step.
+        QCOMPARE(h.find("queueDrawerExceptions:0:text")->property("text").toString(), explain.value("headline").toString());
+        QTRY_VERIFY(h.find("queueDrawerChecksWhy")->isVisible());
+        QVERIFY(h.find("queueDrawerChecksWhy")->property("text").toString().contains("Next: Update onto main and recheck"));
         h.openFold("checks");
+        QTRY_VERIFY(!h.find("queueDrawerChecksWhy")->isVisible());  // the checks say it
         QQuickItem* checks = h.find("queueDrawerChecks");
         QVERIFY(checks);
         auto inChecks = [&](const char* name) -> QQuickItem* {
@@ -25893,8 +25902,7 @@ private slots:
                 if (q->objectName() == QLatin1String(name)) return q;
             return nullptr;
         };
-        QTRY_VERIFY(inChecks("queueChecksHeadline") && inChecks("queueChecksHeadline")->isVisible());
-        QCOMPARE(inChecks("queueChecksHeadline")->property("text").toString(), explain.value("headline").toString());
+        QTRY_VERIFY(inChecks("queueChecksReason") && inChecks("queueChecksReason")->isVisible());
         QCOMPARE(inChecks("queueChecksReason")->property("text").toString(), explain.value("reason").toString());
         QCOMPARE(inChecks("queueChecksTiming")->property("text").toString(),
                  QString("waited 2m 5s for its turn · 40s for build/.lock · ran 51s"));
@@ -25909,7 +25917,7 @@ private slots:
         QTRY_VERIFY(h.findText("#1 · 2026-12-14 11:02:03 · fail · report · commit bbbbbbbbbbbb · base aaaaaaaaaaaa · waited 125s"));
         if (!shot.isEmpty()) {
             // The Checks section in view.
-            QMetaObject::invokeMethod(h.find("queueDrawer"), "scrollToChecks");
+            QMetaObject::invokeMethod(h.find("queueDrawer"), "scrollToVerified", Q_ARG(QVariant, "checks"));
             QTest::qWait(400);
             h.window.grabWindow().save(QString(shot).replace(".png", "-drawer.png"));
         }
@@ -25944,8 +25952,8 @@ private slots:
         QVariantMap d3 = detail;
         d3["checks_explain"] = waited.toVariantMap();
         d3["check_attempts"] = QVariantList{first.toVariantMap(), second.toVariantMap(), lockAttempt.toVariantMap()};
-        h.view->setProperty("detail", d3);
-        QTRY_COMPARE(inChecks("queueChecksHeadline")->property("text").toString(), QString("Checks couldn't finish: the checkout was busy"));
+        h.view->setProperty("detail", verified(d3));
+        QTRY_COMPARE(h.find("queueDrawerExceptions:0:text")->property("text").toString(), QString("Checks couldn't finish: the checkout was busy"));
         QQuickItem* recheck = inChecks("queueChecksRecheck");
         QTRY_VERIFY(recheck->isVisible());
         QVERIFY(recheck->property("primary").toBool());
@@ -25962,14 +25970,13 @@ private slots:
         QTRY_VERIFY(h.view->property("reviewOpen").toBool());
         QTRY_COMPARE(h.find("queueReviewBox")->property("opacity").toReal(), 1.0);
         QTRY_VERIFY(h.find("queueReviewCheckList")->isVisible());
-        QCOMPARE(h.find("queueReviewChecks")->property("text").toString().section("  ·  ", 0, 0), explain.value("headline").toString());
+        QCOMPARE(h.find("queueReviewExceptions:0:text")->property("text").toString(), explain.value("headline").toString());
         if (!shot.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QString(shot).replace(".png", "-review.png")); }
     }
 
     // A pass that isn't cleared (checks passed, then the branch moved):
-    // the Needs you card, the review box and the list line say
-    // checks_explain's headline and its Recheck, never "Checks pass", and
-    // its dot isn't green. A cleared pass still says "All checks pass."
+    // the Needs you card, the review box and the checks' line say
+    // checks_explain's headline and its Recheck, never "Checks pass". A cleared pass still says "All checks pass."
     void queueStalePassSaysWhy() {
         const QString old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         auto passOn = [](const QString& revision) {
@@ -25986,11 +25993,11 @@ private slots:
         const QString headline = stale.value("headline").toString();
         QCOMPARE(headline, QString("Checks passed on an earlier commit"));
 
-        const QVariantMap row{{"id", "qstal"}, {"title", "Branch moved after its checks passed"}, {"state", "review"},
+        const QVariantMap row = verified({{"id", "qstal"}, {"title", "Branch moved after its checks passed"}, {"state", "review"},
                               {"status", "review"}, {"role", "review"}, {"dot", "ring"}, {"kind", "Review"}, {"where", "loose"},
                               {"checks", "pass"}, {"meta", headline + " · +12 −3 · claude"},
                               {"checks_explain", stale.toVariantMap()}, {"worktree", "/tmp/wt-qstal"}, {"base", "main"},
-                              {"pane", "p9"}};
+                              {"pane", "p9"}}, false);
         FakeQueueModel::s_loose = {row};
         FakeQueueModel::s_needs = {row};
         FakeQueueModel::s_requestOk = true;
@@ -26012,24 +26019,20 @@ private slots:
         QVERIFY(h.find("queueNeedsMeta:qstal")->property("text").toString().startsWith(headline));
         if (!shot.isEmpty()) { QTest::qWait(300); h.window.grabWindow().save(QString(shot).replace(".png", "-stale-card.png")); }
 
-        // The list line and its tone.
-        QVariant line, tone, done, needs;
+        QVariant line;
         QMetaObject::invokeMethod(h.view, "checksLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, row));
         QCOMPARE(line.toString(), headline);
-        QMetaObject::invokeMethod(h.view, "checksTone", Q_RETURN_ARG(QVariant, tone), Q_ARG(QVariant, row));
-        QVERIFY(tone.value<QColor>() != h.view->property("cDone").value<QColor>());
-        QCOMPARE(tone.value<QColor>(), h.view->property("cNeeds").value<QColor>());
 
         // The review box: the headline, why and Recheck, without Check output.
-        const QVariantMap detail{{"id", "qstal"}, {"state", "review"}, {"spec", "Branch moved."}, {"checks", "pass"},
+        const QVariantMap detail = verified({{"id", "qstal"}, {"state", "review"}, {"spec", "Branch moved."}, {"checks", "pass"},
                                  {"checks_explain", stale.toVariantMap()}, {"check_attempts", QVariantList{passOn(old).toVariantMap()}},
-                                 {"checks_results", QVariantList{QVariantMap{{"name", "app"}, {"state", "passed"}}}}};
+                                 {"checks_results", QVariantList{QVariantMap{{"name", "app"}, {"state", "passed"}}}}});
         QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "qstal"), Q_ARG(QVariant, false));
         h.view->setProperty("detail", detail);
         QTRY_VERIFY(h.view->property("reviewOpen").toBool());
         QTRY_COMPARE(h.find("queueReviewBox")->property("opacity").toReal(), 1.0);
         QTRY_VERIFY(h.find("queueReviewCheckList")->isVisible());
-        QCOMPARE(h.find("queueReviewChecks")->property("text").toString().section("  ·  ", 0, 0), headline);
+        QCOMPARE(h.find("queueReviewExceptions:0:text")->property("text").toString(), headline);
         QQuickItem* list = h.find("queueReviewCheckList");
         auto inList = [&](const char* name) -> QQuickItem* {
             for (QQuickItem* q : list->findChildren<QQuickItem*>())
@@ -26044,21 +26047,27 @@ private slots:
         QTRY_COMPARE(FakeQueueModel::s_requests.size(), 1);
         QCOMPARE(FakeQueueModel::s_requests.first().toMap().value("action").toString(), QString("queue_recheck"));
 
-        // Cleared: "All checks pass.", green, and no why under it.
+        // Cleared: "All checks pass.", and no why under it.
         const QJsonObject cleared = queue::checksExplain(item, passOn(head), 1, facts);
         QVERIFY(cleared.value("cleared").toBool());
         QVariantMap clearedRow = row;
         clearedRow["checks_explain"] = cleared.toVariantMap();
         QMetaObject::invokeMethod(h.view, "checksLine", Q_RETURN_ARG(QVariant, line), Q_ARG(QVariant, clearedRow));
         QCOMPARE(line.toString(), QString("All checks pass."));
-        QMetaObject::invokeMethod(h.view, "checksTone", Q_RETURN_ARG(QVariant, tone), Q_ARG(QVariant, clearedRow));
-        QCOMPARE(tone.value<QColor>(), h.view->property("cDone").value<QColor>());
         QVariantMap d2 = detail;
         d2["checks_explain"] = cleared.toVariantMap();
-        h.view->setProperty("detail", d2);  // the review box takes the drawer's explanation first
+        QVariantMap view = FakeQueueModel::s_view;
+        view["loose"] = QVariantList{verified(clearedRow, false)};
+        h.setView(view);
+        h.view->setProperty("detail", verified(d2));
         QTRY_VERIFY(!h.find("queueReviewCheckList")->isVisible());
+        QVERIFY(!h.find("queueReviewExceptions:0:text") || h.find("queueReviewExceptions:0:text")->property("text").toString() != headline);
     }
 
+    // The worker's evidence (queue_show's evidence): the drawer shows its
+    // pictures as thumbnails and its other files as links, and a tap opens
+    // one (pictures and text in the editor, the rest outside); the review
+    // box's Files opens the drawer at them.
     void queueDrawerShowsEvidence() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -26096,34 +26105,39 @@ private slots:
         // A long spec and report, so Evidence starts below the drawer's fold.
         QString longText;
         for (int i = 0; i < 60; ++i) longText += QString("Line %1 of a long spec.\n\n").arg(i);
-        const QVariantMap detail{{"id", "q8"}, {"state", "review"}, {"spec", longText}, {"report", longText},
-                                 {"checks", "pass"}, {"evidence", evidence}};
+        const QVariantMap detail = verified({{"id", "q8"}, {"state", "review"}, {"spec", longText}, {"report", longText},
+                                             {"checks", "pass"}, {"evidence", evidence}});
 
         for (const int width : {220, 400, 1000}) {
             QueueHarness h(width);
             QVERIFY(h.view);
             QVERIFY(QTest::qWaitForWindowExposed(&h.window));
-            // Without evidence: no section, no link.
+            // Without evidence: no link to any.
             QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q8"));
-            h.view->setProperty("detail", QVariantMap{{"id", "q8"}, {"spec", "x"}});
+            h.view->setProperty("detail", verified({{"id", "q8"}, {"spec", "x"}, {"report", "Done."}}));
             QTRY_VERIFY(h.view->property("drawerOpen").toBool());
+            h.openFold("evidence");
             QVERIFY(!h.find("queueEvidence")->isVisible());
-            QVERIFY(!h.find("queueReviewEvidence")->isVisible());
+            QVERIFY(!h.find("queueVerifiedOpen:evidence"));
 
             // The review box: "2 screenshots and 5 files".
             QMetaObject::invokeMethod(h.view, "openReview", Q_ARG(QVariant, "q8"), Q_ARG(QVariant, false));
             h.view->setProperty("detail", detail);
             QTRY_VERIFY(h.view->property("reviewOpen").toBool());
             QTRY_COMPARE(h.find("queueReviewBox")->property("opacity").toReal(), 1.0);
-            QQuickItem* link = h.find("queueReviewEvidence");
-            QVERIFY(link && link->isVisible());
-            QCOMPARE(link->property("text").toString(), QString("2 screenshots and 5 files"));
-            // Beside Report, or under it in a narrow box: never over it.
-            QQuickItem* label = h.find("queueReviewReportLabel");
+            QVERIFY(h.find("queueReviewVerifiedText")->property("text").toString().endsWith("2 screenshots and 5 files"));
+            QQuickItem* reviewBox = h.find("queueReviewBox");
+            h.tap(h.find("queueReviewVerified"));
+            QQuickItem* link = nullptr;
+            QTRY_VERIFY((link = h.find("queueVerifiedOpen:evidence", reviewBox)) && link->isVisible() && link->width() > 0);
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            // Beside its line, or under it in a narrow box: never over it.
+            QQuickItem* label = h.find("queueVerifiedLine:worker", reviewBox);
             QVERIFY(label);
-            QVERIFY(!label->mapRectToScene(QRectF(0, 0, label->implicitWidth(), label->height()))
+            QCOMPARE(label->property("text").toString(), QString("2 screenshots and 5 files, and its report"));
+            QVERIFY(!label->mapRectToScene(QRectF(0, 0, label->width(), label->height()))
                          .intersects(link->mapRectToScene(QRectF(0, 0, link->width(), link->height()))));
-            h.tap(link);
+            h.tapVisible(link);
             QTRY_VERIFY(h.view->property("drawerOpen").toBool());
             QTRY_COMPARE(h.find("queueDrawer")->property("opacity").toReal(), 1.0);
             // At Evidence: the section is in view.
@@ -26184,23 +26198,6 @@ private slots:
             QCOMPARE(catcher.urls.size(), 0);
             h.view->setProperty("selected", QString());
         }
-    }
-
-    // The review box's report line: the first sentence of prose, without
-    // markup, cut at a word.
-    void queueReviewReportSummary() {
-        QueueHarness h(1000);
-        QVERIFY(h.view);
-        auto summary = [&](const QString& report, int max = 0) {
-            QVariant out;
-            QMetaObject::invokeMethod(h.view, "reportSummary", Q_RETURN_ARG(QVariant, out), Q_ARG(QVariant, report),
-                                      Q_ARG(QVariant, max ? QVariant(max) : QVariant()));
-            return out.toString();
-        };
-        QCOMPARE(summary("## Done\n\n- **All** points met. More.\n"), QString("All points met."));
-        QCOMPARE(summary("```\ncode. here\n```\nSee [the doc](x.md) now"), QString("See the doc now"));
-        QCOMPARE(summary("one two three four five six", 14), QString("one two three") + QChar(0x2026));
-        QCOMPARE(summary(""), QString());
     }
 
     // In the full-width pane, a tap on a queue button or on the drawer still

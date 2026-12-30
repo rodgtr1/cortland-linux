@@ -1111,33 +1111,15 @@ Rectangle {
         if (!dw || dw.toLowerCase() === "verify") return qsTr("The repository's checks pass.")
         return dw
     }
-    // A report in one line: its first sentence (or line) of prose, without
-    // the markup, cut at a word.
-    function reportSummary(report, max) {
-        max = max || 160
-        let fence = false
-        for (let line of String(report || "").split("\n")) {
-            if (/^\s*(```|~~~)/.test(line)) { fence = !fence; continue }
-            if (fence || /^\s*#/.test(line)) continue
-            line = line.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "").replace(/^\s*>\s?/, "")
-                       .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`]+/g, "").trim()
-            if (!line) continue
-            const end = /[.!?](\s|$)/.exec(line)
-            if (end) line = line.slice(0, end.index + 1)
-            if (line.length <= max) return line
-            const cut = line.slice(0, max)
-            const sp = cut.lastIndexOf(" ")
-            return (sp > max / 2 ? cut.slice(0, sp) : cut).replace(/[\s,;:.]+$/, "") + "\u2026"
-        }
-        return ""
-    }
-    // The checks' result in a line, and its tone.
+    // The checks' result in a line.
     // A pass or failure that isn't cleared (a pass on an earlier commit,
     // a failure) says why, as cortland-ctl queue why does (queueexplain.h).
+    // A pass from before attempts were kept isn't known to be an old one.
     function checksUnclear(item) {
         const c = (item && item.checks) || ""
         const e = item && item.checks_explain
         return (c === "pass" || c === "fail") && !!e && !e.cleared && !!e.headline
+            && !(c === "pass" && e.status === "pass" && e.current !== false)
     }
     // The one next step is to run the checks again: they didn't come to a
     // result about the work as it is.
@@ -1158,31 +1140,10 @@ Rectangle {
         const c = (item && item.checks) || ""
         if (checksUnclear(item)) return item.checks_explain.headline
         if (c === "pass") return qsTr("All checks pass.")
-        if (c === "none") return qsTr("No checks in this repo.")
         if (!c) return qsTr("Not checked yet.")
         // Why, in the words cortland-ctl queue why uses (queueexplain.h).
         if (item.checks_explain && item.checks_explain.headline) return item.checks_explain.headline
         return item.checks_detail || qsTr("Checks failed.")
-    }
-    // The agent review in a line (docs/queue.md, "The reviewer"):
-    // "Checks passed · reviewed by agent (opus): approved", or while it runs,
-    // "Checks passed · agent reviewing…", or before it can,
-    // "Checks passed · review waits for a window". Empty without one.
-    function reviewLine(item) {
-        if (!item) return ""
-        const c = item.checks || ""
-        const head = checksUnclear(item) ? item.checks_explain.headline
-                   : c === "pass" ? qsTr("Checks passed") : c === "none" ? qsTr("No checks") : ""
-        let tail = ""
-        if (item.agent_review === "reviewing" && item.waits_for_window)
-            tail = qsTr("review waits for a window")
-        else if (item.agent_review === "reviewing")
-            tail = item.review_model ? qsTr("agent (%1) reviewing\u2026").arg(item.review_model) : qsTr("agent reviewing\u2026")
-        else if (item.verdict_label)
-            tail = item.review_model ? qsTr("reviewed by agent (%1): %2").arg(item.review_model).arg(item.verdict_label)
-                                     : qsTr("reviewed by agent: %1").arg(item.verdict_label)
-        if (!tail) return ""
-        return head ? head + " \u00b7 " + tail : tail.charAt(0).toUpperCase() + tail.slice(1)
     }
     // The verdict at a glance (QueueVerdict.qml): what the reviewer signed
     // off on, whoever decides next. Green for approved, red for send back.
@@ -1213,15 +1174,30 @@ Rectangle {
         const v = verdict(item)
         return v !== "send_back" && v !== "needs_you" && !uncheckedWork(item)
     }
-    // Under the headline: "opus · round 2 · checks passed".
-    function verdictDetail(item) {
-        if (!item) return ""
-        const parts = []
-        if (item.review_model) parts.push(qsTr("Reviewed by %1").arg(item.review_model))
-        if ((item.review_round || 1) > 1) parts.push(qsTr("round %1").arg(item.review_round))
-        if (item.checks === "pass") parts.push(qsTr("checks passed"))
-        else if (item.checks === "none") parts.push(qsTr("no checks"))
-        return parts.join(" · ")
+    // How it was verified (queueverification.h): the detail's, whole, once
+    // that's this item's and of its review; else the list's, its summary and
+    // exceptions.
+    function verificationOf(item, detail) {
+        return (detailIsCurrent(item, detail) && detail.verification) || (item && item.verification) || ({})
+    }
+    // Its exceptions, less those `told` (text in view beside them) has.
+    function exceptionsOf(item, detail, told) {
+        return (verificationOf(item, detail).exceptions || []).filter(e => !String(told || "").includes(e))
+    }
+    // The exception that its checks failed, for its colour.
+    function checksAlarm(item, detail) {
+        return item && item.checks === "fail" ? (verificationOf(item, detail).exceptions || [])[0] || "" : ""
+    }
+    // The verdict's text when it's to act on: feedback, or a call left to you.
+    // An approval's sign-off is behind the reviewer's line.
+    function verdictToAnswer(item, detail) {
+        const v = verdict(item)
+        return v === "send_back" || v === "needs_you" ? verdictText(item, detail) : ""
+    }
+    // Why checks failed or aren't cleared, and the one next step (queueexplain.h).
+    function checksWhy(e) {
+        if (!e || e.cleared) return ""
+        return (e.reason || "") + ((e.next || {}).action && e.next.action !== "none" ? "\n" + qsTr("Next: %1").arg(e.next.label || e.next.text) : "")
     }
     // The verdict's whole text: its entry in the item's reviews (queue_show),
     // else the line the item keeps.
@@ -1283,24 +1259,15 @@ Rectangle {
         if (isVideo(e) && sel && qm.openEvidenceVideo(sel.id, e.path)) return
         view.openFile(e.path)
     }
-    // "3 screenshots", "1 screenshot and 2 files", "2 files": the review box's link.
-    function evidenceLine(detail) {
-        const n = evidenceImages(detail).length, f = evidenceFiles(detail).length
-        const shots = n === 1 ? qsTr("1 screenshot") : qsTr("%1 screenshots").arg(n)
-        const files = f === 1 ? qsTr("1 file") : qsTr("%1 files").arg(f)
-        if (n && f) return qsTr("%1 and %2").arg(shots).arg(files)
-        return n ? shots : f ? files : ""
+    // One a claim names (verification's `file`): as it's listed now, or nothing.
+    function openEvidenceNamed(detail, name) {
+        openEvidence(((detail && detail.evidence) || []).find(e => e.name === name))
     }
-    // From the review box: the drawer, at its Evidence.
-    function showEvidence() {
+    // From the review box: the drawer, open at what it's asked for ("review",
+    // "evidence", "report" or "checks").
+    function showVerified(what) {
         reviewing = false
-        drawer.scrollToEvidence()
-    }
-    function checksTone(item) {
-        const c = (item && item.checks) || ""
-        // A pass that isn't cleared is never green.
-        if (c === "pass" && checksUnclear(item)) return cNeeds
-        return c === "pass" ? cDone : c === "fail" ? cDanger : cSub
+        drawer.scrollToVerified(what)
     }
 
     // A new agent pane in the repository, the default worker ([queue]
@@ -2292,11 +2259,9 @@ Rectangle {
                                 // and cortland-ctl queue why say them.
                                 Text {
                                     objectName: "queueNeedsChecksWhy:" + card.n.id
-                                    readonly property var e: card.n.checks_explain || null
                                     width: parent.width
-                                    visible: !!e && !e.cleared
-                                    text: !e ? "" : (e.reason || "") + ((e.next || {}).action && e.next.action !== "none"
-                                                    ? "\n" + qsTr("Next: %1").arg(e.next.label || e.next.text) : "")
+                                    visible: text.length > 0
+                                    text: view.checksWhy(card.n.checks_explain)
                                     color: view.cText
                                     wrapMode: Text.WordWrap
                                     maximumLineCount: 4
@@ -2304,23 +2269,16 @@ Rectangle {
                                     lineHeight: 1.15
                                     font.pixelSize: view.px(12)
                                 }
-                                // Weakened tests in its change (the review box and
-                                // the drawer have them all).
-                                Text {
-                                    objectName: "queueNeedsWeakened:" + card.n.id
+                                // What else needs a look before it's accepted.
+                                QueueExceptions {
+                                    objectName: "queueNeedsExceptions:" + card.n.id
                                     width: parent.width
-                                    visible: text.length > 0
-                                    text: card.n.weakened || ""
-                                    textFormat: Text.PlainText
-                                    color: view.cNeeds
-                                    wrapMode: Text.Wrap
-                                    maximumLineCount: 4
-                                    elide: Text.ElideRight
-                                    lineHeight: 1.15
-                                    font.pixelSize: view.px(12)
+                                    qv: view
+                                    exceptions: card.n.role === "review" && !card.unsent
+                                                ? (card.n.exceptions || []).filter(e => !String(card.n.signoff || "").includes(e)) : []
                                 }
                                 // The reviewer's verdict, in its colour, with
-                                // its sign-off or feedback.
+                                // its feedback or why it's yours.
                                 QueueVerdict {
                                     objectName: "queueNeedsVerdict:" + card.n.id
                                     width: parent.width
@@ -2341,21 +2299,8 @@ Rectangle {
                                     glyph: "→"
                                     signoff: card.n.lead_note || ""
                                 }
-                                // A sign-off without a verdict this view knows.
-                                Text {
-                                    objectName: "queueNeedsSignoff:" + card.n.id
-                                    width: parent.width
-                                    visible: text.length > 0 && !view.verdictHeadline(card.n.verdict || "")
-                                    text: card.n.signoff || ""
-                                    color: view.cText
-                                    wrapMode: Text.WordWrap
-                                    maximumLineCount: 3
-                                    elide: Text.ElideRight
-                                    lineHeight: 1.15
-                                    font.pixelSize: view.px(12)
-                                }
-                                // Stack ready: the branch for one PR, each phase's
-                                // sign-off, and the fix items with their state.
+                                // Stack ready: the branch for one PR, each phase
+                                // with its exceptions, and the fix items with their state.
                                 Column {
                                     objectName: "queueStackReady:" + card.n.id
                                     visible: card.n.role === "stack_ready"
@@ -2436,34 +2381,43 @@ Rectangle {
                                         atTarget: !!card.n.at_target
                                         brief: view.narrow
                                     }
-                                    // Each phase's sign-off, and the fixes. In the
-                                    // sidebar the line above counts them; the drawer
-                                    // and Past runs have each.
+                                    // What every phase needs a look for, once.
+                                    QueueExceptions {
+                                        objectName: "queueStackExceptions:" + card.n.id
+                                        width: parent.width
+                                        qv: view
+                                        exceptions: card.n.role === "stack_ready" ? (card.n.ready.exceptions || []) : []
+                                    }
+                                    // Each phase in a line, its exceptions under it (a tap
+                                    // opens its drawer), and the fixes. In the sidebar the
+                                    // line above counts them, and only exceptions show.
                                     Repeater {
-                                        model: card.n.role === "stack_ready" && !view.narrow && !card.prOpen ? (card.n.ready.phases || []) : []
+                                        model: card.n.role === "stack_ready" ? (card.n.ready.phases || []) : []
                                         delegate: Column {
+                                            id: phase
                                             required property var modelData
+                                            required property int index
+                                            readonly property bool named: !view.narrow && !card.prOpen
                                             width: parent.width
                                             spacing: 2
                                             Text {
-                                                objectName: "queueStackPhase:" + modelData.id
+                                                objectName: "queueStackPhase:" + phase.modelData.id
                                                 width: parent.width
-                                                text: view.phaseLine(modelData)
+                                                visible: phase.named
+                                                text: view.phaseLine(phase.modelData)
                                                 color: view.cText
                                                 elide: Text.ElideRight
                                                 font.pixelSize: view.px(12)
                                                 font.weight: Font.Medium
                                             }
-                                            Text {
-                                                objectName: "queueStackSignoff:" + modelData.id
+                                            QueueExceptions {
+                                                objectName: "queueStackPhaseExceptions:" + phase.modelData.id
                                                 width: parent.width
-                                                visible: text.length > 0
-                                                text: modelData.verdict_text || ""
-                                                color: view.cSub
-                                                wrapMode: Text.WordWrap
-                                                maximumLineCount: 2
-                                                elide: Text.ElideRight
-                                                font.pixelSize: view.px(12)
+                                                qv: view
+                                                prefix: phase.named || card.n.loose ? "" : qsTr("Phase %1: ").arg(phase.index + 1)
+                                                exceptions: phase.modelData.exceptions || []
+                                                links: true
+                                                onTapped: view.select(phase.modelData.id)
                                             }
                                         }
                                     }
@@ -2480,11 +2434,14 @@ Rectangle {
                                             font.pixelSize: view.px(12)
                                         }
                                     }
-                                    // Accepted with uncommitted changes, left in its
+                                    // A fix accepted with uncommitted changes, left in its
                                     // worktree: that work isn't on the branch. A tap
-                                    // opens the item's drawer (its Worktree line).
+                                    // opens its drawer.
                                     Repeater {
-                                        model: card.n.role === "stack_ready" ? (card.n.ready.uncommitted || []) : []
+                                        model: card.n.role === "stack_ready" ? (card.n.ready.uncommitted || []).filter(u => !told || !phases.some(p => p.id === u.id)) : []
+                                        readonly property var phases: (card.n.ready || {}).phases || []
+                                        // The phases' are among their exceptions (not from an older cortlandd).
+                                        readonly property bool told: !!(card.n.ready || {}).exceptions || phases.some(p => !!p.exceptions)
                                         delegate: Item {
                                             id: leftLine
                                             required property var modelData

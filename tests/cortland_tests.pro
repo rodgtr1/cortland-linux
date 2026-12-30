@@ -169,6 +169,7 @@ SOURCES += \
     ../src/queuecandidate.cpp \
     ../src/queueoverlap.cpp \
     ../src/queueexplain.cpp \
+    ../src/queueverification.cpp \
     ../src/queuemodel.cpp \
     ../src/markdowntext.cpp \
     ../src/editor/markdownreader.cpp \

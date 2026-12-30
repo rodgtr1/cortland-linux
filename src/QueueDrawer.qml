@@ -6,9 +6,10 @@ import QtQuick.Controls
 // worker's question with an answer box, a review's verdict with Accept and
 // Send back, warnings, its PR's next step), then its steps in order
 // (QueueTimeline.qml). Under them the long text, each a closed row
-// (QueueFold.qml): the original request, what it's done when, the report, the
-// worker's evidence, the agent review's verdicts and the checks. Last its
-// fixes (and theirs) each with its actions, its lead's answers, its worker,
+// (QueueFold.qml): the original request, what it's done when, and how the work
+// was verified (its checks, the agent review's verdicts, the worker's evidence
+// and report), with what needs a look always in view. Last its fixes (and
+// theirs) each with its actions, its lead's answers, its worker,
 // branch, base and after, and the actions for its state.
 Rectangle {
     id: drawer
@@ -70,18 +71,21 @@ Rectangle {
     // Focus the answer box and scroll it (and Send answer) into view, below
     // however long the question is.
     function focusAnswer() { Qt.callLater(() => { answer.forceActiveFocus(); drawer.scrollToAnswer() }) }
-    // To the Evidence section (the review box's "N screenshots").
-    function scrollToEvidence() {
-        setOpen("evidence", true)
+    // What verified it, open at `what` it links to: checks, review, evidence or
+    // report (the review box's links, Check output).
+    function scrollToVerified(what) {
+        openSections = Object.assign({}, openSections, { verified: true, [what]: true })
         Qt.callLater(() => {
-            // Not evidenceCol.visible: false while the drawer fades in.
-            if (drawer.evidenceImages.length + drawer.evidenceFiles.length > 0) drawer.scrollToFold(evidenceCol)
+            const group = what === "checks" ? ranGroup : what === "review" ? reviewerGroup : workerGroup
+            group.settle()
+            verifiedFold.settle()
+            drawer.scrollToFold(group)
         })
     }
-    // To the Checks section: why they failed and what's next.
-    function scrollToChecks() {
-        setOpen("checks", true)
-        Qt.callLater(() => drawer.scrollToFold(checksCol))
+    // One of its links: opens what it names under its line, or closes it.
+    function toggleVerified(what) {
+        if (what === "checks") showOutput = !isOpen("checks")
+        toggle(what)
     }
     // A section just opened, at the top of the view.
     function scrollToFold(fold) {
@@ -91,6 +95,13 @@ Rectangle {
         const top = fold.mapToItem(col, 0, 0).y + col.y - drawer.v.px(16)
         flick.contentY = Math.max(0, Math.min(Math.max(0, flick.contentHeight - flick.height), top))
     }
+    readonly property var verification: v.verificationOf(it, d)
+    // The verdict's text where it's in view (sent back, it fills the feedback
+    // box instead), and the exceptions that doesn't say already.
+    readonly property string verdictSays: state_ !== "review" || (it.verdict === "send_back" && !it.lead_asked) ? "" : v.verdictToAnswer(it, d)
+    readonly property var exceptions: v.exceptionsOf(it, d, verdictSays)
+    readonly property string checksWhy: deciding && v.checksUnclear(it) ? v.checksWhy(explain) : ""
+    readonly property var opened: Object.keys(openSections).filter(k => openSections[k])
     readonly property var evidenceImages: v.evidenceImages(d)
     readonly property var evidenceFiles: v.evidenceFiles(d)
     function scrollToAnswer() {
@@ -1294,9 +1305,7 @@ Rectangle {
                         width: parent.width
                         qv: drawer.v
                         verdict: drawer.state_ === "review" ? drawer.v.verdict(drawer.it) : ""
-                        detail: drawer.v.verdictDetail(drawer.it)
-                        // Sent back, its feedback fills the box below.
-                        signoff: drawer.it.verdict === "send_back" && !drawer.it.lead_asked ? "" : drawer.v.verdictText(drawer.it, drawer.d)
+                        signoff: drawer.verdictSays
                     }
                     // Its lead has the verdict; or what the lead said of it.
                     Text {
@@ -1373,181 +1382,224 @@ Rectangle {
                         }
                     }
 
+                    // How it was verified: one row, with what needs a look under it.
+                    // Open, who did what (QueueVerified.qml), each line's links
+                    // opening the checks, the review, the evidence or the report.
                     QueueFold {
-                        objectName: "queueFoldReport"
+                        id: verifiedFold
+                        objectName: "queueFoldVerified"
+                        visible: (drawer.verification.groups || []).length > 0 || hasPinned
                         qv: drawer.v
-                        title: qsTr("Report")
-                        visible: (drawer.d.report || "").length > 0
-                        open: drawer.isOpen("report")
-                        onToggled: drawer.toggle("report")
-                        Markdown { objectName: "queueReport"; text: (drawer.d.report || "").trim() }
-                    }
-
-                    // The worker's evidence (its evidence folder): pictures as
-                    // thumbnails in a wrapping row, other files as links; a tap opens one.
-                    QueueFold {
-                        id: evidenceCol
-                        objectName: "queueEvidence"
-                        visible: drawer.evidenceImages.length + drawer.evidenceFiles.length > 0
-                        qv: drawer.v
-                        title: qsTr("Evidence")
-                        summary: drawer.v.evidenceLine(drawer.d)
-                        open: drawer.isOpen("evidence")
-                        onToggled: drawer.toggle("evidence")
-                        Flow {
-                            visible: drawer.evidenceImages.length > 0
-                            width: parent.width
-                            spacing: drawer.v.px(8)
-                            Repeater {
-                                model: drawer.evidenceImages
-                                delegate: Column {
-                                    id: thumb
-                                    required property var modelData
-                                    objectName: "queueEvidenceThumb:" + modelData.name
-                                    width: drawer.v.px(120)
-                                    spacing: drawer.v.px(4)
-                                    Rectangle {
+                        title: qsTr("How this was verified")
+                        summary: drawer.verification.summary || ""
+                        open: drawer.isOpen("verified")
+                        onToggled: drawer.toggle("verified")
+                        hasPinned: drawer.exceptions.length > 0 || drawer.checksWhy.length > 0
+                        pinned: [
+                            QueueExceptions {
+                                objectName: "queueDrawerExceptions"
+                                width: parent ? parent.width : 0
+                                qv: drawer.v
+                                exceptions: drawer.exceptions
+                                alarm: drawer.v.checksAlarm(drawer.it, drawer.d)
+                            },
+                            // Why its checks failed or aren't cleared, and the next
+                            // step, until the checks are open with it.
+                            Text {
+                                objectName: "queueDrawerChecksWhy"
+                                visible: text.length > 0 && !(drawer.isOpen("verified") && drawer.isOpen("checks"))
+                                width: parent ? parent.width : 0
+                                text: drawer.checksWhy
+                                textFormat: Text.PlainText
+                                color: drawer.v.cText
+                                wrapMode: Text.WordWrap
+                                font.pixelSize: drawer.v.px(12)
+                            }
+                        ]
+                        QueueVerified {
+                            id: ranGroup
+                            by: "cortland"
+                            qv: drawer.v
+                            verification: drawer.verification
+                            opened: drawer.opened
+                            onAsked: (what) => drawer.toggleVerified(what)
+                            QueueChecks {
+                                objectName: "queueDrawerChecks"
+                                visible: drawer.isOpen("checks")
+                                width: parent.width
+                                qv: drawer.v
+                                item: drawer.it
+                                explain: drawer.explain
+                                attempts: drawer.d.check_attempts || []
+                                actions: !drawer.readOnly
+                                checks: drawer.checks
+                                showOutput: drawer.showOutput
+                            }
+                        }
+                        QueueVerified {
+                            id: reviewerGroup
+                            by: "reviewer"
+                            qv: drawer.v
+                            verification: drawer.verification
+                            opened: drawer.opened
+                            onAsked: (what) => drawer.toggleVerified(what)
+                            onFileAsked: (name) => drawer.v.openEvidenceNamed(drawer.d, name)
+                            // Each verdict so far, with its sign-off or feedback.
+                            Column {
+                                objectName: "queueDrawerReview"
+                                visible: drawer.isOpen("review")
+                                width: parent.width
+                                spacing: drawer.v.px(8)
+                                // From before each review was kept: the item's own line.
+                                Text {
+                                    objectName: "queueDrawerSignoff"
+                                    visible: drawer.reviews.length === 0 && text.length > 0
+                                    width: parent.width
+                                    text: drawer.v.verdictText(drawer.it, drawer.d)
+                                    textFormat: Text.PlainText
+                                    color: drawer.v.cText
+                                    wrapMode: Text.Wrap
+                                    font.pixelSize: drawer.v.px(13)
+                                }
+                                Repeater {
+                                    objectName: "queueDrawerReviews"
+                                    model: drawer.reviews
+                                    delegate: Column {
+                                        required property var modelData
                                         width: parent.width
-                                        height: drawer.v.px(80)
-                                        radius: 6
-                                        color: drawer.v.cLine
-                                        border.width: 1
-                                        border.color: thumbHover.hovered ? drawer.v.cRunning : drawer.v.cLine
-                                        clip: true
-                                        Image {
-                                            anchors.fill: parent
-                                            anchors.margins: 1
-                                            source: drawer.v.fileUrl(thumb.modelData.path)
-                                            sourceSize.width: drawer.v.px(240)
-                                            fillMode: Image.PreserveAspectCrop
-                                            asynchronous: true
-                                            cache: false
+                                        spacing: drawer.v.px(4)
+                                        Text {
+                                            width: parent.width
+                                            // "Review 1 (opus) · accepted · left for you"; "Fix · not reviewed · accepted by you"
+                                            text: modelData.by === "lead"
+                                                  ? qsTr("Review %1 · %2").arg(modelData.round || 1).arg(drawer.v.reviewActionText(modelData))
+                                                  : (modelData.action === "fix_accepted" ? qsTr("Fix")
+                                                   : modelData.review_model
+                                                   ? qsTr("Review %1 (%2)").arg(modelData.round || 1).arg(modelData.review_model)
+                                                   : qsTr("Review %1").arg(modelData.round || 1))
+                                                  + " · " + qsTr("%1 · %2").arg(modelData.label || modelData.verdict)
+                                                  .arg(drawer.v.reviewActionText(modelData))
+                                                  + ((modelData.followups || []).length ? " · " + qsTr("follow-ups %1").arg(modelData.followups.join(", ")) : "")
+                                            color: drawer.v.cSub
+                                            wrapMode: Text.WordWrap
+                                            font.pixelSize: drawer.v.px(12)
+                                        }
+                                        Markdown { width: parent.width; text: String(modelData.text || "").trim() }
+                                        // The feedback an escalating lead proposed.
+                                        Text {
+                                            visible: !!modelData.reply
+                                            width: parent.width
+                                            text: qsTr("Feedback the lead proposed: %1").arg(modelData.reply || "")
+                                            textFormat: Text.PlainText
+                                            color: drawer.v.cSub
+                                            wrapMode: Text.WordWrap
+                                            font.pixelSize: drawer.v.px(12)
                                         }
                                     }
-                                    Text {
-                                        width: parent.width
-                                        text: thumb.modelData.name
-                                        color: drawer.v.cSub
-                                        elide: Text.ElideMiddle
-                                        font.pixelSize: drawer.v.px(11)
-                                    }
-                                    HoverHandler { id: thumbHover; cursorShape: Qt.PointingHandCursor }
-                                    TapHandler {
-                                        gesturePolicy: TapHandler.ReleaseWithinBounds
-                                        onPressedChanged: drawer.v.press(pressed)
-                                        onTapped: drawer.v.openEvidence(thumb.modelData)
-                                    }
-                                    ToolTip.visible: thumbHover.hovered
-                                    ToolTip.delay: 600
-                                    ToolTip.text: thumb.modelData.path
                                 }
                             }
                         }
-                        Repeater {
-                            model: drawer.evidenceFiles
-                            delegate: Item {
-                                id: fileLink
-                                required property var modelData
-                                objectName: "queueEvidenceLink:" + modelData.name
-                                width: parent.width
-                                height: fileText.implicitHeight
-                                Text {
-                                    id: fileText
-                                    width: parent.width
-                                    text: fileLink.modelData.name
-                                    color: linkHover.hovered ? drawer.v.cText : drawer.v.cRunning
-                                    elide: Text.ElideMiddle
-                                    font.family: drawer.v.mono
-                                    font.pixelSize: drawer.v.px(12)
-                                }
-                                HoverHandler { id: linkHover; cursorShape: Qt.PointingHandCursor }
-                                TapHandler {
-                                    gesturePolicy: TapHandler.ReleaseWithinBounds
-                                    onPressedChanged: drawer.v.press(pressed)
-                                    onTapped: drawer.v.openEvidence(fileLink.modelData)
-                                }
-                            }
-                        }
-                    }
-
-                    // The agent review: what it's doing now, and each verdict so far.
-                    QueueFold {
-                        objectName: "queueDrawerAgentReview"
-                        visible: drawer.v.reviewLine(drawer.it).length > 0 || drawer.reviews.length > 0
-                        qv: drawer.v
-                        title: qsTr("Agent review")
-                        summary: drawer.reviews.length > 0 ? (drawer.reviews[drawer.reviews.length - 1].label || "") : ""
-                        open: drawer.isOpen("review")
-                        onToggled: drawer.toggle("review")
-                        Text {
-                            objectName: "queueDrawerVerdict"
-                            visible: text.length > 0 && !(drawer.state_ === "review" && drawer.v.verdict(drawer.it))
-                            width: parent.width
-                            text: drawer.v.reviewLine(drawer.it)
-                            color: drawer.v.cText
-                            wrapMode: Text.WordWrap
-                            font.pixelSize: drawer.v.px(13)
-                            font.weight: Font.Medium
-                        }
-                        Repeater {
-                            objectName: "queueDrawerReviews"
-                            model: drawer.reviews
-                            delegate: Column {
-                                required property var modelData
-                                width: parent.width
-                                spacing: drawer.v.px(4)
-                                Text {
-                                    width: parent.width
-                                    // "Review 1 (opus) · accepted · left for you"; "Fix · not reviewed · accepted by you"
-                                    text: modelData.by === "lead"
-                                          ? qsTr("Review %1 · %2").arg(modelData.round || 1).arg(drawer.v.reviewActionText(modelData))
-                                          : (modelData.action === "fix_accepted" ? qsTr("Fix")
-                                           : modelData.review_model
-                                           ? qsTr("Review %1 (%2)").arg(modelData.round || 1).arg(modelData.review_model)
-                                           : qsTr("Review %1").arg(modelData.round || 1))
-                                          + " · " + qsTr("%1 · %2").arg(modelData.label || modelData.verdict)
-                                          .arg(drawer.v.reviewActionText(modelData))
-                                          + ((modelData.followups || []).length ? " · " + qsTr("follow-ups %1").arg(modelData.followups.join(", ")) : "")
-                                    color: drawer.v.cSub
-                                    wrapMode: Text.WordWrap
-                                    font.pixelSize: drawer.v.px(12)
-                                }
-                                Markdown { width: parent.width; text: String(modelData.text || "").trim() }
-                                // The feedback an escalating lead proposed.
-                                Text {
-                                    visible: !!modelData.reply
-                                    width: parent.width
-                                    text: qsTr("Feedback the lead proposed: %1").arg(modelData.reply || "")
-                                    textFormat: Text.PlainText
-                                    color: drawer.v.cSub
-                                    wrapMode: Text.WordWrap
-                                    font.pixelSize: drawer.v.px(12)
-                                }
-                            }
-                        }
-                    }
-
-                    // Checks: each one's result; Check output shows what it printed.
-                    QueueFold {
-                        id: checksCol
-                        objectName: "queueFoldChecks"
-                        visible: !!drawer.it.checks || !!drawer.explain
-                        qv: drawer.v
-                        title: qsTr("Checks") + (drawer.it.diff ? " · " + drawer.it.diff : "")
-                        summary: drawer.it.checks === "pass" && !drawer.v.checksUnclear(drawer.it) ? qsTr("passed")
-                               : drawer.it.checks === "fail" ? qsTr("failed") : ""
-                        open: drawer.isOpen("checks")
-                        onToggled: drawer.toggle("checks")
-                        QueueChecks {
-                            objectName: "queueDrawerChecks"
-                            width: parent.width
+                        QueueVerified {
+                            id: workerGroup
+                            by: "worker"
                             qv: drawer.v
-                            item: drawer.it
-                            explain: drawer.explain
-                            attempts: drawer.d.check_attempts || []
-                            actions: !drawer.readOnly
-                            checks: drawer.checks
-                            showOutput: drawer.showOutput
+                            verification: drawer.verification
+                            opened: drawer.opened
+                            onAsked: (what) => drawer.toggleVerified(what)
+                            onFileAsked: (name) => drawer.v.openEvidenceNamed(drawer.d, name)
+                            // Its evidence: pictures as thumbnails in a wrapping
+                            // row, other files as links; a tap opens one.
+                            Column {
+                                objectName: "queueEvidence"
+                                visible: drawer.isOpen("evidence") && drawer.evidenceImages.length + drawer.evidenceFiles.length > 0
+                                width: parent.width
+                                spacing: drawer.v.px(8)
+                                Flow {
+                                    visible: drawer.evidenceImages.length > 0
+                                    width: parent.width
+                                    spacing: drawer.v.px(8)
+                                    Repeater {
+                                        model: drawer.evidenceImages
+                                        delegate: Column {
+                                            id: thumb
+                                            required property var modelData
+                                            objectName: "queueEvidenceThumb:" + modelData.name
+                                            width: drawer.v.px(120)
+                                            spacing: drawer.v.px(4)
+                                            Rectangle {
+                                                width: parent.width
+                                                height: drawer.v.px(80)
+                                                radius: 6
+                                                color: drawer.v.cLine
+                                                border.width: 1
+                                                border.color: thumbHover.hovered ? drawer.v.cRunning : drawer.v.cLine
+                                                clip: true
+                                                Image {
+                                                    anchors.fill: parent
+                                                    anchors.margins: 1
+                                                    source: drawer.v.fileUrl(thumb.modelData.path)
+                                                    sourceSize.width: drawer.v.px(240)
+                                                    fillMode: Image.PreserveAspectCrop
+                                                    asynchronous: true
+                                                    cache: false
+                                                }
+                                            }
+                                            Text {
+                                                width: parent.width
+                                                text: thumb.modelData.name
+                                                color: drawer.v.cSub
+                                                elide: Text.ElideMiddle
+                                                font.pixelSize: drawer.v.px(11)
+                                            }
+                                            HoverHandler { id: thumbHover; cursorShape: Qt.PointingHandCursor }
+                                            TapHandler {
+                                                gesturePolicy: TapHandler.ReleaseWithinBounds
+                                                onPressedChanged: drawer.v.press(pressed)
+                                                onTapped: drawer.v.openEvidence(thumb.modelData)
+                                            }
+                                            ToolTip.visible: thumbHover.hovered
+                                            ToolTip.delay: 600
+                                            ToolTip.text: thumb.modelData.path
+                                        }
+                                    }
+                                }
+                                Repeater {
+                                    model: drawer.evidenceFiles
+                                    delegate: Item {
+                                        id: fileLink
+                                        required property var modelData
+                                        objectName: "queueEvidenceLink:" + modelData.name
+                                        width: parent.width
+                                        height: fileText.implicitHeight
+                                        Text {
+                                            id: fileText
+                                            width: parent.width
+                                            text: fileLink.modelData.name
+                                            color: linkHover.hovered ? drawer.v.cText : drawer.v.cRunning
+                                            elide: Text.ElideMiddle
+                                            font.family: drawer.v.mono
+                                            font.pixelSize: drawer.v.px(12)
+                                        }
+                                        HoverHandler { id: linkHover; cursorShape: Qt.PointingHandCursor }
+                                        TapHandler {
+                                            gesturePolicy: TapHandler.ReleaseWithinBounds
+                                            onPressedChanged: drawer.v.press(pressed)
+                                            onTapped: drawer.v.openEvidence(fileLink.modelData)
+                                        }
+                                    }
+                                }
+                            }
+                            Markdown {
+                                objectName: "queueReport"
+                                visible: drawer.isOpen("report")
+                                width: parent.width
+                                text: (drawer.d.report || "").trim()
+                            }
+                        }
+                        QueueVerified {
+                            by: "not_shown"
+                            qv: drawer.v
+                            verification: drawer.verification
                         }
                     }
                 }
@@ -1955,6 +2007,7 @@ Rectangle {
                         value: (drawer.d.refused_hosts || []).map(h => h.port === 443 ? h.host : h.host + ":" + h.port).join(", ")
                     }
                     Field { label: qsTr("Branch"); value: drawer.it.branch || qsTr("made at start") }
+                    Field { objectName: "queueDrawerDiff"; visible: !!drawer.it.diff; label: qsTr("Diff"); value: drawer.it.diff || "" }
                     Field { label: qsTr("Base"); value: drawer.baseText() }
                     Field { label: qsTr("After"); value: drawer.afterOf(); mono: false }
                     Field { objectName: "queueDrawerTiming"; visible: value.length > 0; label: qsTr("Runs"); value: drawer.it.timing || ""; mono: false }
@@ -1979,22 +2032,12 @@ Rectangle {
                     }
                     Field {
                         objectName: "queueDrawerUncommitted"
-                        visible: (drawer.it.uncommitted || []).length > 0 || !!drawer.it.commit_note
-                        label: qsTr("Leftover")
-                        value: (drawer.it.uncommitted || []).length > 0
-                               ? qsTr("uncommitted, so not on the branch: %1").arg(drawer.it.uncommitted.join(", "))
-                               : qsTr("Cortland %1").arg(drawer.it.commit_note)
-                        mono: false
-                    }
-                    // Deleted, skipped or thinned out tests in its change, or why
-                    // they couldn't be looked for (docs/queue.md, "Weakened tests").
-                    Field {
-                        objectName: "queueDrawerWeakened"
-                        visible: !!drawer.it.weakened_text
-                        label: qsTr("Tests"); value: drawer.it.weakened_text || ""; mono: false
+                        visible: !(drawer.it.uncommitted || []).length && !!drawer.it.commit_note
+                        label: qsTr("Leftover"); value: qsTr("Cortland %1").arg(drawer.it.commit_note || ""); mono: false
                     }
                     Field {
-                        visible: !!drawer.it.worktree_note
+                        // Uncommitted changes in it are among its exceptions.
+                        visible: !!drawer.it.worktree_note && !/uncommitted changes$/.test(drawer.it.worktree_note)
                         label: qsTr("Worktree"); value: drawer.it.worktree_note || ""; mono: false
                     }
                     Field {
@@ -2005,14 +2048,6 @@ Rectangle {
                                + (drawer.it.accepted_by === "agent" ? " · " + qsTr("by agent")
                                   : drawer.it.accepted_by === "lead" ? " · " + qsTr("by the lead")
                                   : drawer.it.accepted_by === "you" ? " · " + qsTr("by you") : "")
-                        mono: false
-                    }
-                    // A fix's commits you accepted with Update PR (docs/queue.md, "Fix with an agent").
-                    Field {
-                        objectName: "queueDrawerNotReviewed"
-                        visible: !!drawer.it.reviewed_commit
-                        label: qsTr("Not reviewed")
-                        value: qsTr("commits after %1, from a fix you accepted").arg(String(drawer.it.reviewed_commit || "").slice(0, 7))
                         mono: false
                     }
                     Field {
@@ -2110,7 +2145,7 @@ Rectangle {
                         shown: drawer.checks.some(c => (c.output_tail || "").length > 0)
                         onClicked: {
                             drawer.showOutput = !drawer.showOutput
-                            if (drawer.showOutput) drawer.scrollToChecks()
+                            if (drawer.showOutput) drawer.scrollToVerified("checks")
                         } }
                     QueueButton { objectName: "queueDrawerOpen"; qv: drawer.v; text: qsTr("Open")
                         shown: drawer.v.hasWorkers(drawer.it)
