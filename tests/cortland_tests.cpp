@@ -7647,6 +7647,202 @@ private slots:
         view.closeSession();
     }
 
+    // Replacing in the editor's find bar, by hand in Main.qml's window.
+    void replaceInTheEditorsFindBar() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        QByteArray text;
+        for (int i = 0; i < 200; ++i) text += "line " + QByteArray::number(i) + (i % 20 == 0 ? " Foo" : "") + "\n";
+        text += "foo foo\n";
+        rig.edit(0, "a.md");
+        EditorDocument* d = rig.doc(0, "a.md");
+        const auto load = [&] {
+            rig.put("a.md", text);
+            QVERIFY(d->reload());
+            QTRY_COMPARE(d->text(), QString::fromUtf8(text));
+        };
+        load();
+        auto* pane = rig.eval("grids.itemAt(0).views['a.md']").value<QQuickItem*>();
+        QVERIFY(pane);
+        const auto in = [&](const QString& js) {
+            QQmlExpression e(qmlContext(pane->findChild<QObject*>("editorFindBar")), pane, js);
+            const QVariant v = e.evaluate();
+            if (e.hasError()) qWarning() << js << e.error().toString();
+            return v;
+        };
+        const auto focused = [&](const char* name) {
+            QQuickItem* item = rig.find(name);
+            return item && item->hasActiveFocus();
+        };
+        const auto status = [&] {
+            QQuickItem* label = rig.find("findCount");
+            return label ? label->property("text").toString() : QString();
+        };
+        const auto clear = [&] {
+            QTest::keyClick(rig.window, Qt::Key_A, Qt::ControlModifier);
+            rig.key(Qt::Key_Backspace);
+        };
+        const auto press = [&](const char* name) {
+            QTest::qWait(50);
+            QQuickItem* b = rig.find(name);
+            QVERIFY2(b, name);
+            rig.click(b);
+        };
+        // Every control inside the bar, and the bar inside the pane.
+        const auto fits = [&] {
+            QTest::qWait(50);
+            QQuickItem* bar = rig.find("editorFindBar");
+            const QRectF all = bar->mapRectToItem(pane, QRectF(0, 0, bar->width(), bar->height()));
+            if (!QRectF(0, 0, pane->width(), pane->height()).contains(all)) return false;
+            QList<QRectF> seen;
+            for (const char* name : {"findField", "replaceToggle", "findClose", "replaceField", "replaceButton", "replaceAllButton"}) {
+                QQuickItem* item = rig.find(name);
+                if (!item) return false;
+                const QRectF r = item->mapRectToItem(bar, QRectF(0, 0, item->width(), item->height()));
+                if (r.width() < 20 || !QRectF(0, 0, bar->width(), bar->height()).contains(r)) return false;
+                for (const QRectF& s : seen)
+                    if (s.intersects(r)) return false;
+                seen << r;
+            }
+            return true;
+        };
+
+        in("pane.setReadMode(false)");
+        QTRY_VERIFY(in("edit.activeFocus").toBool());
+
+        // Opens hidden; shown, it has the cursor; Tab goes between the fields.
+        in("pane.openFind()");
+        QTRY_VERIFY(focused("findField"));
+        QVERIFY(rig.find("replaceToggle") && !rig.find("replaceField"));
+        clear();
+        rig.EndSessionsRig::type("foo");
+        QCOMPARE(status(), QString("12 matches"));
+        rig.shot("find-bar-row-hidden");
+        press("replaceToggle");
+        QTRY_VERIFY(focused("replaceField"));
+        QCOMPARE(rig.find("replaceField")->width(), rig.find("findField")->width());
+        QCOMPARE(in("replaceToggle.tip").toString(), QString("Hide replace"));
+        rig.key(Qt::Key_Tab);
+        QVERIFY(focused("findField"));
+        rig.key(Qt::Key_Tab);
+        QVERIFY(focused("replaceField"));
+        QTest::keyClick(rig.window, Qt::Key_Backtab, Qt::ShiftModifier);
+        QVERIFY(focused("findField"));
+        QTest::keyClick(rig.window, Qt::Key_Backtab, Qt::ShiftModifier);
+        QVERIFY(focused("replaceField"));
+        rig.EndSessionsRig::type("quux");
+        rig.shot("find-bar-row-shown");
+
+        // Enter: first only the next match, then that one replaced.
+        in("edit.cursorPosition = 0");
+        rig.key(Qt::Key_Return);
+        QCOMPARE(in("edit.selectedText").toString(), QString("Foo"));
+        QVERIFY(!d->modified());
+        rig.key(Qt::Key_Return);
+        QVERIFY(d->text().startsWith("line 0 quux\n"));
+        QCOMPARE(d->countOf("foo"), 11);
+        QCOMPARE(status(), QString("11 matches"));
+        QCOMPARE(in("edit.selectionStart").toInt(), int(d->text().indexOf("Foo")));
+
+        // The button too: a click on it doesn't reach the text behind.
+        const int second = in("edit.selectionStart").toInt();
+        press("replaceButton");
+        QCOMPARE(d->countOf("foo"), 10);
+        QCOMPARE(d->text().mid(second, 4), QString("quux"));
+        QCOMPARE(in("edit.selectedText").toString(), QString("Foo"));
+        QVERIFY(focused("replaceField"));
+
+        // Replace all: the count, the view where it was with the caret far
+        // off, and one undo from the field the cursor is still in.
+        load();
+        QTRY_COMPARE(status(), QString("12 matches"));
+        in("edit.cursorPosition = 0");
+        in("flick.contentY = 1000");
+        press("replaceAllButton");
+        QCOMPARE(status(), QString("Replaced 12"));
+        QCOMPARE(d->countOf("foo"), 0);
+        QCOMPARE(d->countOf("quux"), 12);
+        QTest::qWait(200);
+        QCOMPARE(in("flick.contentY").toDouble(), 1000.0);
+        QCOMPARE(status(), QString("Replaced 12"));
+        QVERIFY(!rig.find("replaceAllButton")->isEnabled());
+        QVERIFY(!rig.find("replaceButton")->isEnabled());
+        rig.shot("find-bar-replaced-12");
+        QTest::keyClick(rig.window, Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(d->text(), QString::fromUtf8(text));
+        QVERIFY(!d->modified());
+        QCOMPARE(status(), QString("12 matches"));
+        QCOMPARE(rig.find("replaceField")->property("text").toString(), QString("quux"));
+        // Until a field changes.
+        press("replaceAllButton");
+        QCOMPARE(status(), QString("Replaced 12"));
+        rig.EndSessionsRig::type("x");
+        QCOMPARE(status(), QString("No matches"));
+        // Undone in the editor, the count and the buttons follow.
+        in("edit.undo()");
+        QTRY_COMPARE(status(), QString("12 matches"));
+        QVERIFY(rig.find("replaceAllButton")->isEnabled());
+        // An empty search: both off, and Enter does nothing.
+        rig.key(Qt::Key_Tab);
+        clear();
+        QVERIFY(!rig.find("replaceAllButton")->isEnabled());
+        rig.key(Qt::Key_Tab);
+        rig.key(Qt::Key_Return);
+        QCOMPARE(d->text(), QString::fromUtf8(text));
+
+        // Narrow: a tab's thinnest pane, and some between.
+        rig.key(Qt::Key_Tab);
+        rig.EndSessionsRig::type("foo");
+        const qreal width = pane->width();
+        for (const int w : {120, 200, 300, 358, 400, 700}) {
+            pane->setWidth(w);
+            QVERIFY2(fits(), qPrintable(QString::number(w)));
+            if (w == 200 || w == 400) rig.shot(QString("find-bar-narrow-%1").arg(w));
+        }
+        pane->setWidth(width);
+
+        // Esc closes the bar from either field, and it opens hidden again.
+        rig.key(Qt::Key_Tab);
+        QVERIFY(focused("replaceField"));
+        rig.key(Qt::Key_Escape);
+        QVERIFY(!rig.find("editorFindBar"));
+        in("pane.openFind()");
+        QVERIFY(rig.find("editorFindBar") && !rig.find("replaceField"));
+        press("replaceToggle");
+        QTRY_VERIFY(focused("replaceField"));
+        press("replaceToggle");
+        QVERIFY(!rig.find("replaceField"));
+        QVERIFY(focused("findField"));
+        press("replaceToggle");
+        rig.key(Qt::Key_Tab);
+        rig.key(Qt::Key_Escape);
+        QVERIFY(!rig.find("editorFindBar"));
+
+        // Not in read mode.
+        in("pane.openFind()");
+        press("replaceToggle");
+        QVERIFY(rig.find("replaceField"));
+        in("pane.setReadMode(true)");
+        QVERIFY(!rig.find("replaceField") && !rig.find("replaceToggle"));
+        in("pane.setReadMode(false)");
+        QVERIFY(rig.find("replaceToggle") && !rig.find("replaceField"));
+
+        // Nor once the file can't be written, though the row was showing.
+        if (::geteuid() == 0) return;
+        QTest::qWait(50);
+        press("replaceToggle");
+        QTRY_VERIFY(focused("replaceField"));
+        QVERIFY(QFile::setPermissions(rig.path("a.md"), QFile::ReadOwner));
+        QVERIFY(d->reload());
+        QVERIFY(d->readOnly());
+        QVERIFY(!rig.find("replaceField") && !rig.find("replaceToggle"));
+        QVERIFY(focused("findField"));
+        const QString before = d->text();
+        in("findBar.replaceAll()");
+        in("findBar.replaceOne()");
+        QCOMPARE(d->text(), before);
+    }
+
     // The tab's ● for unsaved edits, and its tooltip's last command.
     void aTabShowsUnsavedEditsAndItsLastCommand() {
         UnsavedRig rig;

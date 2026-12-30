@@ -754,6 +754,139 @@ private slots:
         QVERIFY(!doc.modified());
     }
 
+    void replaceOneThenNext() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/a.txt";
+        writeFile(path, "foo bar FOO baz Foo\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        const auto span = [](int start, int end) { return QVariantMap{{"start", start}, {"end", end}}; };
+
+        // No selection, or one that isn't a match: the next match, nothing changed.
+        QCOMPARE(doc.replaceMatch("foo", "x", 0, 0), span(0, 3));
+        QCOMPARE(doc.replaceMatch("foo", "x", 4, 7), span(8, 11));
+        QCOMPARE(doc.replaceMatch("foo", "x", 7, 11), span(8, 11));
+        QCOMPARE(doc.text(), QString("foo bar FOO baz Foo\n"));
+        QVERIFY(!doc.modified());
+
+        // A match, of any case: replaced, and the next one is to select.
+        QCOMPARE(doc.replaceMatch("foo", "quux", 8, 11), span(17, 20));
+        QCOMPARE(doc.text(), QString("foo bar quux baz Foo\n"));
+        QVERIFY(doc.modified());
+        // The last one wraps to the first.
+        QCOMPARE(doc.replaceMatch("foo", "", 17, 20), span(0, 3));
+        QCOMPARE(doc.text(), QString("foo bar quux baz \n"));
+        // None left.
+        QVERIFY(doc.replaceMatch("foo", "x", 0, 3).isEmpty());
+        QCOMPARE(doc.text(), QString("x bar quux baz \n"));
+        QVERIFY(doc.replaceMatch("", "y", 0, 0).isEmpty());
+        QCOMPARE(doc.text(), QString("x bar quux baz \n"));
+    }
+
+    // What's counted, stepped through and replaced are the same matches.
+    void matchesDontOverlap() {
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        textDocumentOf(edit.get())->textDocument()->setPlainText("aaaaa");
+        QCOMPARE(doc.countOf("AA"), 2);
+        QCOMPARE(doc.countOf(""), 0);
+        QCOMPARE(doc.find("aa", 1, false).value("start").toInt(), 2);
+        QCOMPARE(doc.find("aa", 3, false).value("start").toInt(), 0);
+        QCOMPARE(doc.find("aa", 2, true).value("start").toInt(), 0);
+        QCOMPARE(doc.find("aa", 0, true).value("start").toInt(), 2);
+        // Selected, but not one of them.
+        QCOMPARE(doc.replaceMatch("aa", "b", 1, 3).value("start").toInt(), 2);
+        QCOMPARE(doc.text(), QString("aaaaa"));
+        QCOMPARE(doc.replaceAllMatches("aa", "b"), 2);
+        QCOMPARE(doc.text(), QString("bba"));
+    }
+
+    void replaceAllIsOneUndo() {
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/a.py";
+        const QString before = "foo = 1\nprint(Foo, foo)\n# FOO\n";
+        writeFile(path, before.toUtf8());
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        QTextDocument* text = textDocumentOf(edit.get())->textDocument();
+        QTextCursor other(text);  // as another view of it would hold
+        other.setPosition(int(before.indexOf("print")));
+        QCOMPARE(doc.replaceAllMatches("foo", "value"), 4);
+        QCOMPARE(doc.text(), QString("value = 1\nprint(value, value)\n# value\n"));
+        QCOMPARE(other.position(), int(doc.text().indexOf("print")));
+        QVERIFY(doc.modified());
+        text->undo();
+        QCOMPARE(doc.text(), before);
+        QVERIFY(!doc.modified());
+        QVERIFY(!text->isUndoAvailable());
+        text->redo();
+        QCOMPARE(doc.text(), QString("value = 1\nprint(value, value)\n# value\n"));
+        // Nothing to replace leaves nothing to undo.
+        text->undo();
+        QCOMPARE(doc.replaceAllMatches("missing", "x"), 0);
+        QCOMPARE(doc.replaceAllMatches("", "x"), 0);
+        QVERIFY(!text->isUndoAvailable());
+    }
+
+    void replaceAllDoesntSearchItsOwnText() {
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QTextDocument* text = textDocumentOf(edit.get())->textDocument();
+        text->setPlainText("a-A\naa");
+        QCOMPARE(doc.replaceAllMatches("a", "aa"), 4);
+        QCOMPARE(doc.text(), QString("aa-aa\naaaa"));
+        // Empty deletes, and what that brings together isn't a match to delete too.
+        text->setPlainText("x aabb y ab");
+        QCOMPARE(doc.replaceAllMatches("ab", ""), 2);
+        QCOMPARE(doc.text(), QString("x ab y "));
+        // Not a pattern, on either side.
+        text->setPlainText("one . one");
+        QCOMPARE(doc.replaceAllMatches("one", "$1\\n\\1&"), 2);
+        QCOMPARE(doc.text(), QString("$1\\n\\1& . $1\\n\\1&"));
+        QCOMPARE(doc.replaceAllMatches(".", "!"), 1);
+        QCOMPARE(text->blockCount(), 1);
+    }
+
+    // A minified file: a line with this many matches is done in one edit.
+    void replaceAllInALineWithVeryMany() {
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QTextDocument* text = textDocumentOf(edit.get())->textDocument();
+        const QString before = "a foo\n<" + QString("Foo,b;").repeated(20000) + ">\nfoo z";
+        text->setPlainText(before);
+        QCOMPARE(doc.replaceAllMatches("foo", "quux"), 20002);
+        QCOMPARE(doc.text(), "a quux\n<" + QString("quux,b;").repeated(20000) + ">\nquux z");
+        text->undo();
+        QCOMPARE(doc.text(), before);
+        QVERIFY(!text->isUndoAvailable());
+    }
+
+    void replaceNeedsAWritableFile() {
+        if (::geteuid() == 0) QSKIP("root can write any file");
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/a.txt";
+        writeFile(path, "foo foo\n");
+        QVERIFY(QFile::setPermissions(path, QFile::ReadOwner));
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        QVERIFY(doc.readOnly());
+        QCOMPARE(doc.countOf("foo"), 2);
+        QVERIFY(doc.replaceMatch("foo", "x", 0, 3).isEmpty());
+        QCOMPARE(doc.replaceAllMatches("foo", "x"), 0);
+        QCOMPARE(doc.text(), QString("foo foo\n"));
+        QVERIFY(!doc.modified());
+        QVERIFY(!textDocumentOf(edit.get())->textDocument()->isUndoAvailable());
+    }
+
     void selectionPromptAndDelivery() {
         QTemporaryDir dir;
         const QString path = dir.path() + "/a.txt";
