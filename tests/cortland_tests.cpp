@@ -36,6 +36,7 @@
 #include <QRandomGenerator>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <atomic>
@@ -68,6 +69,8 @@
 #include "sessionrecall.h"
 #include "sessionrecallmodel.h"
 #include "terminalview.h"
+#include "pathutil.h"
+#include "windowstate.h"
 #include "serverbanner.h"
 #include "remotetransport.h"
 #include "sandbox.h"
@@ -498,6 +501,7 @@ struct MainWindowRig {
     std::unique_ptr<Config> config;
     SessionStore session{dir.path() + "/session.json"};
     PaneLayout layout;
+    std::unique_ptr<WindowState> windowState;
     Automation automation;
     IpcServer server{dir.path() + "/cortland.sock"};
     FakeDaemonControl daemon;
@@ -514,7 +518,10 @@ struct MainWindowRig {
 
     // realEditor: src/EditorPane.qml in editor panes, not a stand-in.
     // recall: src/SessionsPanel.qml with this model, not a stand-in.
-    explicit MainWindowRig(bool realEditor = false, SessionRecallModel* recall = nullptr) {
+    // windowFile: window.json, to share with another window.
+    explicit MainWindowRig(bool realEditor = false, SessionRecallModel* recall = nullptr,
+                           const QString& windowFile = {}) {
+        windowState = std::make_unique<WindowState>(windowFile.isEmpty() ? dir.filePath("window.json") : windowFile);
         static const bool registered = [] {
             qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
             qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
@@ -607,6 +614,7 @@ struct MainWindowRig {
         ctx->setContextProperty("config", config.get());
         ctx->setContextProperty("paneLayout", &layout);
         ctx->setContextProperty("session", &session);
+        ctx->setContextProperty("windowState", windowState.get());
         ctx->setContextProperty("automation", &automation);
         ctx->setContextProperty("daemonControl", &daemon);
         ctx->setContextProperty("desktop", &desktop);
@@ -674,6 +682,50 @@ struct MainWindowRig {
         return view->isVisible() && QTest::qWaitFor([&] { return view->visibleText().contains(word); }, 15000);
     }
 };
+
+// How often a file was renamed into `folder` as `name`, as each whole write
+// of a state file does.
+struct WriteCounter {
+    int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    QByteArray name;
+    WriteCounter(const QString& folder, const char* file) : name(file) {
+        ::inotify_add_watch(fd, QFile::encodeName(folder).constData(), IN_MOVED_TO);
+    }
+    ~WriteCounter() { ::close(fd); }
+    int take() {
+        int n = 0;
+        alignas(inotify_event) char buf[4096];
+        for (ssize_t len; (len = ::read(fd, buf, sizeof buf)) > 0;)
+            for (char* at = buf; at < buf + len;) {
+                const auto* e = reinterpret_cast<const inotify_event*>(at);
+                if (e->len && name == e->name) ++n;
+                at += sizeof(inotify_event) + e->len;
+            }
+        return n;
+    }
+};
+
+// Drags the sidebar's right edge `by` pixels in several moves, calling
+// `held` before the button is let go.
+static void dragSidebar(MainWindowRig& w, int by, const std::function<void()>& held = {}) {
+    QQuickItem* edge = w.find("sidebarResize");
+    QVERIFY(edge);
+    const QPoint from = edge->mapToScene(QPointF(edge->width() / 2, edge->height() / 2)).toPoint();
+    QTest::mousePress(w.window, Qt::LeftButton, {}, from);
+    for (int i = 1; i <= 8; ++i) QTest::mouseMove(w.window, from + QPoint(by * i / 8, 0), 10);
+    if (held) held();
+    QTest::mouseRelease(w.window, Qt::LeftButton, {}, from + QPoint(by, 0), 10);
+}
+
+static bool writeFile(const QString& path, const QByteArray& text) {
+    QFile f(path);
+    return f.open(QIODevice::WriteOnly) && f.write(text) == text.size();
+}
+
+static QByteArray readAll(const QString& path) {
+    QFile f(path);
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+}
 
 // A cortlandd of the test's own, which the panes' sessions run in.
 struct PrivateDaemon {
@@ -20359,6 +20411,125 @@ private slots:
         w.eval("win.openQueue('/tmp/one')");
         QTRY_COMPARE(w.tabs(), tabs + 2);
         QCOMPARE(w.eval("win.currentGrid.activeView.view.directory").toString(), QString("/tmp/one"));
+    }
+
+    // A dragged sidebar width is written once, as the drag ends, and the next
+    // window opens with it. Windows already open stay as they are.
+    void sidebarWidthIsRemembered() {
+        QTemporaryDir state;
+        const QString file = state.filePath("window.json");
+        QVERIFY(writeFile(file, "{\"later\": [1, 2]}"));
+        MainWindowRig open(false, nullptr, file);
+        MainWindowRig w(false, nullptr, file);
+        QVERIFY(open.window && w.window);
+        QVERIFY(QTest::qWaitForWindowExposed(w.window));
+        w.eval("win.sidebarVisible = true");
+        QTRY_VERIFY(w.find("sidebarResize"));
+        QQuickItem* sidebar = w.find("sidebarResize")->parentItem();
+        QTRY_COMPARE(sidebar->width(), 240.0);
+        WriteCounter writes(state.path(), "window.json");
+
+        int heldWrites = -1;
+        dragSidebar(w, 80, [&] { heldWrites = writes.take(); });
+        QCOMPARE(heldWrites, 0);
+        QCOMPARE(writes.take(), 1);
+        const int width = w.eval("win.sidebarShownWidth").toInt();
+        QVERIFY2(width > 290 && width <= 320, qPrintable(QString::number(width)));
+        QTRY_COMPARE(sidebar->width(), double(width));
+        const QJsonObject saved = QJsonDocument::fromJson(readAll(file)).object();
+        QCOMPARE(saved.value("sidebar_width").toInt(), width);
+        QCOMPARE(saved.value("later").toArray(), QJsonArray({1, 2}));
+
+        QCOMPARE(open.eval("win.sidebarWidth").toInt(), 240);
+        MainWindowRig next(false, nullptr, file);
+        QVERIFY(next.window);
+        QCOMPARE(next.eval("win.sidebarWidth").toInt(), width);
+        // Only the width is kept.
+        QVERIFY(!next.eval("win.sidebarVisible").toBool());
+    }
+
+    // A window too narrow for the saved width shows what fits, and neither
+    // opening it nor dragging against its limit changes what's saved.
+    void narrowWindowKeepsTheSavedSidebarWidth() {
+        QTemporaryDir state;
+        const QString file = state.filePath("window.json");
+        const QByteArray saved = "{\"sidebar_width\": 500}";
+        QVERIFY(writeFile(file, saved));
+        MainWindowRig w(false, nullptr, file);
+        QVERIFY(w.window);
+        w.window->resize(600, 500);
+        QVERIFY(QTest::qWaitForWindowExposed(w.window));
+        w.eval("win.sidebarVisible = true");
+        QTRY_VERIFY(w.find("sidebarResize"));
+        QQuickItem* sidebar = w.find("sidebarResize")->parentItem();
+        const double max = w.eval("win.sidebarMaxWidth").toDouble();
+        QVERIFY(max < 500);
+        QTRY_COMPARE(sidebar->width(), max);
+
+        WriteCounter writes(state.path(), "window.json");
+        dragSidebar(w, 60);
+        QCOMPARE(writes.take(), 0);
+        QCOMPARE(readAll(file), saved);
+        QCOMPARE(sidebar->width(), max);
+        w.window->resize(1100, 500);
+        QTRY_COMPARE(sidebar->width(), 500.0);
+
+        // Narrowed again, a drag inwards is a new choice.
+        w.window->resize(600, 500);
+        QTRY_COMPARE(sidebar->width(), max);
+        dragSidebar(w, -60);
+        QCOMPARE(writes.take(), 1);
+        const int width = w.eval("win.sidebarShownWidth").toInt();
+        QVERIFY(width < max);
+        QCOMPARE(QJsonDocument::fromJson(readAll(file)).object().value("sidebar_width").toInt(), width);
+    }
+
+    void badWindowStateGivesTheDefaultOrALimit_data() {
+        QTest::addColumn<QByteArray>("text");
+        QTest::addColumn<int>("width");
+        QTest::newRow("empty") << QByteArray("") << 240;
+        QTest::newRow("not json") << QByteArray("wide please") << 240;
+        QTest::newRow("cut off") << QByteArray("{\"sidebar_width\": 3") << 240;
+        QTest::newRow("not an object") << QByteArray("[320]") << 240;
+        QTest::newRow("no width") << QByteArray("{}") << 240;
+        QTest::newRow("text") << QByteArray("{\"sidebar_width\": \"320\"}") << 240;
+        QTest::newRow("null") << QByteArray("{\"sidebar_width\": null}") << 240;
+        QTest::newRow("past a number") << QByteArray("{\"sidebar_width\": 1e999}") << 240;
+        QTest::newRow("zero") << QByteArray("{\"sidebar_width\": 0}") << 180;
+        QTest::newRow("negative") << QByteArray("{\"sidebar_width\": -320}") << 180;
+        QTest::newRow("huge") << QByteArray("{\"sidebar_width\": 1e300}") << 600;
+        QTest::newRow("fine") << QByteArray("{\"sidebar_width\": 320}") << 320;
+    }
+    void badWindowStateGivesTheDefaultOrALimit() {
+        QFETCH(QByteArray, text);
+        QFETCH(int, width);
+        QTemporaryDir state;
+        const QString file = state.filePath("window.json");
+        QVERIFY(writeFile(file, text));
+        QCOMPARE(WindowState(file).sidebarWidth(), width);
+        QCOMPARE(readAll(file), text);
+    }
+
+    // No file, or one that can't be read, gives the default; an unreadable
+    // one is left alone. By default the file is in the state folder.
+    void missingOrUnreadableWindowState() {
+        QCOMPARE(WindowState().path(), pathutil::stateDir() + "/window.json");
+        QTemporaryDir state;
+        const QString file = state.filePath("sub/window.json");
+        QCOMPARE(WindowState(file).sidebarWidth(), 240);
+        QVERIFY(WindowState(file).saveSidebarWidth(300));
+        QCOMPARE(WindowState(file).sidebarWidth(), 300);
+
+        QVERIFY(QDir().mkpath(state.filePath("folder.json")));
+        QCOMPARE(WindowState(state.filePath("folder.json")).sidebarWidth(), 240);
+        QVERIFY(!WindowState(state.filePath("folder.json")).saveSidebarWidth(300));
+
+        QVERIFY(QFile::setPermissions(file, {}));
+        if (::geteuid() == 0) QSKIP("root reads every file");
+        QCOMPARE(WindowState(file).sidebarWidth(), 240);
+        QVERIFY(!WindowState(file).saveSidebarWidth(400));
+        QVERIFY(QFile::setPermissions(file, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+        QCOMPARE(WindowState(file).sidebarWidth(), 300);
     }
 
     // The window's wiring, as Main.qml has it: the rail's Queue badge shows

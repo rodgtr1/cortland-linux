@@ -35,8 +35,11 @@ ApplicationWindow {
     property int reopenedSessionCount: 0
     property bool sidebarVisible: false
     property string sidebarPanel: "agents"
-    property real sidebarWidth: 240
+    // The width chosen by a drag, here or in an earlier window: read as this
+    // window opens (windowstate.h). Too narrow a window shows less of it.
+    property real sidebarWidth: windowState.sidebarWidth()
     readonly property real sidebarMaxWidth: Math.max(180, Math.min(600, width - rail.width - 240))
+    readonly property real sidebarShownWidth: Math.min(sidebarWidth, sidebarMaxWidth)
 
     // The rail and Ctrl+Shift+<panel>: a new panel opens; the panel already
     // showing toggles the sidebar.
@@ -879,7 +882,7 @@ ApplicationWindow {
             Layout.maximumHeight: 36
             spacing: 0
             Rectangle {
-                Layout.preferredWidth: rail.width + (win.sidebarVisible ? win.sidebarWidth : 0)
+                Layout.preferredWidth: rail.width + (win.sidebarVisible ? win.sidebarShownWidth : 0)
                 Layout.fillHeight: true
                 color: appTheme.mantle
             }
@@ -1094,7 +1097,7 @@ ApplicationWindow {
             Sidebar {
                 id: sidebar
                 visible: win.sidebarVisible
-                Layout.preferredWidth: win.sidebarWidth
+                Layout.preferredWidth: win.sidebarShownWidth
                 Layout.fillHeight: true
                 panel: win.sidebarPanel
                 paneId: win.currentGrid ? win.currentGrid.activePane : ""
@@ -1111,6 +1114,7 @@ ApplicationWindow {
 
                 // Drag the sidebar's right edge to resize it.
                 Item {
+                    objectName: "sidebarResize"
                     anchors.right: parent.right
                     anchors.rightMargin: -4
                     width: 8
@@ -1122,7 +1126,19 @@ ApplicationWindow {
                         target: null
                         yAxis.enabled: false
                         property real startWidth: 0
-                        onActiveChanged: if (active) startWidth = win.sidebarWidth
+                        property real startChosen: 0
+                        onActiveChanged: {
+                            if (active) {
+                                startChosen = win.sidebarWidth
+                                startWidth = win.sidebarShownWidth
+                            } else if (win.sidebarShownWidth !== startWidth) {
+                                windowState.saveSidebarWidth(win.sidebarWidth)
+                            } else {
+                                // Nothing moved, as when a narrow window is
+                                // dragged wider: the chosen width stands.
+                                win.sidebarWidth = startChosen
+                            }
+                        }
                         onTranslationChanged: if (active)
                             win.sidebarWidth = Math.max(180, Math.min(win.sidebarMaxWidth, startWidth + translation.x))
                     }
