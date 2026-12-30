@@ -17,6 +17,8 @@
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QElapsedTimer>
+#include <QImage>
+#include <QPainter>
 #include <QQmlContext>
 #include <QQmlPropertyMap>
 #include <QQuickItem>
@@ -117,6 +119,11 @@ private:
         for (auto i = more.begin(); i != more.end(); ++i) o[i.key()] = i.value();
         // As cortlandd says it: the list's without what it would have to read.
         if (id != older) o["verification"] = queue::verification(o, lastChecks.value(id), "suggest", whole);
+        if (id != older) {
+            const QJsonArray files = o["evidence"].toArray();
+            const int pictures = int(std::count_if(files.begin(), files.end(), [](const QJsonValue& f) { return f.toObject()["kind"] == "image"; }));
+            if (const QJsonObject ask = queue::reviewAsk(o, o["reviews"].toArray(), pictures); !ask.isEmpty()) o["ask"] = ask;
+        }
         if (!whole)
             for (const char* k : {"report", "reviews", "evidence", "checks_results", "check_attempts", "spec"}) o.remove(QLatin1String(k));
         return o;
@@ -470,6 +477,82 @@ QJsonObject stack(const std::function<void(QList<queue::Item>&)>& change = {}) {
 }
 }  // namespace Verified
 
+// A review that's yours to decide, as cortlandd keeps it.
+namespace Asks {
+// Its reviewer gave `given`; `why` it was held, if it was; `own`: its words.
+QJsonObject held(const char* given, const char* why, const QString& own = Verified::kSignoff) {
+    const QString text = !*why && *given ? own
+                                         : "It weakens tests, so its verdict (approved) isn't acted on.\n\n" + own +
+                                               "\n\nWeakened tests: 19 fewer assertions in queue_tests.cpp";
+    QJsonObject entry{{"round", 1}, {"verdict", "needs_you"}, {"label", "needs you"}, {"text", text}, {"by", "reviewer"},
+                      {"action", "for_you"}, {"review_model", Verified::kModel}};
+    QJsonObject o{{"verdict", "needs_you"}, {"verdict_label", "needs you"}, {"verdict_text", queue::shortReason(text, 2000)}};
+    if (*given) o["verdict_given"] = given;
+    if (*why) {
+        o["verdict_held"] = why;
+        o["weakened_text"] = "Weakened tests: 19 fewer assertions in queue_tests.cpp";
+        entry["said"] = own;
+    }
+    o["reviews"] = QJsonArray{entry};
+    return o;
+}
+// The item, `more` over it, with `pictures` pictures in `dir` and a file. It
+// has waited 12 minutes for you, of two hours in all.
+QJsonObject item(const QString& dir, const QJsonObject& more, int pictures) {
+    QJsonObject o = Verified::item();
+    if (more.contains("verdict") && !more.contains("reviews")) o["reviews"] = QJsonArray{};
+    for (auto i = more.begin(); i != more.end(); ++i) o[i.key()] = i.value();
+    QJsonArray evidence;
+    for (int i = 1; i <= pictures; ++i) {
+        const QString name = QString("shot-%1.png").arg(i), path = dir + "/" + name;
+        QImage image(480, 320, QImage::Format_RGB32);
+        image.fill(QColor::fromHsv(i * 70 % 360, 90, 190));
+        QPainter paint(&image);
+        paint.fillRect(40, 40, 400, 60, QColor(250, 250, 250));
+        paint.fillRect(40, 130, 90 * i, 150, QColor(40, 50, 70));
+        paint.end();
+        image.save(path);
+        evidence << QJsonObject{{"name", name}, {"path", path}, {"kind", "image"}};
+    }
+    evidence << QJsonObject{{"name", "notes.txt"}, {"path", dir + "/notes.txt"}, {"kind", "file"}};
+    o["evidence"] = evidence;
+    const auto ago = [](int minutes) { return QDateTime::currentDateTimeUtc().addSecs(-60 * minutes - 10).toString(Qt::ISODate); };
+    o["step"] = QJsonObject{{"text", "Waiting for you to decide"}, {"round", 1}, {"since", ago(12)}, {"began", ago(120)}};
+    return o;
+}
+// Its review's whole text.
+QString text(const QJsonObject& item) {
+    const QJsonArray reviews = item["reviews"].toArray();
+    return reviews.isEmpty() ? QString() : reviews.first().toObject()["text"].toString();
+}
+// The visible texts in `in` that are cut short with no link beside them to
+// open the rest, by name.
+QStringList cutShort(QQuickItem* in) {
+    if (!in) return {"(not there)"};
+    if (!in->isVisible()) return {};
+    QStringList out;
+    if (in->inherits("QQuickText") && in->property("truncated").toBool()) {
+        bool linked = false;
+        for (QQuickItem* c : in->parentItem()->childItems())
+            linked |= c->isVisible() && c->objectName().endsWith("More");
+        if (!linked) out << in->objectName() + ": " + in->property("text").toString();
+    }
+    for (QQuickItem* c : in->childItems()) out << cutShort(c);
+    return out;
+}
+bool says(QQuickItem* in, const QString& word) {
+    if (!in->isVisible()) return false;
+    if (in->inherits("QQuickText") && in->property("text").toString().contains(word)) return true;
+    const QList<QQuickItem*> children = in->childItems();
+    return std::any_of(children.cbegin(), children.cend(), [&](QQuickItem* c) { return says(c, word); });
+}
+int count(QQuickItem* in, const QString& name) {
+    int n = in->objectName() == name && in->isVisible();
+    for (QQuickItem* c : in->childItems()) n += count(c, name);
+    return n;
+}
+}  // namespace Asks
+
 // cortlandd with several repositories: each request answered from the one its
 // `cwd` names, and every action recorded whole.
 class ManyRepos : public QObject {
@@ -678,6 +761,7 @@ private:
 // rail badge, or as the full-width page. `web` is the focused pane's repository.
 struct Everywhere {
     static inline QtMessageHandler s_previous = nullptr;
+    static inline int s_live = 0;  // two at once: the handler goes in once, or it would call itself
     QTemporaryDir dir, themeDir;
     ManyRepos daemon{dir.path()};
     Theme theme{themeDir.path()};
@@ -694,7 +778,7 @@ struct Everywhere {
 
     Everywhere() {
         // The sidebar's other panels have nothing to show here.
-        s_previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+        if (s_live++ == 0) s_previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
             static const QRegularExpression others("^qrc:/(?!Queue)|^qrc:/QueueLeadLine");
             if (!others.match(msg).hasMatch()) s_previous(t, ctx, msg);
         });
@@ -708,7 +792,7 @@ struct Everywhere {
         window.reset();
         QDesktopServices::unsetUrlHandler("https");
         QueueModel::setSocketPath({});
-        qInstallMessageHandler(s_previous);
+        if (--s_live == 0) qInstallMessageHandler(s_previous);
     }
     void threeRepos() {
         using M = ManyRepos;
@@ -1256,6 +1340,213 @@ private slots:
             }
     }
 
+    // What you're asked of a review that's yours, on its card and in the
+    // drawer, wide and in a narrow sidebar.
+    void aReviewAsksYou_data() {
+        QTest::addColumn<int>("width");
+        QTest::addColumn<QJsonObject>("more");
+        QTest::addColumn<int>("pictures");
+        QTest::addColumn<QString>("headline");
+        QTest::addColumn<QString>("todo");
+        QTest::addColumn<QString>("said");  // the reviewer's own words, in view
+        QTest::addColumn<QString>("why");
+        QTest::addColumn<QString>("more_");  // the link to the whole review
+        const QString right = "Does this look right to you?", ok = "Is this OK to accept?", read = "Read the full review";
+        const QString look = "The work is finished and the reviewer approved it. Look at the pictures, then accept it or say what to change.";
+        const QString over = "The work is finished and the reviewer approved it. Look over the changes, then accept it or say what to change.";
+        const QString plain = "The work is finished. Look it over, then accept it or say what to change.";
+        for (const int width : {240, 1000}) {
+            const auto row = [&](const char* name) -> QTestData& { return QTest::newRow(qPrintable(QString("%1, %2").arg(name).arg(width))) << width; };
+            row("tests removed, pictures") << Asks::held("accept", "tests_removed") << 4 << right << look << ""
+                << "Why you: it removes some of the project's automatic tests, so an agent can't accept it alone." << read;
+            row("tests removed") << Asks::held("accept", "tests_removed") << 0 << ok << over << ""
+                << "Why you: it removes some of the project's automatic tests, so an agent can't accept it alone." << read;
+            row("tests unchecked") << Asks::held("accept", "tests_unchecked") << 0 << ok << over << ""
+                << "Why you: Cortland couldn't check whether it removes tests, so an agent can't accept it alone." << read;
+            row("files changed") << Asks::held("accept", "files_changed") << 0 << ok << over << ""
+                << "Why you: its files changed while it was being reviewed, so an agent can't accept it alone." << read;
+            row("left to you") << Asks::held("needs_you", "", "Keep the old name, or not?") << 0 << ok
+                << "The work is finished, but the reviewer wants you to decide:" << "Keep the old name, or not?" << "" << "";
+            row("no reviewer") << QJsonObject{{"verdict", ""}, {"verdict_text", ""}, {"review_model", ""}, {"reviews", QJsonArray{}}} << 0
+                << ok << plain << "" << "" << "";
+            row("from before") << Asks::held("", "") << 1 << right << plain << "" << "" << read;
+        }
+    }
+    void aReviewAsksYou() {
+        QFETCH(int, width);
+        QFETCH(QJsonObject, more);
+        QFETCH(int, pictures);
+        QFETCH(QString, headline);
+        QFETCH(QString, todo);
+        QFETCH(QString, said);
+        QFETCH(QString, why);
+        QFETCH(QString, more_);
+        Panel p;
+        p.daemon.extra["qrev1"] = Asks::item(p.dir.path(), more, pictures);
+        p.daemon.lastChecks["qrev1"] = Verified::fivePassed();
+        p.open(width);
+        const QString full = Asks::text(p.daemon.extra["qrev1"]);
+        const auto check = [&](const QString& ask) {
+            QCOMPARE(p.text(ask + "Headline"), headline);
+            QCOMPARE(p.text(ask + "Todo"), todo);
+            QCOMPARE(p.text(ask + "Said"), said);
+            QCOMPARE(p.text(ask + "Why"), why);
+            QCOMPARE(p.shown(ask + "More"), !more_.isEmpty());
+            if (more_.isEmpty()) return;
+            QCOMPARE(p.find(ask + "More")->property("text").toString(), more_);
+            QVERIFY(!p.shown(ask + "Full"));
+        };
+        QCOMPARE(p.text("queueNeedsStatus:qrev1"), QString("Waiting for you \u00b7 12m"));
+        check("queueNeedsAsk:qrev1");
+        QVERIFY(!p.shown("queueNeedsVerdict:qrev1"));
+        // The count and the file are in the full review, not here.
+        QVERIFY(!Asks::says(p.find("queueNeedsCard:qrev1"), "assertions"));
+        QCOMPARE(p.shown("queueNeedsAsk:qrev1PictureCount"), pictures > 0);
+        QCOMPARE(Asks::cutShort(p.find("queueNeedsCard:qrev1")), QStringList());
+        // The review opens whole on the card, through a refresh, and closes.
+        if (!more_.isEmpty()) {
+            p.tap("queueNeedsAsk:qrev1More");
+            QTRY_COMPARE(p.text("queueNeedsAsk:qrev1Full"), full);
+            QVERIFY(!p.view->property("reviewOpen").toBool());  // the card's own tap isn't taken
+            p.daemon.changed();
+            p.settle();
+            QCOMPARE(p.text("queueNeedsAsk:qrev1Full"), full);
+            QCOMPARE(Asks::cutShort(p.find("queueNeedsCard:qrev1")), QStringList());
+            QMetaObject::invokeMethod(p.find("queueNeedsAsk:qrev1More"), "tapped");
+            QTRY_VERIFY(!p.shown("queueNeedsAsk:qrev1Full"));
+        }
+        // The pictures, or else the title and then Full details, open the drawer.
+        if (pictures) {
+            QCOMPARE(p.find("queueNeedsAsk:qrev1PictureCount")->property("text").toString(),
+                     pictures == 1 ? QString("1 picture to look at") : QString("%1 pictures to look at").arg(pictures));
+            QVERIFY(!p.find("queueEvidenceThumb:shot-1.png", p.find("queueNeedsCard:qrev1")));
+            p.settle();
+            p.tap("queueNeedsAsk:qrev1PictureCount");
+        } else {
+            QMetaObject::invokeMethod(p.view, "openReview", Q_ARG(QVariant, "qrev1"), Q_ARG(QVariant, false));
+            p.settle();
+            check("queueReviewAsk");
+            QMetaObject::invokeMethod(p.view, "fullDetails");
+        }
+        QTRY_COMPARE(p.find("queueDrawer")->property("opacity").toReal(), 1.0);
+        QVERIFY(p.view->property("drawerOpen").toBool() && !p.view->property("reviewOpen").toBool());
+        p.settle();
+        QCOMPARE(p.text("queueDrawerHeadline"), QString("Waiting for you \u00b7 12m"));
+        check("queueDrawerAsk");
+        QVERIFY(!Asks::says(p.find("queueDrawer"), "assertions"));
+        QVERIFY(!p.shown("queueDrawerVerdictBanner") && !p.shown("queueDrawerAskPictureCount"));
+        QCOMPARE(Asks::cutShort(p.find("queueDrawerDecision")), QStringList());
+        // The pictures, once: under what to do and above why, not in How this
+        // was verified too.
+        QMetaObject::invokeMethod(p.find("queueDrawer"), "setOpen", Q_ARG(QVariant, "verified"), Q_ARG(QVariant, true));
+        QMetaObject::invokeMethod(p.find("queueDrawer"), "setOpen", Q_ARG(QVariant, "evidence"), Q_ARG(QVariant, true));
+        p.settle();
+        QCOMPARE(Asks::count(p.view, "queueEvidenceThumb:shot-1.png"), pictures ? 1 : 0);
+        QVERIFY(p.shown("queueEvidenceLink:notes.txt"));
+        if (pictures) {
+            const auto y = [&](const QString& name) { return p.find(name)->mapToScene({0, 0}).y(); };
+            QVERIFY(y("queueDrawerAskTodo") < y("queueEvidenceThumb:shot-1.png"));
+            QVERIFY(y("queueEvidenceThumb:shot-1.png") < y("queueDrawerAskMore"));
+            if (!why.isEmpty()) QVERIFY(y("queueEvidenceThumb:shot-1.png") < y("queueDrawerAskWhy"));
+            QSignalSpy opened(p.view, SIGNAL(openFile(QString)));
+            p.tap("queueEvidenceThumb:shot-1.png");
+            QTRY_COMPARE(opened.count(), 1);
+        }
+    }
+
+    // The reviewer says to send it back: its headline and feedback as they
+    // were, whole behind the link.
+    void aReviewThatSaysSendItBack() {
+        const QString feedback = QString("The empty case isn't handled. ").repeated(40).trimmed();
+        for (const int width : {240, 1000}) {
+            Panel p;
+            p.daemon.extra["qrev1"] = Asks::item(p.dir.path(), {{"verdict", "send_back"}, {"verdict_text", feedback}}, 2);
+            p.open(width);
+            QVERIFY(!p.shown("queueNeedsAsk:qrev1"));
+            QCOMPARE(p.text("queueNeedsVerdict:qrev1Headline"), QString("Agent says send it back"));
+            QCOMPARE(p.text("queueNeedsVerdict:qrev1Signoff"), feedback);
+            QVERIFY(p.find("queueNeedsVerdict:qrev1Signoff")->property("truncated").toBool());
+            QCOMPARE(p.find("queueNeedsVerdict:qrev1More")->property("text").toString(), QString("Read the full review"));
+            p.tap("queueNeedsVerdict:qrev1More");
+            QTRY_VERIFY(!p.find("queueNeedsVerdict:qrev1Signoff")->property("truncated").toBool());
+            QCOMPARE(p.find("queueNeedsVerdict:qrev1More")->property("text").toString(), QString("Show less"));
+            QMetaObject::invokeMethod(p.view, "select", Q_ARG(QVariant, "qrev1"));
+            QTRY_COMPARE(p.text("queueDrawerVerdictBannerHeadline"), QString("Agent says send it back"));
+            QTRY_COMPARE(p.text("queueFeedback"), feedback);
+            QVERIFY(!p.shown("queueDrawerAsk"));
+        }
+    }
+
+    // A long review opens whole and closes in the drawer; a typed draft stays
+    // as it is, and Accept and Send back do what they did.
+    void aLongReviewOpensWholeBesideADraft() {
+        const QString text = QString("I read the change and tried it. ").repeated(150).trimmed() + "\n\nThe last line.";
+        for (const bool asks : {false, true}) {
+            Panel p;
+            p.daemon.extra["qrev1"] = Asks::item(p.dir.path(), asks ? Asks::held("needs_you", "", text) : Asks::held("accept", "tests_removed", text), 0);
+            // The lead's note, cut on the item, whole behind its own link.
+            const QString note = QString("The plan doesn't say. ").repeated(60).trimmed();
+            p.daemon.extra["qrev1"]["lead_note"] = note;
+            p.open(1000);
+            QMetaObject::invokeMethod(p.view, "select", Q_ARG(QVariant, "qrev1"));
+            QTRY_COMPARE(p.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            p.settle();
+            p.find("queueFeedback")->setProperty("text", "My draft.");
+            const QString body = asks ? "queueDrawerAskSaid" : "queueDrawerAskFull";
+            const QString full = Asks::text(p.daemon.extra["qrev1"]);
+            QCOMPARE(p.shown(body), asks);
+            const qreal closed = p.find("queueDrawerAsk")->height();
+            QCOMPARE(Asks::cutShort(p.find("queueDrawerDecision")), QStringList());
+            p.tap("queueDrawerAskMore");
+            QTRY_COMPARE(p.text(body), full);
+            QVERIFY(!p.find(body)->property("truncated").toBool());
+            QVERIFY(QQuickTest::qWaitForPolish(&p.window));
+            QVERIFY(p.find("queueDrawerAsk")->height() > closed + 200);
+            QCOMPARE(p.find("queueDrawerAskMore")->property("text").toString(), QString("Show less"));
+            p.daemon.changed();
+            p.settle();
+            QCOMPARE(p.text(body), full);
+            QCOMPARE(p.text("queueFeedback"), QString("My draft."));
+            QMetaObject::invokeMethod(p.find("queueDrawerAskMore"), "tapped");
+            QVERIFY(QQuickTest::qWaitForPolish(&p.window));
+            QCOMPARE(p.find("queueDrawerAsk")->height(), closed);
+            QCOMPARE(p.text("queueFeedback"), QString("My draft."));
+
+            QVERIFY(p.find("queueDrawerLeadVerdictSignoff")->property("truncated").toBool());
+            QMetaObject::invokeMethod(p.find("queueDrawerLeadVerdictMore"), "tapped");
+            QTRY_VERIFY(!p.find("queueDrawerLeadVerdictSignoff")->property("truncated").toBool());
+            QCOMPARE(p.text("queueDrawerLeadVerdictSignoff"), note);
+            QMetaObject::invokeMethod(p.find("queueDrawerLeadVerdictMore"), "tapped");
+            QTRY_VERIFY(p.find("queueDrawerLeadVerdictSignoff")->property("truncated").toBool());
+            QVERIFY(QQuickTest::qWaitForPolish(&p.window));
+
+            p.tap(asks ? "queueDrawerAccept" : "queueDrawerSendBack");
+            const QString action = asks ? "queue_accept" : "queue_send_back";
+            QTRY_COMPARE(p.daemon.count(action, "qrev1"), 1);
+            if (!asks) QCOMPARE(p.daemon.asked.last()["text"].toString(), QString("My draft."));
+        }
+    }
+
+    // The pictures for a look by eye: CORTLAND_QUEUE_UI_SHOTS names a folder.
+    void aReviewAsksYouLooks() {
+        if (qEnvironmentVariable("CORTLAND_QUEUE_UI_SHOTS").isEmpty()) QSKIP("only for screenshots");
+        for (const int width : {240, 1100}) {
+            Panel p;
+            p.daemon.extra["qrev1"] = Asks::item(p.dir.path(), Asks::held("accept", "tests_removed", Verified::kSignoff), 4);
+            p.daemon.lastChecks["qrev1"] = Verified::fivePassed();
+            p.open(width, 900);
+            const QString tag = width == 240 ? "narrow" : "wide";
+            p.shot("ask-card-" + tag);
+            p.tap("queueNeedsAsk:qrev1PictureCount");
+            QTRY_COMPARE(p.find("queueDrawer")->property("opacity").toReal(), 1.0);
+            p.settle();
+            p.shot("ask-drawer-" + tag);
+            p.tap("queueDrawerAskMore");
+            p.settle();
+            p.shot("ask-drawer-open-" + tag);
+        }
+    }
+
     // How it was verified, on each surface: one line that opens to who did
     // what, exceptions in view when it's closed, and what you act on whole.
     void howItWasVerified_data() {
@@ -1274,7 +1565,7 @@ private slots:
                                      << QStringList{"Not reviewed by an agent"} << "";
         QTest::newRow("send back") << QJsonObject{{"verdict", "send_back"}, {"verdict_text", "Handle <b>none</b>."}, {"reviews", QJsonArray{}}}
                                    << "5 checks passed · reviewed by Neon · 2 files" << QStringList{} << "Handle <b>none</b>.";
-        QTest::newRow("needs you") << QJsonObject{{"verdict", "needs_you"}, {"verdict_text", "Is *this* the default?"}, {"reviews", QJsonArray{}}}
+        QTest::newRow("needs you") << QJsonObject{{"verdict", "needs_you"}, {"verdict_given", "needs_you"}, {"verdict_text", "Is *this* the default?"}, {"reviews", QJsonArray{}}}
                                    << "5 checks passed · 2 files" << QStringList{} << "Is *this* the default?";
         QTest::newRow("weakened tests") << QJsonObject{{"weakened_text", "Weakened tests: <i>a</i> skipped"}}
                                         << "5 checks passed · reviewed by Neon · 2 files" << QStringList{"Weakened tests: <i>a</i> skipped"} << "";
@@ -1304,13 +1595,13 @@ private slots:
         const bool checksWrong = item["checks"] != "pass";
         QCOMPARE(said("queueNeedsExceptions:qrev1"), checksWrong ? exceptions.mid(1) : exceptions);
         if (checksWrong) QVERIFY(p.text("queueNeedsMeta:qrev1").startsWith(exceptions.first()));
-        QCOMPARE(p.text("queueNeedsVerdict:qrev1Signoff"), acted);
+        QCOMPARE(p.text("queueNeedsVerdict:qrev1Signoff") + p.text("queueNeedsAsk:qrev1Said"), acted);
 
         QMetaObject::invokeMethod(p.view, "openReview", Q_ARG(QVariant, "qrev1"), Q_ARG(QVariant, false));
         QTRY_COMPARE(p.text("queueReviewVerifiedText"), closed);
         p.settle();
         QCOMPARE(said("queueReviewExceptions"), exceptions);
-        QCOMPARE(p.text("queueReviewVerdictBannerSignoff"), acted);
+        QCOMPARE(p.text("queueReviewVerdictBannerSignoff") + p.text("queueReviewAskSaid"), acted);
         QCOMPARE(p.shown("queueReviewCheckList"), item["checks"] == "fail");  // why, and what's next
         p.shot("case-" + tag + "-box");
         p.tap("queueReviewVerified");
@@ -1327,7 +1618,7 @@ private slots:
         QCOMPARE(p.shown("queueDrawerChecksWhy"), item["checks"] == "fail");
         // Sent back, its feedback fills the box instead.
         const bool back = item["verdict"] == "send_back";
-        QCOMPARE(p.text("queueDrawerVerdictBannerSignoff"), back ? QString() : acted);
+        QCOMPARE(p.text("queueDrawerVerdictBannerSignoff") + p.text("queueDrawerAskSaid"), back ? QString() : acted);
         if (back) QCOMPARE(p.text("queueFeedback"), acted);
         p.shot("case-" + tag + "-drawer");
         // Two clicks to everything it names.
@@ -3716,7 +4007,7 @@ private slots:
     void foldingKeepsADraft() {
         Everywhere e;
         e.threeRepos();
-        e.openPage(1100, 1300);
+        e.openPage(1100, 1500);
         QTRY_VERIFY(e.section(e.docs) && e.section(e.api));
         e.settle();
         e.openItem(e.api, "qexp1");

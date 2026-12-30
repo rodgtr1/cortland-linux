@@ -4,7 +4,8 @@ import QtQuick
 // QueueDrawer.qml, the Needs you cards): a strip in the verdict's colour with
 // its mark and a headline, "Agent approved it" in green, "Agent says send it
 // back" in red. It says what the reviewer signed off on, whoever decides next.
-// Under it: what to act on (feedback, or why the call is yours), cut short.
+// Under it: what to act on (feedback, or why the call is yours), cut short;
+// with `more`, a link then opens it whole.
 // A blocked card's strip for the lead's proposed answer is this one too, with
 // its own headline, tone and glyph instead of a verdict.
 Rectangle {
@@ -13,6 +14,9 @@ Rectangle {
     property string verdict   // accept | follow_ups | send_back | needs_you
     property string signoff   // the feedback, or why it's yours
     property bool compact: false
+    property string more      // the link's text; empty: none
+    property string openKey   // whether it's open, in the view's openTexts
+    readonly property bool opened: more.length > 0 && qv.isTextOpen(openKey)
     property color tone: qv.verdictTone(verdict)
     property string headline: qv.verdictHeadline(verdict)
     property string glyph: qv.verdictGlyph(verdict)
@@ -58,6 +62,7 @@ Rectangle {
             }
         }
         Text {
+            id: said
             objectName: banner.objectName ? banner.objectName + "Signoff" : ""
             visible: text.length > 0
             width: parent.width
@@ -65,10 +70,17 @@ Rectangle {
             textFormat: Text.PlainText
             color: banner.qv.cText
             wrapMode: Text.Wrap
-            maximumLineCount: banner.compact ? 3 : 8
+            maximumLineCount: banner.opened ? 100000 : banner.compact ? 3 : 8
             elide: Text.ElideRight
             lineHeight: 1.15
             font.pixelSize: banner.qv.px(13)
+        }
+        QueueTextLink {
+            objectName: banner.objectName ? banner.objectName + "More" : ""
+            visible: banner.more.length > 0 && banner.signoff.length > 0 && (banner.opened || said.truncated)
+            qv: banner.qv
+            text: banner.opened ? qsTr("Show less") : banner.more
+            onTapped: banner.qv.setTextOpen(banner.openKey, !banner.opened)
         }
     }
 }

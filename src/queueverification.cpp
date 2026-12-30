@@ -205,6 +205,95 @@ QString checksException(const QJsonObject& item) {
     return {};
 }
 
+namespace {
+
+// Why an approval didn't count, by verdict_held.
+QString whyYours(const QString& held) {
+    if (held == QLatin1String("tests_removed"))
+        return QStringLiteral("Why you: it removes some of the project's automatic tests, so an agent can't accept it alone.");
+    if (held == QLatin1String("tests_unchecked"))
+        return QStringLiteral("Why you: Cortland couldn't check whether it removes tests, so an agent can't accept it alone.");
+    if (held == QLatin1String("files_changed"))
+        return QStringLiteral("Why you: its files changed while it was being reviewed, so an agent can't accept it alone.");
+    if (held == QLatin1String("other_checkout"))
+        return QStringLiteral("Why you: its folder was switched to another version of the code during the review, so an "
+                              "agent can't accept it alone.");
+    return {};
+}
+
+// The lead's note as the item keeps it, its end cut to fit there, with the
+// lead's whole text from the reviews in place of the cut one.
+QString leadWhole(const QString& note, const QJsonArray& reviews) {
+    for (auto v = reviews.end(); v != reviews.begin();) {
+        const QJsonObject o = (--v)->toObject();
+        if (str(o, "by") != QLatin1String("lead")) continue;
+        const QString text = str(o, "text").trimmed(), kept = shortReason(text, kLeadNoteMax);
+        for (const QString& end : {kept, kept.simplified()})
+            if (kept != text && note.endsWith(end)) return note.chopped(end.size()) + text;
+        break;
+    }
+    return note;
+}
+
+}  // namespace
+
+QJsonObject reviewAsk(const QJsonObject& item, const QJsonArray& reviews, int pictures) {
+    if (str(item, "state") != QLatin1String("review") || str(item, "agent_review") == QLatin1String("reviewing") ||
+        !str(item, "lead_asked").isEmpty() || !str(item, "timed_out").isEmpty())
+        return {};
+    const QString verdict = str(item, "verdict"), checks = str(item, "checks");
+    if (verdict.isEmpty() && checks != QLatin1String("none") &&
+        (checks != QLatin1String("pass") || !checksException(item).isEmpty()))
+        return {};
+
+    // The reviewer's words: this round's entry, else the line the item keeps.
+    QString full = str(item, "verdict_text"), own = full;
+    const int round = std::max(1, item.value(QStringLiteral("review_round")).toInt());
+    for (auto v = reviews.end(); v != reviews.begin();) {
+        const QJsonObject r = (--v)->toObject();
+        if (str(r, "verdict").isEmpty() || str(r, "by") == QLatin1String("lead")) continue;
+        if (str(r, "verdict") == verdict && r.value(QStringLiteral("round")).toInt(1) == round) {
+            full = str(r, "text").trimmed();
+            own = r.contains(QStringLiteral("said")) ? str(r, "said").trimmed() : full;
+        }
+        break;
+    }
+
+    const bool left = verdict == QLatin1String("needs_you");
+    const QString given = left ? str(item, "verdict_given") : verdict;
+    QString kind = QStringLiteral("approved");
+    if (given == QLatin1String("send_back")) kind = given;
+    else if (given == QLatin1String("needs_you")) kind = QStringLiteral("asks");
+    else if (verdict.isEmpty() || given == QLatin1String("none")) kind = QStringLiteral("unreviewed");
+    else if (given != QLatin1String("accept") && given != QLatin1String("follow_ups")) kind = QStringLiteral("before");
+
+    QJsonObject out{{QStringLiteral("kind"), kind}};
+    auto put = [&](const char* key, const QString& v) {
+        if (!v.isEmpty()) out[QLatin1String(key)] = v;
+    };
+    put("full", full);
+    put("lead", leadWhole(str(item, "lead_note"), reviews));
+    if (!full.isEmpty())
+        put("more", kind == QLatin1String("unreviewed") ? QStringLiteral("Read why no agent reviewed it") : QStringLiteral("Read the full review"));
+    if (kind == QLatin1String("send_back")) {
+        put("headline", QStringLiteral("Agent says send it back"));
+        return out;
+    }
+    if (pictures > 0) out[QStringLiteral("pictures")] = pictures;
+    put("headline", pictures > 0 ? QStringLiteral("Does this look right to you?") : QStringLiteral("Is this OK to accept?"));
+    if (kind == QLatin1String("approved")) {
+        put("todo", QStringLiteral("The work is finished and the reviewer approved it. %1, then accept it or say what to change.")
+                        .arg(pictures > 0 ? QStringLiteral("Look at the pictures") : QStringLiteral("Look over the changes")));
+        if (left) put("why", whyYours(str(item, "verdict_held")));
+    } else if (kind == QLatin1String("asks")) {
+        put("todo", QStringLiteral("The work is finished, but the reviewer wants you to decide:"));
+        put("said", own);
+    } else {
+        put("todo", QStringLiteral("The work is finished. Look it over, then accept it or say what to change."));
+    }
+    return out;
+}
+
 QJsonObject verification(const QJsonObject& item, const QJsonObject& last, const QString& reviewMode, bool whole) {
     const QString verdict = decided(item) ? str(item, "verdict") : QString();
     const QString model = modelName(str(item, "review_model"));

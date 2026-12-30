@@ -9,6 +9,7 @@ Column {
     property var exceptions: []
     property string alarm: ""    // the one in red (its checks failed)
     property string prefix: ""   // whose they are, where that isn't clear
+    property bool whole: false   // never cut short
     property bool links: false   // a tap opens what they're about
     signal tapped(string text)
 
@@ -31,7 +32,7 @@ Column {
                 textFormat: Text.PlainText
                 color: row.modelData === list.alarm ? list.qv.cDanger : list.qv.cBlocked
                 wrapMode: Text.Wrap
-                maximumLineCount: 4
+                maximumLineCount: list.whole ? 100000 : 4
                 elide: Text.ElideRight
                 font.pixelSize: list.qv.px(12)
             }

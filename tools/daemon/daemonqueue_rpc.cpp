@@ -671,6 +671,15 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                                             ? checkWaits.value(it.id)
                                             : held.value(it.id);
                     if (!why.isEmpty()) o[QStringLiteral("waiting")] = why;
+                    // For its `ask`: the review's whole text, and how many
+                    // pictures its worker left.
+                    if (it.state == queue::State::Review && !queue::reviewing(it) && it.leadAsked.isEmpty()) {
+                        const QJsonArray files = queue::evidence(qdir, it.id);
+                        o[QStringLiteral("_pictures")] = int(std::count_if(files.begin(), files.end(), [](const QJsonValue& f) {
+                            return f[QStringLiteral("kind")].toString() == QLatin1String("image");
+                        }));
+                        o[QStringLiteral("_reviews")] = readReviews(qdir, it.id);
+                    }
                     if ((it.state == queue::State::Checking && windowWaits.contains(it.id)) ||
                         (queue::reviewing(it) && reviewWaits.contains(it.id)))
                         o[QStringLiteral("waits_for_window")] = true;
@@ -999,6 +1008,10 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
                     const QString review = o.value(QStringLiteral("review")).toString();
                     o[QStringLiteral("verification")] =
                         queue::verification(o, lastChecks, review.isEmpty() ? reviewMode : review, whole);
+                    // What you're asked of one that's yours to decide.
+                    const int pictures = o.take(QStringLiteral("_pictures")).toInt();
+                    const QJsonArray said = o.take(QStringLiteral("_reviews")).toArray();
+                    if (const QJsonObject ask = queue::reviewAsk(o, said, pictures); !ask.isEmpty()) o[QStringLiteral("ask")] = ask;
                     // Move to draft: offered while nothing stands in the way
                     // now; else why not (the panel says it if you try anyway).
                     if (o.contains(QStringLiteral("_unready_blocker"))) {

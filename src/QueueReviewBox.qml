@@ -3,7 +3,7 @@ import QtQuick.Controls
 
 // The compact review box (QueueView.qml), opened from a Needs you review
 // card: a decision, not the details. Over the dimmed panel: the item's
-// title and where it sits, the agent review's verdict (its feedback fills
+// title and where it sits, what you're asked (QueueAsk.qml), or the agent review's verdict (its feedback fills
 // the feedback box when it would send it back), how the work was verified in
 // one line that opens (QueueVerified.qml), what it's done when, a feedback
 // box, and Accept, Send back and View diff (the drawer's own actions:
@@ -30,30 +30,6 @@ Item {
         const bottom = feedback.mapToItem(col, 0, 0).y + col.y + feedback.height + v.px(56)
         if (bottom > flick.contentY + flick.height)
             flick.contentY = Math.min(Math.max(0, flick.contentHeight - flick.height), bottom - flick.height)
-    }
-
-    // A text link. Its handlers sit on an Item around the Text: a Text
-    // takes the press from a TapHandler on itself, which then never taps.
-    component Link: Item {
-        id: link
-        property alias text: label.text
-        signal tapped()
-        implicitWidth: label.implicitWidth
-        implicitHeight: label.implicitHeight
-        width: implicitWidth
-        height: implicitHeight
-        Text {
-            id: label
-            color: linkHover.hovered ? box.v.cText : box.v.cRunning
-            font.pixelSize: box.v.px(12)
-            font.weight: Font.Medium
-        }
-        HoverHandler { id: linkHover; cursorShape: Qt.PointingHandCursor }
-        TapHandler {
-            gesturePolicy: TapHandler.ReleaseWithinBounds
-            onPressedChanged: box.v.press(pressed)
-            onTapped: link.tapped()
-        }
     }
 
     Connections {
@@ -179,7 +155,7 @@ Item {
                         spacing: box.v.px(6)
                         Text {
                             width: parent.width
-                            elide: Text.ElideRight
+                            wrapMode: Text.Wrap
                             textFormat: Text.StyledText
                             text: qsTr("Review") + "<font color='" + box.v.cSub + "'> · "
                                   + box.v.esc(box.v.placeOf(box.it) + (box.it.diff ? " · " + box.it.diff : "")) + "</font>"
@@ -220,13 +196,24 @@ Item {
                     }
                 }
 
-                // The agent review's verdict (QueueVerdict.qml), with what's to act on.
+                // What you're asked: what to do, and why it's you.
+                QueueAsk {
+                    objectName: "queueReviewAsk"
+                    width: parent.width
+                    qv: box.v
+                    ask: box.v.askOf(box.it)
+                    openKey: box.v.textKey("box", box.it)
+                    onPicturesTapped: box.v.fullDetails()
+                }
+                // Sent back: the agent review's verdict (QueueVerdict.qml), with what's to act on.
                 QueueVerdict {
                     objectName: "queueReviewVerdictBanner"
                     width: parent.width
                     qv: box.v
-                    verdict: box.v.verdict(box.it)
+                    verdict: box.v.stripVerdict(box.it)
                     signoff: box.v.verdictToAnswer(box.it, box.d)
+                    more: qsTr("Read the full review")
+                    openKey: box.v.textKey("box", box.it)
                 }
 
                 // How it was verified: a line that opens to who did what, and
@@ -271,7 +258,8 @@ Item {
                         objectName: "queueReviewExceptions"
                         width: parent.width
                         qv: box.v
-                        exceptions: box.v.exceptionsOf(box.it, box.d, box.v.verdictToAnswer(box.it, box.d))
+                        exceptions: box.v.exceptionsOf(box.it, box.d, (box.it.ask || {}).full || box.v.verdictToAnswer(box.it, box.d))
+                        whole: true
                         alarm: box.v.checksAlarm(box.it, box.d)
                     }
                     QueueVerified {
@@ -316,6 +304,8 @@ Item {
                     tone: box.v.cBlocked
                     glyph: "→"
                     signoff: box.v.leadNote(box.it, box.d)
+                    more: qsTr("Read the full note")
+                    openKey: box.v.textKey("box-lead", box.it)
                 }
 
                 // What was asked, to judge the result against.
@@ -386,8 +376,9 @@ Item {
                             shown: !!box.it.worktree
                             onClicked: box.v.openItemDiff(box.it) }
                     }
-                    Link {
+                    QueueTextLink {
                         id: details
+                        qv: box.v
                         objectName: "queueReviewFullDetails"
                         anchors.right: parent.right
                         // Level with the first row of buttons.

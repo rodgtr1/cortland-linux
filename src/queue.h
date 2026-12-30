@@ -154,6 +154,13 @@ struct Item {
     int reviewRound = 0;    // reviews of this run so far (the current one included)
     QString verdict;        // accept | follow_ups | send_back | needs_you, once given
     QString verdictText;    // its sign-off or feedback, on one line (whole in the reviews file)
+    // verdict_given: what the reviewer itself said, which `verdict` isn't when
+    // Cortland left the item to you instead; "none": no reviewer gave one.
+    // Empty with a verdict: from before this was kept.
+    QString verdictGiven;
+    // verdict_held: why its verdict didn't count: tests_removed,
+    // tests_unchecked, files_changed or other_checkout (heldBecause).
+    QString verdictHeld;
     QStringList followups;  // fix items the reviewer added with the verdict
     // The branch's commit and the worktree's state ("clean", or a hash of its
     // changes) when the review started: a reviewer must leave both as they were.
@@ -927,6 +934,12 @@ QString reviewerDoneWhen(const Item& item);
 // `files` say what changed, for the summary.
 QString reviewerChange(const QString& headBefore, const QString& headNow, const QString& treeBefore,
                        const QString& treeNow, int newCommits, const QStringList& files);
+// The file a worktree on another checkout than its branch counts as.
+inline constexpr char kOtherCheckout[] = "(HEAD)";
+// Why a verdict is held, as verdict_held keeps it: `files`, what reviewerChange
+// was given, when it said the reviewer changed something; else the item's scan,
+// when weakenedHold holds it.
+QString heldBecause(const Item& item, bool changed, const QStringList& files);
 // The fix items the reviewer added in this review: `item`'s fixes created
 // since its review started (`created` of each looked up).
 QStringList followupsOf(const Item& item, const Lookup& lookup);
@@ -1351,6 +1364,8 @@ QString blockedKind(const Item& item);
 // keep: at most max characters, at a word, with an ellipsis when cut. The
 // whole question is in the task log; queue_show returns it as "question".
 QString shortReason(const QString& text, int max = 500);
+// How much of the lead's text on a question or review its item keeps in lead_note.
+inline constexpr int kLeadNoteMax = 300;
 
 // "2h", "90m", "1h30m", "45s" → seconds; nullopt for anything else.
 std::optional<qint64> durationSeconds(const QString& text);

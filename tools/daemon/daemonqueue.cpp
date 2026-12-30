@@ -587,7 +587,7 @@ TreeSnap snapTree(const QString& root, const QString& worktree, const QString& b
         const QString sym = git(worktree, {QStringLiteral("symbolic-ref"), QStringLiteral("-q"), QStringLiteral("HEAD")})
                                 .out.trimmed();
         if (sym != QLatin1String("refs/heads/") + branch || wtHead != s.head)
-            s.files.insert(QStringLiteral("(HEAD)"), (sym.isEmpty() ? QStringLiteral("detached") : sym) + QLatin1Char(' ') + wtHead);
+            s.files.insert(QLatin1String(queue::kOtherCheckout), (sym.isEmpty() ? QStringLiteral("detached") : sym) + QLatin1Char(' ') + wtHead);
         auto snap = [&](const QString& xy, const QString& path) {
             QFile f(QDir(worktree).filePath(path));
             QString hash = QStringLiteral("gone");

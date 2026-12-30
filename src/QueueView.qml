@@ -336,6 +336,10 @@ Rectangle {
         selected = id
         detail = ({})
         notice = ""
+        // What was open in the drawer or the box, of the last one, is closed again.
+        const cards = {}
+        for (const key in openTexts) if (key.startsWith("card")) cards[key] = openTexts[key]
+        openTexts = cards
         loadDetail()
     }
     // Opens the item (or accepted unit) `id` as its card or its line would, from
@@ -1190,11 +1194,31 @@ Rectangle {
     function checksAlarm(item, detail) {
         return item && item.checks === "fail" ? (verificationOf(item, detail).exceptions || [])[0] || "" : ""
     }
+    // What you're asked of a review that's yours (queueverification.h's
+    // reviewAsk), in place of its verdict; null for one that's sent back,
+    // whose feedback the verdict's strip has, or isn't yours.
+    function askOf(item) {
+        const a = item && item.state === "review" && item.ask
+        return a && a.kind !== "send_back" ? a : null
+    }
+    // The verdict its strip shows: none under what you're asked, and "send it
+    // back" also where Cortland couldn't act on that.
+    function stripVerdict(item) {
+        if (askOf(item)) return ""
+        return item && item.state === "review" && item.ask ? item.ask.kind : verdict(item)
+    }
+    // Long texts opened by their link, by surface, item and review: kept here
+    // as a refresh makes the cards again.
+    property var openTexts: ({})
+    function textKey(where, item) { return [where, item.id || "", item.review_round || 0].join(":") }
+    function isTextOpen(key) { return !!openTexts[key] }
+    function setTextOpen(key, on) { openTexts = withKey(openTexts, key, on) }
     // The verdict's text when it's to act on: feedback, or a call left to you.
     // An approval's sign-off is behind the reviewer's line.
     function verdictToAnswer(item, detail) {
         const v = verdict(item)
-        return v === "send_back" || v === "needs_you" ? verdictText(item, detail) : ""
+        if (askOf(item)) return ""
+        return v === "send_back" || v === "needs_you" ? verdictText(item, detail) || (item.ask || {}).full || "" : ""
     }
     // Why checks failed or aren't cleared, and the one next step (queueexplain.h).
     function checksWhy(e) {
@@ -1228,7 +1252,7 @@ Rectangle {
     function leadNote(item, detail) {
         if (!item || item.state !== "review" || item.lead_asked) return ""
         const a = leadAdvice(item, detail)
-        return String((a && a.text) || item.lead_note || "").trim()
+        return String((a && a.text) || (item.ask || {}).lead || item.lead_note || "").trim()
     }
     // What a review history entry's runner did, in words.
     function reviewActionText(entry) {
@@ -1868,6 +1892,10 @@ Rectangle {
             const drafted = view.draftReply(draft)
             return a && a.reply && !(drafted && drafted.text) ? a : null
         }
+        // What you're asked of it (a review that's yours to decide).
+        readonly property var ask: unsent ? null : view.askOf(n)
+        // A review's card: nothing on it is cut short without a link to all of it.
+        readonly property bool whole: n.role === "review" && !unsent && !!n.ask
         readonly property bool recheckable: n.role === "review" && !unsent && view.needsRecheck(n)
         function open() { view.openCard(n) }
         objectName: "queueNeedsCard:" + n.id
@@ -1901,8 +1929,8 @@ Rectangle {
                     width: parent.width - view.px(15)
                     elide: Text.ElideRight
                     // A held stack's says what waits for you, last: whole.
-                    wrapMode: card.n.role === "stack_held" ? Text.Wrap : Text.NoWrap
-                    maximumLineCount: card.n.role === "stack_held" ? 2 : 1
+                    wrapMode: card.n.role === "stack_held" || card.whole ? Text.Wrap : Text.NoWrap
+                    maximumLineCount: card.whole ? 100000 : card.n.role === "stack_held" ? 2 : 1
                     textFormat: Text.StyledText
                     text: (view.repoLabel ? view.esc(view.repoLabel) + " · " : "") + card.n.kind + "<font color='" + view.cSub + "'> · "
                           + String(card.n.where).replace(/&/g, "&amp;").replace(/</g, "&lt;") + "</font>"
@@ -1929,6 +1957,25 @@ Rectangle {
                 Tap { onTapped: card.open() }
             }
             Text {
+                objectName: "queueNeedsStatus:" + card.n.id
+                width: parent.width
+                visible: card.whole && text.length > 0
+                text: card.n.headline || ""
+                color: card.t
+                wrapMode: Text.Wrap
+                font.pixelSize: view.px(12)
+            }
+            // First what to do; how it was verified is under it.
+            QueueAsk {
+                objectName: "queueNeedsAsk:" + card.n.id
+                width: parent.width
+                qv: view
+                compact: true
+                ask: card.ask
+                openKey: view.textKey("card", card.n)
+                onPicturesTapped: view.select(card.n.id)
+            }
+            Text {
                 objectName: "queueNeedsMeta:" + card.n.id
                 width: parent.width
                 visible: text.length > 0
@@ -1939,7 +1986,7 @@ Rectangle {
                 text: told && meta.endsWith(told) ? meta.slice(0, -told.length) : meta
                 color: view.cSub
                 wrapMode: Text.Wrap
-                maximumLineCount: 3
+                maximumLineCount: card.whole ? 100000 : 3
                 elide: Text.ElideRight
                 lineHeight: 1.15
                 font.pixelSize: view.px(12)
@@ -1972,7 +2019,7 @@ Rectangle {
                 text: view.checksWhy(card.n.checks_explain)
                 color: view.cText
                 wrapMode: Text.WordWrap
-                maximumLineCount: 4
+                maximumLineCount: card.whole ? 100000 : 4
                 elide: Text.ElideRight
                 lineHeight: 1.15
                 font.pixelSize: view.px(12)
@@ -1982,8 +2029,9 @@ Rectangle {
                 objectName: "queueNeedsExceptions:" + card.n.id
                 width: parent.width
                 qv: view
+                whole: card.whole
                 exceptions: card.n.role === "review" && !card.unsent
-                            ? (card.n.exceptions || []).filter(e => !String(card.n.signoff || "").includes(e)) : []
+                            ? (card.n.exceptions || []).filter(e => !(String(card.n.signoff || "") + "\n" + ((card.n.ask || {}).full || "")).includes(e)) : []
             }
             // The reviewer's verdict, in its colour, with
             // its feedback or why it's yours.
@@ -1992,8 +2040,10 @@ Rectangle {
                 width: parent.width
                 qv: view
                 compact: true
-                verdict: card.n.verdict || ""
-                signoff: card.n.signoff || ""
+                verdict: card.ask ? "" : card.unsent ? card.n.verdict || "" : view.stripVerdict(card.n)
+                signoff: (card.n.ask || {}).full || card.n.signoff || ""
+                more: qsTr("Read the full review")
+                openKey: view.textKey("card", card.n)
             }
             // What its lead said of that verdict, or why the
             // lead didn't decide it.
@@ -2005,7 +2055,9 @@ Rectangle {
                 headline: card.n.role === "review" && card.n.lead_note ? qsTr("From its lead") : ""
                 tone: view.cBlocked
                 glyph: "→"
-                signoff: card.n.lead_note || ""
+                signoff: (card.n.ask || {}).lead || card.n.lead_note || ""
+                more: qsTr("Read the full note")
+                openKey: view.textKey("card-lead", card.n)
             }
             // Stack ready: the branch for one PR, each phase
             // with its exceptions, and the fix items with their state.
