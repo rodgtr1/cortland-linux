@@ -129,6 +129,7 @@ SOURCES += \
     ../src/singleinstance.cpp \
     ../src/sshhosts.cpp \
     ../src/taskboard.cpp \
+    ../src/sessionrecall_scan.cpp ../src/sessionrecall_search.cpp \
     ../src/queue.cpp \
     ../src/queuetimeline.cpp \
     ../src/agentactivity.cpp \
@@ -163,6 +164,7 @@ SOURCES += \
     ../tools/daemon/daemonqueue_rpc.cpp \
     ../tools/daemon/daemonqueue_runner.cpp \
     ../tools/daemon/daemonqueue_review.cpp \
+    ../tools/daemon/daemonqueue_newlead.cpp \
     ../tools/daemon/daemonqueue_integration.cpp \
     ../tools/daemon/daemonqueue_pr.cpp \
     ../tools/daemon/daemonqueue_audit.cpp \

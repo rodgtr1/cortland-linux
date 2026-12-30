@@ -199,6 +199,9 @@ struct Item {
     // A sandboxed lead's workspace (its sandbox root): its conversation
     // follows only into a pane sandboxed in the same one.
     QString leadWorkspace;  // lead_workspace
+    // The conversation the work was planned in, kept when another agent takes
+    // the lead over (never overwritten). Empty: leadConversation is it.
+    QString leadDiscussion;  // lead_discussion
     // Added by Cortland: when the worker's open question went to the lead
     // (cleared once it's answered, escalated or falls back to you), and the
     // note shown above it once it's yours (the lead's escalation, or why the
@@ -285,6 +288,7 @@ struct Stack {
     QString lead;       // the stack's lead: its plan's lead, else the pane that added it
     QString leadConversation;  // lead_conversation: its agent conversation, as on each item
     QString leadWorkspace;     // lead_workspace: a sandboxed lead's workspace, likewise
+    QString leadDiscussion;    // lead_discussion: the first lead's conversation, likewise
     QString body;       // text above the first phase in the stack file
     QList<Field> fields;
 };
@@ -1555,6 +1559,32 @@ struct DraftContext {
 // the worker's own proposal, which is part of it), and how to reply: change
 // nothing, and send exactly one queue draft.
 QString draftBrief(const Item& item, const DraftContext& context);
+
+// ---- New lead (docs/queue.md, "New lead") ----
+
+// The conversation the item was planned in ("claude:<id>"), or empty.
+QString discussionOf(const Item& item);
+// A stack (or, with no id, the loose items) a new lead takes over.
+struct LeadUnit {
+    struct Entry {
+        Item item;
+        QJsonArray answers;  // reports/<id>.answers.json
+        QString report;
+    };
+    QString stack;
+    QString title;
+    QString intro;
+    QList<Entry> items;  // what it leads, and the stack's finished phases, in order
+};
+// The new lead's brief. `discussionPath`: the file with the original
+// discussion; empty when it wasn't found.
+QString newLeadBrief(const QList<LeadUnit>& units, const QString& discussionPath);
+// [queue] worker's command with a prompt naming the brief; for Claude, in a
+// conversation with the id `sessionId`. Empty without a command.
+QStringList newLeadArgv(const QString& worker, const QString& sessionId, const QString& briefPath);
+// Where cortlandd (by its control socket) keeps new leads' files, a folder each.
+QString newLeadsDir(const QString& controlSocket);
+
 // What the lead reads when asked to draft (it knows the plan): the item, the
 // answers so far, the question, and how to reply.
 QString draftAskLead(const Item& item, const DraftContext& context);

@@ -7,6 +7,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QSet>
 #include <algorithm>
 #include <limits>
@@ -372,10 +373,20 @@ QString footer(int shown, int total, bool capped, const Index& index) {
 namespace transcript {
 namespace {
 
-void addProse(const QString& raw, Role role, QList<Turn>& turns) {
+// Messages that start like a wrapper but are part of what was said: a worker's
+// question or a reviewer's verdict, and what the person pasted.
+bool isMessage(const QString& collapsed) {
+    static const QRegularExpression re(QStringLiteral("^<(cortland|\\\\?pasted_content)\\b"));
+    return re.match(collapsed).hasMatch();
+}
+
+// `whole`: the turns a new lead reads (discussion()), not the preview's.
+void addProse(const QString& raw, Role role, QList<Turn>& turns, bool whole) {
     // An injected wrapper or resumed-session banner is dropped so the preview
     // opens on the real conversation.
-    if (role == Role::User && detail::isWrapper(detail::collapse(raw))) return;
+    if (const QString start = detail::collapse(raw);
+        role == Role::User && detail::isWrapper(start) && !(whole && isMessage(start)))
+        return;
     const QString text = raw.trimmed();
     if (!text.isEmpty()) turns.append({role, text});
 }
@@ -402,9 +413,9 @@ void addToolUse(const QJsonObject& input, QList<Turn>& turns) {
 
 // Only `text`/`input_text` prose and tool-call inputs. Codex's assistant
 // `output_text` is left out because the same reply arrives as agent_message.
-void collectContent(const QJsonValue& content, Role role, QList<Turn>& turns) {
+void collectContent(const QJsonValue& content, Role role, QList<Turn>& turns, bool whole) {
     if (content.isString()) {
-        addProse(content.toString(), role, turns);
+        addProse(content.toString(), role, turns, whole);
         return;
     }
     for (const QJsonValue& v : content.toArray()) {
@@ -412,7 +423,7 @@ void collectContent(const QJsonValue& content, Role role, QList<Turn>& turns) {
         const QString type = part.value(QLatin1String("type")).toString();
         if (type == QLatin1String("text") || type == QLatin1String("input_text")) {
             if (const QJsonValue t = part.value(QLatin1String("text")); t.isString())
-                addProse(t.toString(), role, turns);
+                addProse(t.toString(), role, turns, whole);
         } else if (type == QLatin1String("tool_use")) {
             if (const QJsonValue in = part.value(QLatin1String("input")); in.isObject())
                 addToolUse(in.toObject(), turns);
@@ -423,11 +434,11 @@ void collectContent(const QJsonValue& content, Role role, QList<Turn>& turns) {
     }
 }
 
-void appendTurns(const QJsonObject& object, QList<Turn>& turns) {
+void appendTurns(const QJsonObject& object, QList<Turn>& turns, bool whole = false) {
     if (detail::isAgyStep(object)) {
         const AgyStepText t = agyStepText(object);
-        addProse(t.user, Role::User, turns);
-        addProse(t.assistant, Role::Assistant, turns);
+        addProse(t.user, Role::User, turns, whole);
+        addProse(t.assistant, Role::Assistant, turns, whole);
         for (const QString& tool : t.tools) addTool(tool, turns);
         return;
     }
@@ -435,13 +446,13 @@ void appendTurns(const QJsonObject& object, QList<Turn>& turns) {
     if (type == QLatin1String("user") || type == QLatin1String("assistant")) {
         if (const QJsonValue m = object.value(QLatin1String("message")); m.isObject()) {
             collectContent(m.toObject().value(QLatin1String("content")),
-                           type == QLatin1String("user") ? Role::User : Role::Assistant, turns);
+                           type == QLatin1String("user") ? Role::User : Role::Assistant, turns, whole);
             return;
         }
     }
     if (const auto message = piMessage(object)) {
         const bool user = message->value(QLatin1String("role")).toString() == QLatin1String("user");
-        collectContent(message->value(QLatin1String("content")), user ? Role::User : Role::Assistant, turns);
+        collectContent(message->value(QLatin1String("content")), user ? Role::User : Role::Assistant, turns, whole);
         return;
     }
     const QJsonValue pv = object.value(QLatin1String("payload"));
@@ -450,10 +461,10 @@ void appendTurns(const QJsonObject& object, QList<Turn>& turns) {
     const QString ptype = payload.value(QLatin1String("type")).toString();
     if (ptype == QLatin1String("user_message") || ptype == QLatin1String("agent_message")) {
         if (const QJsonValue m = payload.value(QLatin1String("message")); m.isString())
-            addProse(m.toString(), ptype == QLatin1String("user_message") ? Role::User : Role::Assistant, turns);
+            addProse(m.toString(), ptype == QLatin1String("user_message") ? Role::User : Role::Assistant, turns, whole);
     } else if (ptype == QLatin1String("message")) {
         const bool assistant = payload.value(QLatin1String("role")).toString() == QLatin1String("assistant");
-        collectContent(payload.value(QLatin1String("content")), assistant ? Role::Assistant : Role::User, turns);
+        collectContent(payload.value(QLatin1String("content")), assistant ? Role::Assistant : Role::User, turns, whole);
     } else if (ptype == QLatin1String("function_call")) {
         QStringList pieces;
         if (const QJsonValue n = payload.value(QLatin1String("name")); n.isString()) pieces << n.toString();
@@ -477,6 +488,62 @@ QList<Turn> turns(const QString& logPath) {
         return true;
     });
     return out;
+}
+
+QList<Turn> discussion(const QString& logPath) {
+    QList<Turn> out;
+    QSet<qint64> agySteps;
+    forEachLine(logPath, std::numeric_limits<qint64>::max(), [&](const QByteArray& line, qint64, bool) {
+        auto object = detail::jsonObject(line);
+        if (!object) object = detail::jsonObject(QString::fromUtf8(line).toUtf8());
+        if (!object || (detail::isAgyStep(*object) && !firstSighting(*object, agySteps))) return true;
+        // Claude's own marks: a subagent's lines, text it put in itself, and
+        // its summary of what's all here.
+        for (const char* flag : {"isSidechain", "isMeta", "isCompactSummary"})
+            if (object->value(QLatin1String(flag)).toBool()) return true;
+        QList<Turn> found;
+        const QJsonObject attachment = object->value(QLatin1String("attachment")).toObject();
+        const QJsonObject payload = object->value(QLatin1String("payload")).toObject();
+        if (object->value(QLatin1String("type")).toString() == QLatin1String("attachment")) {
+            // Sent while Claude was working: logged as this alone.
+            if (attachment.value(QLatin1String("type")).toString() == QLatin1String("queued_command") &&
+                !attachment.value(QLatin1String("isMeta")).toBool())
+                collectContent(attachment.value(QLatin1String("prompt")), Role::User, found, true);
+        } else if (payload.value(QLatin1String("role")).toString() != QLatin1String("developer")) {
+            appendTurns(*object, found, true);
+        }
+        for (Turn& t : found) {
+            if (t.role == Role::Tool) continue;
+            // Codex logs each prompt twice over, on two channels.
+            if (!payload.isEmpty() && t.role == Role::User && !out.isEmpty() && out.last().role == t.role && out.last().text == t.text)
+                continue;
+            t.when = detail::lineTime(*object);
+            out.append(t);
+        }
+        return true;
+    });
+    return out;
+}
+
+QString discussionText(const QList<Turn>& turns, Agent agent) {
+    QString out;
+    for (const Turn& t : turns) {
+        const QString who = t.role == Role::Assistant                             ? agentLabel(agent)
+                            : t.text.startsWith(QLatin1String("<cortland"))       ? QStringLiteral("Cortland")
+                                                                                  : QStringLiteral("The person");
+        out += QStringLiteral("## %1%2\n\n%3\n\n")
+                   .arg(who, t.when.isValid() ? t.when.toUTC().toString(QStringLiteral(" · yyyy-MM-dd HH:mm 'UTC'")) : QString(), t.text);
+    }
+    return out;
+}
+
+QString cutMiddle(const QString& text, qsizetype first, qsizetype last) {
+    if (text.size() <= first + last) return text;
+    // Never between the halves of a surrogate pair.
+    qsizetype head = first, tail = text.size() - last;
+    if (text[head].isLowSurrogate()) --head;
+    if (text[tail].isLowSurrogate()) ++tail;
+    return text.left(head) + QStringLiteral("\n\n[… %1 characters left out here …]\n\n").arg(tail - head) + text.mid(tail);
 }
 
 Opening opening(const QString& logPath, qsizetype maxChars) {

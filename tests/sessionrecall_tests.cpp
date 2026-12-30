@@ -1613,6 +1613,99 @@ private slots:
         QVERIFY(t[0].text.endsWith(" after"));
     }
 
+    // What a new lead reads (docs/queue.md, "New lead"): all that was said, with
+    // what the preview leaves out, and no tool calls, output or subagents.
+    void leadDiscussionHasWhatALeadNeeds() {
+        using transcript::Role;
+        auto user = [](const QString& text, const QJsonObject& more = {}) {
+            QJsonObject o{{"type", "user"}, {"timestamp", "2026-12-28T21:04:05.000Z"},
+                          {"message", QJsonObject{{"role", "user"}, {"content", text}}}};
+            for (auto it = more.begin(); it != more.end(); ++it) o[it.key()] = it.value();
+            return o;
+        };
+        auto agent = [](const QJsonObject& part) {
+            return QJsonObject{{"type", "assistant"}, {"message", QJsonObject{{"role", "assistant"}, {"content", QJsonArray{part}}}}};
+        };
+        auto queued = [](const QJsonValue& prompt) {
+            return QJsonObject{{"type", "attachment"}, {"timestamp", "2026-12-28T21:06:00.000Z"},
+                               {"attachment", QJsonObject{{"type", "queued_command"}, {"prompt", prompt}}}};
+        };
+        const QString question = "<cortland from=\"tk1.1\" kind=\"question\">\nMerge from the card?\n</cortland>";
+        const QString pasted = "<pasted_content id=\"1\">\nthe old spec\n</pasted_content> do this";
+        const QString path = writeLog(jsonl({
+            user("Plan the search work"),
+            agent({{"type", "text"}, {"text", "Which index?"}}),
+            queued("Mid-turn: keep it local"),
+            queued(QJsonArray{QJsonObject{{"type", "text"}, {"text", "and small"}}}),
+            queued("<task-notification>shell done</task-notification>"),
+            agent({{"type", "tool_use"}, {"input", QJsonObject{{"command", "grep TOOLCALL"}}}}),
+            QJsonObject{{"type", "user"}, {"message", QJsonObject{{"role", "user"}, {"content", QJsonArray{
+                QJsonObject{{"type", "tool_result"}, {"content", "TOOLOUTPUT"}}}}}}},
+            user(question), user(pasted), user("<system-reminder>REMINDER</system-reminder>"),
+            user("SUBAGENT", {{"isSidechain", true}}), user("INJECTED", {{"isMeta", true}}),
+        }));
+        const auto turns = transcript::discussion(path);
+        QStringList texts;
+        for (const auto& t : turns) texts << t.text;
+        QCOMPARE(texts, (QStringList{"Plan the search work", "Which index?", "Mid-turn: keep it local", "and small", question, pasted}));
+        QCOMPARE(turns[1].role, Role::Assistant);
+        QCOMPARE(turns[2].role, Role::User);
+        QCOMPARE(turns[0].when, QDateTime(QDate(2026, 12, 28), QTime(21, 4, 5), QTimeZone::UTC));
+        const QString text = transcript::discussionText(turns, Agent::Claude);
+        QVERIFY(text.startsWith("## The person · 2026-12-28 21:04 UTC\n\nPlan the search work\n\n## Claude\n\nWhich index?\n\n"));
+        QVERIFY(text.contains("## Cortland · 2026-12-28 21:04 UTC\n\n" + question));
+        for (const char* out : {"TOOLCALL", "TOOLOUTPUT", "SUBAGENT", "REMINDER", "INJECTED", "shell done"})
+            QVERIFY2(!text.contains(out), out);
+        // The preview is as it was.
+        QStringList shown;
+        for (const auto& t : transcript::turns(path)) shown << t.text;
+        QVERIFY(!shown.contains(question) && !shown.contains(pasted) && !shown.contains("and small"));
+
+        // Codex: each prompt once, though it's logged on two channels.
+        auto item = [](const char* type, const QJsonObject& payload) { return QJsonObject{{"type", type}, {"payload", payload}}; };
+        auto said = [&](const char* role, const char* text) {
+            return item("response_item", {{"type", "message"}, {"role", role},
+                                          {"content", QJsonArray{QJsonObject{{"type", "input_text"}, {"text", text}}}}});
+        };
+        const QString codexLog = writeLog(jsonl({
+            said("developer", "SETUP"), said("user", "Plan it"),
+            item("event_msg", {{"type", "user_message"}, {"message", "Plan it"}}),
+            item("event_msg", {{"type", "agent_message"}, {"message", "Planned"}}),
+            item("response_item", {{"type", "function_call"}, {"name", "shell"}, {"arguments", "TOOLCALL"}}),
+            item("response_item", {{"type", "function_call_output"}, {"output", "TOOLOUTPUT"}}),
+        }), "codex-lead.jsonl");
+        QCOMPARE(transcript::discussionText(transcript::discussion(codexLog), Agent::Codex),
+                 QStringLiteral("## The person\n\nPlan it\n\n## Codex\n\nPlanned\n\n"));
+
+        // The cut: the start and the end, saying how much went.
+        QCOMPARE(transcript::cutMiddle("abcdef", 2, 4), QStringLiteral("abcdef"));
+        QCOMPARE(transcript::cutMiddle("ab" + QString(500, 'x') + "cdef", 2, 4),
+                 QStringLiteral("ab\n\n[… 500 characters left out here …]\n\ncdef"));
+    }
+
+    // A conversation's log by its id alone, only as a plain file in its agent's folders.
+    void conversationIsFoundByItsIdNotThroughLinks() {
+        const Roots roots = Roots::forHome(tmp("home"));
+        const QString path = writeClaudeLog("-w-app", "aaaa-1", "/w/app", "hello");
+        const HeldLog held = findConversation("claude:aaaa-1", roots);
+        QVERIFY(held.ok());
+        QCOMPARE(held.logPath, path);
+        QCOMPARE(conversationFolder(held), QStringLiteral("/w/app"));
+        QCOMPARE(transcript::discussion(held.path()).size(), 1);
+        writeFile(tmp("home/.codex/sessions/2026/12/28/rollout-2026-12-28T10-00-00-bbbb-2.jsonl"),
+                  jsonl({QJsonObject{{"type", "session_meta"}, {"payload", QJsonObject{{"cwd", "/w/codex"}}}}}));
+        QCOMPARE(conversationFolder(findConversation("codex:bbbb-2", roots)), QStringLiteral("/w/codex"));
+
+        writeFile(tmp("secret.jsonl"), jsonl({QJsonObject{{"type", "user"}}}));
+        QVERIFY(QFile::link(tmp("secret.jsonl"), tmp("home/.claude/projects/-w-app/cccc-3.jsonl")));
+        QDir().mkpath(tmp("elsewhere"));
+        writeFile(tmp("elsewhere/dddd-4.jsonl"), "{}\n");
+        QVERIFY(QFile::link(tmp("elsewhere"), tmp("home/.claude/projects/-w-link")));
+        for (const char* id : {"claude:cccc-3", "claude:dddd-4", "claude:../../../secret", "claude:/etc/passwd",
+                               "claude:", "codex:aaaa-1", "aaaa-1", ""})
+            QVERIFY2(!findConversation(id, roots).ok(), id);
+    }
+
     void emptyAndUnreadableFilesYieldNoTurns() {
         QVERIFY(transcript::turns(writeLog("", "empty.jsonl")).isEmpty());
         QVERIFY(transcript::turns(tmp("does-not-exist.jsonl")).isEmpty());

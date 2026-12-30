@@ -22,6 +22,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
+#include <QMap>
 #include <QObject>
 #include <QPointer>
 #include <QSet>
@@ -992,6 +993,7 @@ private:
     void queueWorkerCost(const QString& paneId, double costUsd);
     QTimer* m_queueClock = nullptr;
     QTimer* m_queueLeadWatch = nullptr;  // queueWatchLeads
+    QTimer* m_newLeadWatch = nullptr;    // queueLookAtNewLeads
     QJsonArray m_queueLedTold;           // queuePushLed
     QTimer* m_queueLook = nullptr;       // queueLookForQueues
     QSet<QString> m_queueLooked;         // the directories it looked in
@@ -1264,7 +1266,8 @@ private:
     queue::LeadPane queueLeadPane(const queue::Item& item, const QString& workerPane) const;
     // `lead_pane` (docs/protocol.md): where `item`'s questions would go now,
     // {pane, label, open, agent, moved?}. It moves nothing. Empty without a lead.
-    QJsonObject queueLeadJson(const queue::Item& item) const;
+    // `starting` while a new lead takes over from that one (queue_new_lead).
+    QJsonObject queueLeadJson(const QString& root, const queue::Item& item) const;
     // Looks at these leads every second (panes and processes only, no files)
     // while a window or a subscriber is there, and says the queue changed when
     // one's pane closed, its agent ended, or either came back. `items`:
@@ -1333,6 +1336,39 @@ private:
     // to `to`, with its conversation; a question waiting on the old lead is
     // asked of the new one (none: it's yours). queue_set_lead's reply.
     QJsonObject queueSetLead(const QString& root, const QString& id, const QString& to);
+    // The move itself, of exactly these; `out` gets moved, asked and yours.
+    // Returns why it failed, or nothing.
+    QString queueGiveLead(const QString& root, QList<queue::Stack> stacks, QList<queue::Item> items, const QString& to,
+                          QJsonObject* out);
+    // New lead (docs/queue.md, "New lead"; daemonqueue_newlead.cpp): opens an
+    // agent that takes over everything unfinished that `id`'s closed lead led.
+    // Yours, never an agent's.
+    struct NewLead {
+        QString root;
+        QString old;        // the lead it replaces
+        QString pane;       // its own; empty until it's open
+        QString dir;        // its files, removed with its pane
+        QString workspace;  // the sandbox's it must have, when the old lead had one
+        QString since;      // when this step began
+        int items = 0;
+        bool discussion = false;
+        bool leads = false;   // its agent runs, and the lead is its
+        bool worked = false;  // its first turn was seen
+        bool done = false;    // its first turn ended: any other lead from here on
+        qint64 openedMs = 0;
+        QJsonObject json() const;  // what a cortlandd that takes over needs
+    };
+    QMap<QString, NewLead> m_newLeads;  // by its folder's name
+    void queueNewLead(IpcConnection* conn, const QString& root, const QString& id);
+    // The one that starts in place of `lead`, or is it.
+    const NewLead* queueStartingLead(const QString& root, const QString& lead) const;
+    void queueSaveNewLead(const NewLead& n) const;
+    void queueForgetNewLead(const QString& key);  // and its files
+    void queueNewLeadGone(const QString& paneId);
+    // Gives it the lead once its agent runs, and sees its first turn end.
+    void queueLookAtNewLeads();
+    // At start: those whose pane was taken over, and the rest's files removed.
+    void queueRecoverNewLeads();
     // The panes that may lead (queue_lead_panes): live, an agent, no task's worker or reviewer.
     QJsonArray queueLeadCandidates() const;
     // Ask an agent (docs/queue.md, "Ask an agent"): a draft of your answer to

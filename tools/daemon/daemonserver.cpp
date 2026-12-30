@@ -645,6 +645,8 @@ bool DaemonServer::finishListen(int fd) {
         logMessage(QStringLiteral("cortlandd"), QStringLiteral("warning: control socket failed: %1").arg(m_lastError));
     }
     updateIdleTimer();
+    // Once a takeover has its panes.
+    QTimer::singleShot(0, this, &DaemonServer::queueRecoverNewLeads);
     logMessage(QStringLiteral("cortlandd"),
                QStringLiteral("listening on %1 (proto v%2, build %3)")
                    .arg(m_socketPath)
@@ -1943,6 +1945,7 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
         s->pty = nullptr;
     }
     queueDrafterGone(s->paneId());
+    queueNewLeadGone(s->paneId());
     agentChanged(s);
     pruneExitedSessions();
     scheduleExitedPrune();
@@ -2063,6 +2066,7 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     if (silent) {
         queueWorkerSessionGone(pid);
         queueDrafterGone(pid);
+        queueNewLeadGone(pid);
     }
     forgetPaneTaskState(pid);
     pushStateEvent({{QStringLiteral("kind"), QStringLiteral("session_closed")},

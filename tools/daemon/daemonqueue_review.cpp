@@ -913,7 +913,7 @@ queue::LeadPane DaemonServer::queueLeadPane(const queue::Item& item, const QStri
     return lp;
 }
 
-QJsonObject DaemonServer::queueLeadJson(const queue::Item& item) const {
+QJsonObject DaemonServer::queueLeadJson(const QString& root, const queue::Item& item) const {
     const QString lead = queue::leadOf(item);
     if (lead.isEmpty()) return {};
     const queue::LeadPane lp = queueLeadPane(item, queueWorkerPane(item));
@@ -925,6 +925,22 @@ QJsonObject DaemonServer::queueLeadJson(const queue::Item& item) const {
                   {QStringLiteral("open"), lp.live || moved},
                   {QStringLiteral("agent"), route.toLead}};
     if (moved) o[QStringLiteral("moved")] = true;
+    if (const NewLead* n = queueStartingLead(root, lead); n && !moved) {
+        if (!n->pane.isEmpty()) {
+            const DaemonSession* s = findSessionByPaneId(n->pane);
+            o[QStringLiteral("pane")] = n->pane;
+            o[QStringLiteral("label")] = senderLabel(n->pane);
+            o[QStringLiteral("open")] = true;
+            o[QStringLiteral("agent")] = s && !s->exited && s->runsAgent();
+        }
+        o[QStringLiteral("starting")] =
+            QJsonObject{{QStringLiteral("step"), n->pane.isEmpty() ? QStringLiteral("gathering") : QStringLiteral("reading")},
+                        {QStringLiteral("discussion"), n->discussion},
+                        {QStringLiteral("items"), n->items},
+                        {QStringLiteral("since"), n->since}};
+    } else if (!route.toLead) {
+        o[QStringLiteral("new_lead")] = true;
+    }
     return o;
 }
 
@@ -936,7 +952,7 @@ void DaemonServer::queueWatchLeads(const QString& root, const QJsonArray& items)
         const queue::Item it = queue::leadItem(v.toObject());
         const QString key = QStringList{it.lead, it.leadConversation, it.leadWorkspace}.join(QLatin1Char('\n'));
         if (now.contains(key)) continue;
-        const QJsonObject o = queueLeadJson(it);
+        const QJsonObject o = queueLeadJson(root, it);
         // Another window was told otherwise.
         if (const auto was = run.leads.constFind(key); was != run.leads.cend() && was->told != o) changed = true;
         now.insert(key, {it, o});
@@ -965,7 +981,7 @@ void DaemonServer::queueCheckLeads() {
         bool moved = false;
         for (QueueRunner::LeadSeen& seen : r->leads) {
             any = true;
-            const QJsonObject o = queueLeadJson(seen.item);
+            const QJsonObject o = queueLeadJson(r.key(), seen.item);
             if (o == seen.told) continue;
             seen.told = o;
             moved = true;
@@ -1027,7 +1043,7 @@ QJsonArray DaemonServer::queueLedNow() const {
         for (const QJsonValue& v : m_queues.constFind(root)->led) {
             QJsonObject o = v.toObject();
             const queue::Item it = queue::leadItem(o.take(QStringLiteral("_lead")).toObject());
-            const QJsonObject lead = queueLeadJson(it);
+            const QJsonObject lead = queueLeadJson(root, it);
             if (!lead.value(QStringLiteral("open")).toBool()) continue;
             o[QStringLiteral("root")] = root;
             o[QStringLiteral("lead")] = lead.value(QStringLiteral("pane"));
@@ -1305,6 +1321,15 @@ QJsonObject DaemonServer::queueSetLead(const QString& root, const QString& id, c
         for (const queue::Item& x : queue::loadItems(qdir))
             if (x.stack == st->id && unfinished(x)) items << x;
 
+    QJsonObject out{{QStringLiteral("id"), id}, {QStringLiteral("lead"), to}};
+    if (st) out[QStringLiteral("stack")] = st->id;
+    const QString e = queueGiveLead(root, st ? QList<queue::Stack>{*st} : QList<queue::Stack>{}, items, to, &out);
+    return e.isEmpty() ? qOk(out) : qFail(e);
+}
+
+QString DaemonServer::queueGiveLead(const QString& root, QList<queue::Stack> stacks, QList<queue::Item> items, const QString& to,
+                                    QJsonObject* out) {
+    const QString qdir = queue::queueDir(root);
     QString conversation, workspace;
     queueRecordLeadConversation(to, conversation, workspace);
     const bool none = to == QLatin1String(queue::kNoLead);
@@ -1312,21 +1337,24 @@ QJsonObject DaemonServer::queueSetLead(const QString& root, const QString& id, c
         return p.isEmpty() || p == QLatin1String(queue::kNoLead) ? QStringLiteral("none") : shortIdOf(p);
     };
     QString error;
-    if (st) {
-        st->lead = to;
-        st->leadConversation = conversation;
-        st->leadWorkspace = workspace;
-        if (!queue::saveStack(qdir, *st, &error)) return qFail(error);
+    // The conversation it was planned in stays known, whoever leads next.
+    auto give = [&](auto& x) {
+        if (x.lead.trimmed() != to && x.leadDiscussion.isEmpty()) x.leadDiscussion = x.leadConversation;
+        x.lead = to;
+        x.leadConversation = conversation;
+        x.leadWorkspace = workspace;
+    };
+    for (queue::Stack& st : stacks) {
+        give(st);
+        if (!queue::saveStack(qdir, st, &error)) return error;
     }
     QJsonArray moved, asked, yours;
     QList<queue::Item> reask;
     for (queue::Item& x : items) {
         const QString from = queue::leadOf(x);
         const QString was = from.isEmpty() ? QStringLiteral("none") : from;
-        x.lead = to;
-        x.leadConversation = conversation;
-        x.leadWorkspace = workspace;
-        if (!queue::saveItem(qdir, x, &error)) return qFail(error);
+        give(x);
+        if (!queue::saveItem(qdir, x, &error)) return error;
         if (was == to) continue;
         moved << x.id;
         const QString text = queue::leadMovedText(paneText(from), paneText(to), QStringLiteral("set by you"));
@@ -1368,12 +1396,11 @@ QJsonObject DaemonServer::queueSetLead(const QString& root, const QString& id, c
         (x.leadAsked.isEmpty() ? yours : asked) << x.id;
     }
     queueChanged(root);
-    QJsonObject out{{QStringLiteral("id"), id}, {QStringLiteral("lead"), to}, {QStringLiteral("moved"), moved}};
-    if (st) out[QStringLiteral("stack")] = st->id;
-    if (!conversation.isEmpty()) out[QStringLiteral("lead_conversation")] = conversation;
-    if (!asked.isEmpty()) out[QStringLiteral("asked")] = asked;
-    if (!yours.isEmpty()) out[QStringLiteral("yours")] = yours;
-    return qOk(out);
+    (*out)[QStringLiteral("moved")] = moved;
+    if (!conversation.isEmpty()) (*out)[QStringLiteral("lead_conversation")] = conversation;
+    if (!asked.isEmpty()) (*out)[QStringLiteral("asked")] = asked;
+    if (!yours.isEmpty()) (*out)[QStringLiteral("yours")] = yours;
+    return {};
 }
 
 void DaemonServer::queueLeadFallback(const QString& root, queue::Item& item, const QString& note, const QString& kind,

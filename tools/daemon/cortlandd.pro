@@ -79,6 +79,7 @@ SOURCES += \
     daemonqueue_rpc.cpp \
     daemonqueue_runner.cpp \
     daemonqueue_review.cpp \
+    daemonqueue_newlead.cpp \
     daemonqueue_integration.cpp \
     daemonqueue_pr.cpp \
     daemonqueue_audit.cpp \
@@ -119,6 +120,7 @@ SOURCES += \
     ../../src/searchcore.cpp \
     ../../src/shellintegration.cpp \
     ../../src/taskboard.cpp \
+    ../../src/sessionrecall_scan.cpp ../../src/sessionrecall_search.cpp \
     ../../src/queue.cpp \
     ../../src/queuetimeline.cpp \
     ../../src/agentactivity.cpp \

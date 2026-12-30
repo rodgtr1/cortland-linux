@@ -2022,7 +2022,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QStringLiteral("queue_decide"), QStringLiteral("queue_propose"), QStringLiteral("queue_proposal_add"),
         QStringLiteral("queue_proposal_change"), QStringLiteral("queue_proposal_discard"),
         QStringLiteral("queue_ask_agent"), QStringLiteral("queue_draft"), QStringLiteral("queue_resume"),
-        QStringLiteral("queue_set_lead"), QStringLiteral("queue_lead_panes"), QStringLiteral("queue_recheck"),
+        QStringLiteral("queue_set_lead"), QStringLiteral("queue_new_lead"), QStringLiteral("queue_lead_panes"), QStringLiteral("queue_recheck"),
         QStringLiteral("queue_update_base"), QStringLiteral("queue_unready"), QStringLiteral("queue_unsent_clear"),
         QStringLiteral("queue_merge_check"), QStringLiteral("queue_merge_output"), QStringLiteral("queue_audit"),
         QStringLiteral("queue_overview"),

@@ -4,7 +4,8 @@ import "AgentColors.js" as AgentColors
 
 // Who leads a stack or an item (docs/queue.md, "The lead"), from cortlandd's
 // lead_pane: "Lead: ● Plan search work · idle", which goes to that pane when
-// tapped, or why questions come to you, with Change lead… beside it. The
+// tapped, or why questions come to you, with New lead beside it (Change lead…
+// from a cortlandd without it), and how far a new lead is. The
 // state is the window's own (the Agents panel's row for that pane), so a
 // lead's turns don't reload the queue. On a stack's track and in the drawer.
 Item {
@@ -40,18 +41,38 @@ Item {
         function onRowsRemoved() { lead.look() }
     }
     readonly property string stateText: row.stateWord || ""
-    readonly property string problem: !leadPane || led ? ""
+    // A new lead that takes over: from the click here, then as cortlandd says.
+    // While it needs you, its state says so instead.
+    readonly property var asked: (leadPane && qv.newLeads[leadPane.pane]) || null
+    readonly property var starting: !leadPane || (led && (row.bucketName === "asking" || row.bucketName === "approval")) ? null
+        : leadPane.starting || (asked && !asked.error ? { step: "gathering" } : null)
+    readonly property string startingText: {
+        if (!starting) return ""
+        if (starting.step !== "reading") return qsTr("New lead · gathering the discussion…")
+        const items = starting.items === 1 ? qsTr("1 item") : qsTr("%1 items").arg(starting.items)
+        return (starting.discussion ? qsTr("New lead · reading the discussion and %1") : qsTr("New lead · reading %1")).arg(items)
+            + " · " + qv.elapsedText(Math.max(nowMs, Date.now()) - Date.parse(starting.since))
+    }
+    property real nowMs: Date.now()
+    Timer {
+        interval: 1000
+        repeat: true
+        running: lead.visible && !!lead.starting && lead.starting.step === "reading"
+        onTriggered: lead.nowMs = Date.now()
+    }
+    readonly property string problem: !leadPane || led || starting ? ""
+        : asks && asked && asked.error ? qsTr("Couldn't start a new lead: %1").arg(asked.error)
         : !asks ? (leadPane.open ? qsTr("No agent in the lead's pane") : qsTr("Lead closed"))
         : leadPane.open ? qsTr("No agent in the lead's pane · questions come to you")
                         : qsTr("Lead closed · questions come to you")
 
     visible: !!leadPane
-    implicitHeight: !leadPane ? 0 : led ? open.height : closed.height
+    implicitHeight: !leadPane ? 0 : starting ? startingLine.height : led ? open.height : closed.height
     height: implicitHeight
 
     Item {
         id: open
-        visible: lead.led
+        visible: lead.led && !lead.starting
         // As wide as what it says, so a tap beside it isn't one on it.
         width: Math.min(lead.width, Math.max(label.x + label.width, stateLabel.x + stateLabel.width))
         height: stacked ? stateLabel.y + stateLabel.height : label.height
@@ -116,9 +137,52 @@ Item {
     }
     function go() { if (led) qv.goToPane(leadPane.pane) }
 
+    Item {
+        id: startingLine
+        readonly property bool opens: !!lead.starting && lead.starting.step === "reading"
+        visible: !!lead.starting
+        width: Math.min(lead.width, words.x + words.width)
+        height: words.height
+        Rectangle {
+            id: pulse
+            objectName: lead.objectName + ":pulse"
+            y: (words.height / Math.max(1, words.lineCount) - height) / 2
+            width: lead.qv.px(8); height: width; radius: width / 2
+            color: lead.qv.cRunning
+            SequentialAnimation on opacity {
+                running: startingLine.visible
+                loops: Animation.Infinite
+                NumberAnimation { from: 1.0; to: 0.3; duration: 900; easing.type: Easing.InOutSine }
+                NumberAnimation { from: 0.3; to: 1.0; duration: 900; easing.type: Easing.InOutSine }
+            }
+        }
+        Text {
+            id: words
+            objectName: lead.objectName + ":starting"
+            x: pulse.width + lead.qv.px(5)
+            width: Math.min(implicitWidth, lead.width - x)
+            text: lead.startingText
+            wrapMode: Text.WordWrap
+            color: startingLine.opens && startingHover.hovered ? lead.qv.cText : lead.qv.cSub
+            font.pixelSize: lead.qv.px(lead.size)
+            font.underline: startingLine.opens && startingHover.hovered
+        }
+        Accessible.role: startingLine.opens ? Accessible.Button : Accessible.StaticText
+        Accessible.name: words.text
+        Accessible.onPressAction: startingLine.go()
+        function go() { if (opens) lead.qv.goToPane(lead.leadPane.pane) }
+        HoverHandler { id: startingHover; cursorShape: startingLine.opens ? Qt.PointingHandCursor : Qt.ArrowCursor }
+        TapHandler {
+            enabled: startingLine.opens
+            gesturePolicy: TapHandler.ReleaseWithinBounds
+            onPressedChanged: lead.qv.press(pressed)
+            onTapped: startingLine.go()
+        }
+    }
+
     Flow {
         id: closed
-        visible: !!lead.leadPane && !lead.led
+        visible: !!lead.leadPane && !lead.led && !lead.starting
         width: lead.width
         spacing: lead.qv.px(6)
         Text {
@@ -136,8 +200,13 @@ Item {
             shown: lead.canChange
             size: 24
             maxWidth: lead.width
-            text: qsTr("Change lead\u2026")
-            onClicked: lead.qv.changeLead(lead.target, change)
+            // An older cortlandd can't start one.
+            readonly property bool starts: !!lead.leadPane && !!lead.leadPane.new_lead
+            text: starts ? qsTr("New lead") : qsTr("Change lead\u2026")
+            ToolTip.visible: starts && hovered
+            ToolTip.delay: 600
+            ToolTip.text: qsTr("Starts an agent that reads the original discussion and these items, then leads them")
+            onClicked: starts ? lead.qv.newLead(lead.target.id, lead.leadPane.pane) : lead.qv.changeLead(lead.target, change)
         }
     }
 }
