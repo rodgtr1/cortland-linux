@@ -112,13 +112,13 @@ QJsonObject itemDiff(const QString& root, const QString& id, const std::optional
     if (!it) return qFail(why.isEmpty() ? QStringLiteral("No queue item %1 in %2").arg(id, root) : why);
     if (it->branch.isEmpty()) return qFail(QStringLiteral("%1 has no branch yet, so there's no diff").arg(id));
     // Both ends resolved once: the branch or its base may move meanwhile.
-    const QString commit = branchCommit(root, QStringLiteral("refs/heads/") + it->branch);
+    const QString commit = branchCommit(root, QStringLiteral("refs/heads/") + it->branch, Fetch::Never);
     if (commit.isEmpty()) return qFail(QStringLiteral("%1's branch %2 is gone, so there's no diff").arg(id, it->branch));
     if (it->base.isEmpty()) return qFail(QStringLiteral("%1 has no base branch recorded, so there's no diff").arg(id));
-    const QString baseCommit = branchCommit(root, it->base);
+    const QString baseCommit = branchCommit(root, it->base, Fetch::Never);
     if (baseCommit.isEmpty()) return qFail(QStringLiteral("%1's base %2 is gone, so there's no diff").arg(id, it->base));
     // Where the branch left its base, as `base...branch` has it.
-    const Git mb = git(root, {QStringLiteral("merge-base"), baseCommit, commit});
+    const Git mb = git(root, {QStringLiteral("merge-base"), baseCommit, commit}, 60000, Fetch::Never);
     const QString from = mb.out.section(QLatin1Char('\n'), 0, 0).trimmed();
     if (!mb.ok || !isCommitId(from))
         return qFail(QStringLiteral("%1's branch %2 and its base %3 have no commit in common, so there's no diff")
@@ -133,7 +133,7 @@ QJsonObject itemDiff(const QString& root, const QString& id, const std::optional
                                    QStringLiteral("--ignore-submodules=none"), QStringLiteral("--submodule=short"),
                                    QStringLiteral("--src-prefix=a/"), QStringLiteral("--dst-prefix=b/")} +
                            what + QStringList{from, commit, QStringLiteral("--")} + only,
-                       max, cut);
+                       max, cut, 60000, Fetch::Never);
     };
     auto failed = [&](const GitHead& g) {
         const QString last = g.err.trimmed().section(QLatin1Char('\n'), -1);

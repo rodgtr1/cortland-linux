@@ -80,6 +80,7 @@
 #include "allowedhosts.h"
 #include "egressproxy.h"
 #include "egressrig.h"
+#include "forgedgraph.h"
 #include "sandboxnet.h"
 #include "sandboxproxy.h"
 #include "searchmodel.h"
@@ -397,6 +398,9 @@ struct QueueWindow {
     // starts an agent: busy, so mail is typed into them.
     bool commandPanes = false;
     QStringList env;
+    // With runCommands: start each pane as the real window does (panelaunch),
+    // with its request's env and sandbox.
+    std::function<panelaunch::Result(const QJsonObject& req, const QString& paneId, const QString& cwd)> launchPane;
     // How long to wait before answering a pane_split (0: at once), as a
     // window opening the pane slowly.
     std::function<int(const QJsonObject&)> splitDelay;
@@ -487,8 +491,15 @@ struct QueueWindow {
             if (commandPanes && runCommands && !argv.isEmpty())
                 meta[QStringLiteral("argv")] = QJsonArray::fromStringList(argv);
             if (paneMeta) paneMeta(argv, meta);
-            pty->setSpawnMetadata(meta);
-            if (runCommands && !argv.isEmpty())
+            if (launchPane) {
+                const panelaunch::Result l = launchPane(req, paneId, cwd);
+                if (l.sandboxRoot.isEmpty() == req.value(QStringLiteral("sandbox")).toBool()) qWarning("pane: %s", qPrintable(l.error));
+                meta[QStringLiteral("sandbox")] = !l.sandboxRoot.isEmpty();
+                meta[QStringLiteral("sandboxRoot")] = l.sandboxRoot;
+                meta[QStringLiteral("sandboxGitCommonDir")] = l.sandboxGitCommonDir;
+                pty->setSpawnMetadata(meta);
+                pty->start(l.program, l.args, l.workingDirectory, l.mergedEnv, 80, 24, 0, 0);
+            } else if (pty->setSpawnMetadata(meta); runCommands && !argv.isEmpty())
                 pty->start(argv.first(), argv.mid(1), cwd,
                            env + QStringList{QStringLiteral("CORTLAND_PANE_ID=") + paneId}, 80, 24, 0, 0);
             else
@@ -8671,6 +8682,128 @@ private slots:
         QVERIFY(error(ask(QStringLiteral("../x"))).contains(QStringLiteral("needs an item id")));
     }
 
+    // The diff is of the commits a push sends: not of a replacement ref's
+    // stand-in, nor from where a grafts file or a forged commit graph would
+    // have the branch leave main.
+    void queueItemDiffShowsTheRealCommit() {
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\n");
+        auto git = [&](const QString& args) { return QString::fromUtf8(rig.git(args.split(QLatin1Char(' ')))).trimmed(); };
+        const QString id = QStringLiteral("qreal"), branch = QStringLiteral("queue/qreal");
+        git(QStringLiteral("checkout -qb ") + branch);
+        for (const char* name : {"first.txt", "second.txt"}) {
+            rig.write(QStringLiteral("repo/") + QLatin1String(name), "new\n");
+            git(QStringLiteral("add -A"));
+            git(QStringLiteral("commit -qm ") + QLatin1String(name));
+        }
+        const QString second = git(QStringLiteral("rev-parse HEAD")), first = git(QStringLiteral("rev-parse HEAD~1"));
+        git(QStringLiteral("checkout -q main"));
+        git(QStringLiteral("commit -q --allow-empty -m later"));
+        const QString base = git(QStringLiteral("rev-parse main"));
+
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString root = QFileInfo(rig.repo).canonicalFilePath(), qdir = queue::queueDir(root);
+        QVERIFY(QDir().mkpath(qdir));
+        queue::Item it;
+        it.id = id;
+        it.title = QStringLiteral("Item");
+        it.state = queue::State::Review;
+        it.branch = branch;
+        it.base = QStringLiteral("main");
+        QVERIFY(queue::saveItem(qdir, it));
+        auto ask = [&] {
+            return rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_item_diff")}, {QStringLiteral("id"), id},
+                            {QStringLiteral("cwd"), root}})
+                .value(QStringLiteral("result")).toObject();
+        };
+        // What plain git says the item changes, by queue_item_diff's commands.
+        auto plain = [&] {
+            const QString from = git(QStringLiteral("merge-base main ") + branch);
+            return git(QStringLiteral("diff-tree -r --name-only %1 %2").arg(from, second));
+        };
+        const QString both = QStringLiteral("first.txt\nsecond.txt");
+        const QJsonObject real = ask();
+        QCOMPARE(real.value(QStringLiteral("commit")).toString(), second);
+        QCOMPARE(real.value(QStringLiteral("files")).toArray().size(), 2);
+        const QString patch = real.value(QStringLiteral("patch")).toString();
+        QVERIFY(patch.contains(QStringLiteral("b/first.txt")) && patch.contains(QStringLiteral("b/second.txt")));
+        QCOMPARE(plain(), both);
+
+        const QString harmless = git(QStringLiteral("commit-tree main^{tree} -p main -m harmless"));
+        git(QStringLiteral("replace %1 %2").arg(second, harmless));
+        QCOMPARE(plain(), QString());  // plain git is fooled
+        QCOMPARE(ask(), real);
+        git(QStringLiteral("replace -d ") + second);
+        QCOMPARE(plain(), both);
+
+        rig.write(QStringLiteral("repo/.git/info/grafts"), (base + QLatin1Char(' ') + first + QLatin1Char('\n')).toUtf8());
+        QCOMPARE(plain(), QStringLiteral("second.txt"));  // and so
+        QCOMPARE(ask(), real);
+        rig.remove(QStringLiteral("repo/.git/info/grafts"));
+        QCOMPARE(plain(), both);
+
+        git(QStringLiteral("commit-graph write --reachable"));
+        QVERIFY(forgeCommitGraph(rig.repo + QStringLiteral("/.git/objects/info/commit-graph"), base, first));
+        QCOMPARE(plain(), QStringLiteral("second.txt"));  // and so
+        QCOMPARE(ask(), real);
+    }
+
+    // In a partial clone, what's missing isn't fetched for a diff: it fails.
+    void queueItemDiffFetchesNothing() {
+        const QString version = QString::fromUtf8([] {
+            QProcess p;
+            p.start(QStringLiteral("git"), {QStringLiteral("version")});
+            p.waitForFinished();
+            return p.readAllStandardOutput();
+        }());
+        const auto v = QRegularExpression(QStringLiteral("(\\d+)\\.(\\d+)")).match(version);
+        if (v.captured(1).toInt() * 1000 + v.captured(2).toInt() < 2045) QSKIP("git is older than 2.45, which has no GIT_NO_LAZY_FETCH");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\n");
+        auto git = [&](const QStringList& args) { return QString::fromUtf8(rig.git(args)).trimmed(); };
+        git({"checkout", "-qb", "queue/qpart"});
+        rig.write(QStringLiteral("repo/code.txt"), "start\nmore\n");
+        git({"commit", "-qam", "work"});
+        git({"checkout", "-q", "main"});
+        git({"config", "uploadpack.allowFilter", "true"});
+        git({"config", "uploadpack.allowAnySHA1InWant", "true"});
+        const QString origin = rig.repo, clone = rig.dir.filePath(QStringLiteral("clone"));
+        git({"clone", "-q", "--filter=blob:none", "--no-checkout", "file://" + origin, clone});
+        rig.repo = QFileInfo(clone).canonicalFilePath();
+        git({"branch", "queue/qpart", "origin/queue/qpart"});
+        const QStringList missing{"rev-list", "--objects", "--missing=print", "--all"};
+        QVERIFY(git(missing).contains(QLatin1Char('?')));
+
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        const QString qdir = queue::queueDir(rig.repo);
+        QVERIFY(QDir().mkpath(qdir));
+        queue::Item it;
+        it.id = QStringLiteral("qpart");
+        it.title = QStringLiteral("Item");
+        it.state = queue::State::Review;
+        it.branch = QStringLiteral("queue/qpart");
+        it.base = QStringLiteral("main");
+        QVERIFY(queue::saveItem(qdir, it));
+        auto ask = [&] {
+            return rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_item_diff")}, {QStringLiteral("id"), it.id},
+                            {QStringLiteral("cwd"), rig.repo}});
+        };
+        const QString before = git(missing);
+        const QJsonObject r = ask();
+        QVERIFY(!r.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(r.value(QStringLiteral("error")).toString().startsWith(QStringLiteral("Couldn't read qpart's diff: ")),
+                 QJsonDocument(r).toJson().constData());
+        QCOMPARE(git(missing), before);
+        // Plain git would have fetched it, and then it's read.
+        QVERIFY(git({"diff", "main", "queue/qpart"}).contains(QStringLiteral("+more")));
+        QVERIFY(git(missing) != before);
+        QVERIFY(ask().value(QStringLiteral("result")).toObject().value(QStringLiteral("patch")).toString().contains(QStringLiteral("+more")));
+    }
+
     // queue_evidence_read: a file by the name it's listed under, pictures and
     // text only, never a path, a link or more than 8 MiB.
     void queueEvidenceReadGivesOneListedFile() {
@@ -11405,6 +11538,90 @@ private slots:
         QCOMPARE(reviews.at(0).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("sent_back"));
         QCOMPARE(reviews.at(1).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("for_you"));
         QVERIFY(reviews.at(1).toObject().value(QStringLiteral("why")).toString().contains(QStringLiteral("once")));
+    }
+
+    // The reviewer runs git itself: its environment has git read the real
+    // commits (gitguard::readRealCommits), in a sandbox and without one. The
+    // worker's is as it was.
+    void queueReviewerGitIgnoresReplacements_data() {
+        QTest::addColumn<bool>("sandboxed");
+        QTest::newRow("no sandbox") << false;
+        QTest::newRow("sandbox") << true;
+    }
+    void queueReviewerGitIgnoresReplacements() {
+        QFETCH(bool, sandboxed);
+        if (sandboxed) REQUIRE_BWRAP();
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("review = \"suggest\"\n"));
+        // Started as the window starts them, in an environment with git
+        // settings of its own: a real one, and a real sandbox.
+        r.q.window->paneCwd = [&](const QJsonObject& req) {
+            return worktree::ensure(req.value(QStringLiteral("worktree")).toString(), r.q.root).value.value_or(QString());
+        };
+        r.q.window->launchPane = [&](const QJsonObject& req, const QString& paneId, const QString& cwd) {
+            auto list = [&](const char* key) {
+                QStringList out;
+                for (const QJsonValue& v : req.value(QLatin1String(key)).toArray()) out << v.toString();
+                return out;
+            };
+            panelaunch::Request p;
+            p.paneId = paneId;
+            p.argv = list("command");
+            p.startDirectory = cwd;
+            p.baseEnv = QProcessEnvironment::systemEnvironment().toStringList() +
+                        QStringList{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=x.y", "GIT_CONFIG_VALUE_0=z"};
+            p.extraEnv = list("env");
+            p.controlSocketPath = r.q.rig.ctrl;
+            p.sandboxSocketPath = cortlandd::sandboxControlSocketPath(r.q.rig.ctrl);
+            p.daemonSocketPath = r.q.rig.sock;
+            p.sandboxed = req.value(QStringLiteral("sandbox")).toBool();
+            p.sandboxExtraRo = list("sandbox_ro");
+            p.sandboxExtraRw = list("sandbox_rw");
+            return panelaunch::prepare(panelaunch::buildSpec({}, p));
+        };
+        const QString id = QStringLiteral("qrenv"), box = r.q.rig.dir.filePath(QStringLiteral("box"));
+        QVERIFY(QDir().mkpath(box));
+        QVERIFY(QFile::copy(r.ctl, box + QStringLiteral("/ctl")));
+        // Each says what it has from its worktree, the one place both can write.
+        r.q.rig.write(QStringLiteral("repo/agent.sh"),
+                      "env > $1.tmp\nmv $1.tmp $1.env\n"
+                      "[ \"$1\" = worker ] && \"$2\" report done > report.tmp 2>&1\nsleep 60\n");
+        r.q.rig.write(QStringLiteral("repo/.git/info/exclude"), ".cortland/\n*.env\n*.tmp\n");
+        r.q.rig.git({"add", "agent.sh"});
+        r.q.rig.git({"commit", "-qm", "agent"});
+        queue::Item it;
+        it.id = id;
+        it.title = QStringLiteral("item ") + id;
+        it.state = queue::State::Ready;
+        it.sandbox = sandboxed;
+        it.sandboxAllow = {box};
+        it.worker = QStringLiteral("bash agent.sh worker ") + box + QStringLiteral("/ctl");
+        it.reviewBy = QStringLiteral("bash agent.sh reviewer");
+        QVERIFY(queue::saveItem(r.q.qdir, it));
+        r.approve(it);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        auto envOf = [&](const char* who) {
+            const auto now = r.item(id);
+            QFile f((now ? now->worktree : QString()) + QStringLiteral("/%1.env").arg(QLatin1String(who)));
+            return f.open(QIODevice::ReadOnly) ? '\n' + f.readAll() : QByteArray();
+        };
+        QTRY_VERIFY2_WITH_TIMEOUT(!envOf("reviewer").isEmpty(), qPrintable(r.taskFile(id)), 40000);
+        const QByteArray worker = envOf("worker"), reviewer = envOf("reviewer");
+        QVERIFY(!worker.isEmpty());
+        // (The tests may themselves run in a sandbox.)
+        const QByteArray sandboxRoot = "\nCORTLAND_SANDBOX_ROOT=" + QFileInfo(r.item(id)->worktree).canonicalFilePath().toUtf8() + '\n';
+        for (const QByteArray& env : {worker, reviewer}) QCOMPARE(env.contains(sandboxRoot), sandboxed);
+        for (const char* name : {"\nGIT_NO_REPLACE_OBJECTS=1\n", "\nGIT_GRAFT_FILE=/dev/null/none\n",
+                                 "\nGIT_CONFIG_PARAMETERS='core.commitGraph=false'\n"}) {
+            QVERIFY2(reviewer.contains(name), reviewer.constData());
+            QVERIFY2(!worker.contains(name), worker.constData());
+        }
+        QVERIFY(worker.contains("\nGIT_AUTHOR_NAME="));
+        // What its pane has of its own stays (a sandbox takes neither's in).
+        for (const QByteArray& env : {worker, reviewer})
+            QCOMPARE(env.contains("\nGIT_CONFIG_COUNT=1\n") && env.contains("\nGIT_CONFIG_KEY_0=x.y\n"), !sandboxed);
     }
 
     // review: accept accepts on its own (never merging), and with followups
@@ -31226,6 +31443,46 @@ private slots:
         for (const QStringList& args : {QStringList{"config", "filter.look.clean", "./clean.sh"}, QStringList{"add", "-A"},
                                         QStringList{"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "filtered"}})
             QCOMPARE(QProcess::execute("git", QStringList{"-C", repo} + args), 0);
+        // The host's git reads the real commits, whatever a replacement ref, a
+        // grafts file or a commit graph there says (gitguard::readRealCommits).
+        {
+            auto plain = [&](const QStringList& args) {
+                QProcess p;
+                p.start(QStringLiteral("git"), QStringList{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@t"} + args);
+                p.waitForFinished(10000);
+                return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+            };
+            const QString tip = plain({"rev-parse", "HEAD"});
+            const QString one = plain({"commit-tree", "HEAD^{tree}", "-p", tip, "-m", "one"});
+            const QString two = plain({"commit-tree", "HEAD^{tree}", "-p", one, "-m", "two"});
+            const QStringList count{"rev-list", "--count", tip + ".." + two};
+            auto remote = [&] {
+                const git::ProcessResult r = backend.runGit(repo, count);
+                return r.succeeded() ? r.out().trimmed() : r.err() + r.startError;
+            };
+            QCOMPARE(plain(count), QStringLiteral("2"));
+            plain({"replace", two, plain({"commit-tree", "HEAD^{tree}", "-p", tip, "-m", "harmless"})});
+            QCOMPARE(plain(count), QStringLiteral("1"));
+            QCOMPARE(remote(), QStringLiteral("2"));
+            plain({"replace", "-d", two});
+            const QString grafts = repo + QStringLiteral("/.git/info/grafts");
+            writeText(grafts, (tip + QLatin1Char(' ') + one + QLatin1Char('\n')).toUtf8());
+            QCOMPARE(plain(count), QStringLiteral("1"));
+            QCOMPARE(remote(), QStringLiteral("2"));
+            QVERIFY(QFile::remove(grafts));
+            const QString later = plain({"commit-tree", "HEAD^{tree}", "-p", tip, "-m", "later"});
+            const QStringList parents{"rev-list", "--parents", "--max-count=1", later};
+            QCOMPARE(plain(parents), later + ' ' + tip);
+            for (const QString& c : {two, later}) plain({"update-ref", "refs/heads/graph-" + c, c});
+            plain({"commit-graph", "write", "--reachable"});
+            const QString graph = repo + QStringLiteral("/.git/objects/info/commit-graph");
+            QVERIFY(forgeCommitGraph(graph, later, one));
+            QCOMPARE(plain(parents), later + ' ' + one);
+            QCOMPARE(backend.runGit(repo, parents).out().trimmed(), later + ' ' + tip);
+            QVERIFY(QFile::remove(graph));
+            for (const QString& c : {two, later}) plain({"update-ref", "-d", "refs/heads/graph-" + c});
+        }
+
         const QStringList look{"status", "--porcelain"};
         auto remoteLook = [&] {
             (void)QProcess::execute("touch", {"-d", "-50 sec", repo + "/a.gen"});

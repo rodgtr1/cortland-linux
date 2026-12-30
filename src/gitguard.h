@@ -21,6 +21,21 @@ class QProcessEnvironment;
 // does once the pane has closed or cortlandd has restarted.
 namespace gitguard {
 
+// Has git read the real commits: every git Cortland starts that reads a
+// repository's commits gets this. Three things in a repository's git data have
+// git show other commits than those a push sends: replacement refs
+// (refs/replace/<commit>), read in place of the original under its id; the old
+// grafts file (.git/info/grafts), which gives a commit other parents, so that
+// merge-base lands elsewhere and a change is missing from a diff; and the
+// commit graph (.git/objects/info/commit-graph), git's cache of each commit's
+// parents, which it doesn't check against the commits. Without that one, walks
+// in very large histories are slower. Any agent can write all three, one in a
+// sandbox too, and a diff you approve must be what ships. Set over whatever
+// `env` has.
+void readRealCommits(QProcessEnvironment& env);
+// The same as "NAME=value", for a pane whose agent runs git itself.
+QStringList realCommitsEnv();
+
 // MARK: - The checkouts sandboxed agents have worked in
 
 // Remembers that `path` is a sandbox's workspace. False when that couldn't be

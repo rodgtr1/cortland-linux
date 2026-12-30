@@ -1576,7 +1576,8 @@ All additions are **additive on protocol v2** (`kProtocolVersion` stays `2`):
   (default 8000 ms), and kills the child immediately on `FsCancel`.
 - **`git`:** Runs `git -c core.fsmonitor=false -C <resolvedRoot> <args...>` via
   `QProcess` with a fixed argv list (never a shell string), `LC_ALL=C`,
-  `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=true`, and optional
+  `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=true`, the variables that have git
+  read the real commits (`gitguard::readRealCommits`), and optional
   `GIT_OPTIONAL_LOCKS=0`. The subcommand allowlist is derived directly from
   Cortland's callers (`src/gitservice.cpp`, `src/worktrees.cpp`,
   `src/filetreemodel.cpp`, `src/turnsnapshots.cpp`): `rev-parse`, `rev-list`,

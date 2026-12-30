@@ -33,6 +33,7 @@
 
 #include <sys/stat.h>
 
+#include "forgedgraph.h"
 #include "changes.h"
 #include "changesmodel.h"
 #include "changesselection.h"
@@ -1573,6 +1574,86 @@ private slots:
     static void identify(const Repo& r) {
         r.git({"config", "user.name", "Test"});
         r.git({"config", "user.email", "t@example.com"});
+    }
+
+    // A replacement ref or a grafts file in the repository has plain git read
+    // other commits than those a push sends. Cortland's own git doesn't.
+    void gitIgnoresReplacements() {
+        Repo r;
+        identify(r);
+        r.write("a.txt", "a\n");
+        r.commitAll("base");
+        r.git({"checkout", "-qb", "item"});
+        r.write("first.txt", "1\n");
+        r.commitAll("first");
+        const QString first = r.git({"rev-parse", "HEAD"}).trimmed();
+        r.write("second.txt", "2\n");
+        r.commitAll("second");
+        const QString second = r.git({"rev-parse", "HEAD"}).trimmed();
+        r.git({"checkout", "-q", "main"});
+        // Two more on main, and the lies are about the first: of a branch's own
+        // commit git may read the parents from the commit, not the graph.
+        // Dated after the item's, so that git gets to them first.
+        git::RunOptions later;
+        later.env = {{"GIT_COMMITTER_DATE", QString::number(QDateTime::currentSecsSinceEpoch() + 60) + " +0000"}};
+        for (const char* what : {"later", "last"})
+            QVERIFY(git::runGit(r.path, {"commit", "-q", "--allow-empty", "-m", what}, later).succeeded());
+        const QString base = r.git({"rev-parse", "main~1"}).trimmed();
+        const QStringList diff{"diff", "--name-only", "main...item"};
+        auto plain = [&](const QStringList& args) {
+            QProcess p;
+            p.start("git", QStringList{"-C", r.path} + args);
+            p.waitForFinished();
+            return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+        };
+        auto cortland = [&](const QStringList& args) {
+            const git::ProcessResult g = git::runGit(r.path, args);
+            return g.succeeded() ? g.out().trimmed() : g.err();
+        };
+        const QString real = "first.txt\nsecond.txt";
+        QCOMPARE(plain(diff), real);
+
+        // The item's last commit, replaced by one with nothing in it.
+        const QString harmless = r.git({"commit-tree", "main^{tree}", "-p", "main", "-m", "harmless"}).trimmed();
+        r.git({"replace", second, harmless});
+        QCOMPARE(plain(diff), QString());
+        QCOMPARE(plain({"rev-list", "--count", "main..item"}), "1");
+        QCOMPARE(cortland(diff), real);
+        QCOMPARE(worktree::commitsAhead(r.path, "main", "item"), 2);
+        // Whatever the caller's environment has.
+        git::RunOptions o;
+        o.env = {{"GIT_GRAFT_FILE", r.file(".git/info/grafts")}};
+        QCOMPARE(git::runGit(r.path, diff, o).out().trimmed(), real);
+        r.git({"replace", "-d", second});
+        QCOMPARE(plain(diff), real);
+
+        // main made a child of the item's first commit.
+        r.write(".git/info/grafts", (base + ' ' + first + '\n').toUtf8());
+        QCOMPARE(plain(diff), "second.txt");
+        QCOMPARE(plain({"rev-list", "--count", "main..item"}), "1");
+        QCOMPARE(cortland(diff), real);
+        QCOMPARE(git::runGit(r.path, diff, o).out().trimmed(), real);
+        QCOMPARE(worktree::commitsAhead(r.path, "main", "item"), 2);
+        // Nor does git complain of a grafts file on every command.
+        QCOMPARE(git::runGit(r.path, diff).err(), QString());
+        QVERIFY(r.exists(".git/info/grafts"));
+        r.remove(".git/info/grafts");
+        QCOMPARE(plain(diff), real);
+
+        // The same, by git's cache of the commits' parents.
+        const QString graph = r.file(".git/objects/info/commit-graph");
+        plain({"commit-graph", "write", "--reachable"});  // Cortland's git leaves it alone
+        QVERIFY(forgeCommitGraph(graph, base, first));
+        QCOMPARE(plain(diff), "second.txt");
+        QCOMPARE(plain({"rev-list", "--count", "main..item"}), "1");
+        QCOMPARE(cortland(diff), real);
+        QCOMPARE(worktree::commitsAhead(r.path, "main", "item"), 2);
+        // Beside settings a caller passes in the environment, which all count.
+        o.env = {{"GIT_CONFIG_COUNT", "2"}, {"GIT_CONFIG_KEY_0", "core.commitGraph"}, {"GIT_CONFIG_VALUE_0", "true"},
+                 {"GIT_CONFIG_KEY_1", "x.y"}, {"GIT_CONFIG_VALUE_1", "z"}, {"GIT_CONFIG_PARAMETERS", "'x.w=v'"}};
+        QCOMPARE(git::runGit(r.path, diff, o).out().trimmed(), real);
+        QCOMPARE(git::runGit(r.path, {"config", "--get-regexp", "^x\\."}, o).out(), "x.y z\nx.w v\n");
+        QVERIFY(QFile::exists(graph));
     }
 
     // MARK: - No filter an agent supplies, when Cortland only looks (gitguard.h)

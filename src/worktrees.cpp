@@ -66,6 +66,7 @@ Git git(const QString& directory, const QStringList& args, int timeoutMs = 30 * 
     env.insert("LC_ALL", "C");
     env.insert("GIT_TERMINAL_PROMPT", "0");
     env.insert("GIT_OPTIONAL_LOCKS", "0");
+    readRealCommits(env);
     p.setProcessEnvironment(env);
     // core.fsmonitor names a program git runs: never one a repository's
     // config (written from inside a sandboxed pane, say) chose. For the same
