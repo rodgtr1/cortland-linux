@@ -10486,6 +10486,114 @@ private slots:
         }
     }
 
+    // Claude's background session commands reach claude exactly as typed: a
+    // flag before one makes it a prompt. Only the first argument counts.
+    void claudeBackgroundCommandsGetNoFlags() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString fakeBin = tmp.filePath("bin");
+        const QString fakeHome = tmp.filePath("home");
+        QVERIFY(QDir().mkpath(fakeBin));
+        QVERIFY(QDir().mkpath(fakeHome));
+        const auto write = [](const QString& path, const QByteArray& text) {
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(text) == text.size();
+        };
+        // Fake `claude` prints one argv element per line.
+        const QString fakeClaude = fakeBin + "/claude";
+        QVERIFY(write(fakeClaude, "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n"));
+        QVERIFY(QFile::setPermissions(fakeClaude, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        auto restoreShell = qScopeGuard([] {
+            shellintegration::setRemoteManagedMode(false);
+            shellintegration::setBaseDirectory({});
+        });
+        shellintegration::setRemoteManagedMode(false);
+        shellintegration::setBaseDirectory(tmp.filePath("local-base"));
+        shellintegration::install();
+        const QString localShimDir = shellintegration::shimDirectory();
+        const QString bashScript = shellintegration::directory() + "/cortland.bash";
+        const QString zshScript = shellintegration::directory() + "/cortland.zsh";
+        shellintegration::setRemoteManagedMode(true);
+        shellintegration::setBaseDirectory(tmp.filePath("remote-base"));
+        shellintegration::install();
+        const QString remoteShimDir = shellintegration::shimDirectory();
+        QVERIFY(QDir().mkpath(shellintegration::agentsDirectory()));
+        QVERIFY(write(shellintegration::agentsDirectory() + "/claude-settings.json", "{}\n"));
+        const QStringList remoteSettings = {"--settings", remoteShimDir + "/../agents/claude-settings.json"};
+
+        const QString modeFile = tmp.filePath("approval-mode");
+        const auto run = [&](const QString& program, const QStringList& args, const QString& shimDir) -> QStringList {
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("HOME", fakeHome);
+            env.insert("TERM_PROGRAM", "Cortland");
+            env.remove("CORTLAND_SHELL_INTEGRATION_ACTIVE");
+            env.remove("CORTLAND_REMOTE_AGENTS_DIR");
+            env.insert("CORTLAND_APPROVAL_MODE", "ask");
+            env.insert("CORTLAND_APPROVAL_MODE_FILE", modeFile);
+            env.insert("PATH", (shimDir.isEmpty() ? QString() : shimDir + ':') + fakeBin + ':' + env.value("PATH"));
+            p.setProcessEnvironment(env);
+            p.start(program, args);
+            if (!p.waitForFinished(5000)) return {"TIMEOUT"};
+            return QString::fromUtf8(p.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+        };
+
+        struct Launcher {
+            QString name;
+            std::function<QStringList(const QStringList&)> run;
+            QStringList settings;  // what it puts first besides the mode
+        };
+        QList<Launcher> launchers = {
+            {"bash", [&](const QStringList& a) {
+                 return run("bash", QStringList{"--norc", "-c", "source \"$1\"; shift; claude \"$@\"", "-", bashScript} + a, {});
+             }, {}},
+            {"local shim", [&](const QStringList& a) { return run(localShimDir + "/claude", a, localShimDir); }, {}},
+            {"remote shim", [&](const QStringList& a) { return run(remoteShimDir + "/claude", a, remoteShimDir); },
+             remoteSettings},
+        };
+        if (const QString zsh = QStandardPaths::findExecutable("zsh"); !zsh.isEmpty()) {
+            launchers.append({"zsh", [&, zsh](const QStringList& a) {
+                return run(zsh, QStringList{"-f", "-c", "source \"$1\"; shift; claude \"$@\"", "-", zshScript} + a, {});
+            }, {}});
+        } else {
+            qInfo("zsh isn't installed: its claude function isn't tested");
+        }
+
+        const QList<QStringList> untouched = {
+            {"attach", "ed209b73"}, {"logs", "ed209b73"}, {"stop", "ed209b73"},     {"kill", "ed209b73"},
+            {"rm", "ed209b73"},     {"respawn", "ed209b73"}, {"respawn", "--all"},
+        };
+        const QList<QStringList> flagged = {{"-p", "stop"}, {"stop the server"}, {"--model", "opus", "attach"}, {}};
+        // What Session Recall runs for a session in Claude's background daemon.
+        QStringList recall = sessionrecall::SessionIndex::claudeAttachArgv(
+            R"([{"id": "ed209b73", "kind": "background", "sessionId": "ed209b73-b16d"}])", "ed209b73-b16d");
+        QCOMPARE(recall.size(), 3);
+        QCOMPARE(recall.takeFirst(), QString("claude"));
+
+        const QList<QPair<QString, QString>> modes = {
+            {"ask", "default"}, {"auto", "acceptEdits"}, {"review", "auto"}, {"bypass", "bypassPermissions"}};
+        for (const auto& [mode, flag] : modes) {
+            QVERIFY(write(modeFile, mode.toUtf8() + '\n'));
+            for (const Launcher& l : launchers) {
+                const auto check = [&](const QStringList& args, const QStringList& want) {
+                    const QStringList got = l.run(args);
+                    QVERIFY2(got == want, qPrintable(l.name + ", " + mode + ", claude " + args.join(' ') + ": got " +
+                                                     got.join(" | ")));
+                };
+                for (const QStringList& args : untouched) {
+                    check(args, args);
+                    if (QTest::currentTestFailed()) return;
+                }
+                for (const QStringList& args : flagged) {
+                    check(args, QStringList{"--permission-mode", flag} + l.settings + args);
+                    if (QTest::currentTestFailed()) return;
+                }
+            }
+            QCOMPARE(run(localShimDir + "/claude", recall, localShimDir), recall);
+        }
+    }
+
     // A read that ends right after the ESC of "ESC ]" still finds the
     // sequence once the rest arrives.
     void scannerJoinsASplitIntroducer() {
