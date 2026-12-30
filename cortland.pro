@@ -109,6 +109,7 @@ HEADERS += \
     src/portableruntime.h \
     src/daemoncontrolclient.h \
     src/multiwindow.h \
+    src/windowstate.h \
     src/sizeclaim.h \
     src/remotemux.h \
     src/remoteinstaller.h \
@@ -217,6 +218,7 @@ SOURCES += \
     src/portableruntime.cpp \
     src/daemoncontrolclient.cpp \
     src/multiwindow.cpp \
+    src/windowstate.cpp \
     src/remoteinstaller.cpp \
     src/remotetransport.cpp \
     src/terminalcore.cpp \
