@@ -12,6 +12,7 @@ DEFINES += GH_FIXTURES=\\\"$$PWD/fixtures/gh\\\"
 DEFINES += CORTLAND_SOURCE_DIR=\\\"$$PWD/..\\\"
 
 HEADERS += \
+    forgedgraph.h \
     ../src/allowedhosts.h \
     ../src/sandboxnet.h \
     ../src/sandboxproxy.h \

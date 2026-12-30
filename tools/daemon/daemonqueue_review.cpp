@@ -215,6 +215,8 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
                       {QStringLiteral("direction"), QStringLiteral("down")},
                       {QStringLiteral("sandbox"), it->sandbox},
                       {QStringLiteral("sandbox_trust"), true},
+                      // It runs git itself, and must review the commits that ship.
+                      {QStringLiteral("env"), QJsonArray::fromStringList(gitguard::realCommitsEnv())},
                       // The worker's evidence, to look at, not change.
                       {QStringLiteral("sandbox_ro"),
                        evidence.isEmpty() ? QJsonArray{taskboard::tasksDir(root, root)}

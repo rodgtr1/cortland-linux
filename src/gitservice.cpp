@@ -144,6 +144,7 @@ ProcessResult runGuarded(const QString& repositoryRoot, const QStringList& args,
     if (!env.contains("GIT_ASKPASS")) env.insert("GIT_ASKPASS", QFileInfo::exists("/usr/bin/true") ? "/usr/bin/true" : "true");
     if (!options.optionalLocks) env.insert("GIT_OPTIONAL_LOCKS", "0");
     for (auto it = options.env.begin(); it != options.env.end(); ++it) env.insert(it.key(), it.value());
+    gitguard::readRealCommits(env);
     p.setProcessEnvironment(env);
     // core.fsmonitor names a program git runs: never one a repository's
     // config (written from inside a sandboxed pane, say) chose.
