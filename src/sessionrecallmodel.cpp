@@ -7,19 +7,13 @@
 using namespace sessionrecall;
 
 SessionRecallModel::SessionRecallModel(const QString& home, QObject* parent)
-    : QObject(parent), m_index(home), m_titles(new SessionTitleQueue(m_index, Titler(), this)) {
+    : QObject(parent), m_index(home) {
     m_deepDelay.setSingleShot(true);
     m_deepDelay.setInterval(200);
     connect(&m_deepDelay, &QTimer::timeout, this, &SessionRecallModel::runDeepSearch);
     m_tailDelay.setSingleShot(true);
     m_tailDelay.setInterval(120);
     connect(&m_tailDelay, &QTimer::timeout, this, &SessionRecallModel::loadTail);
-    // A Codex session titled by Ollama: show the new title in place.
-    connect(m_titles, &SessionTitleQueue::titled, this, [this](const QString& logPath, const QString& title) {
-        for (Record& r : m_records)
-            if (r.logPath == logPath) r.generatedTitle = title;
-        refilter();
-    });
 }
 
 SessionRecallModel::~SessionRecallModel() = default;
@@ -100,7 +94,6 @@ void SessionRecallModel::apply(const SessionIndex::Filtered& f) {
     }
     m_rows = rows;
     emit rowsChanged();
-    m_titles->enqueue(visible);
 }
 
 void SessionRecallModel::refilter() {

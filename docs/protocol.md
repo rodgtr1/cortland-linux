@@ -922,10 +922,11 @@ refreshes the tab, and emits a `telemetry` event with zero usage: no `model`,
 `agent` (§3.24). When `agent` names a known agent and `log_path` is a `.jsonl`
 under that user's `~/.claude/projects`, `~/.codex/sessions`,
 `~/.gemini/antigravity-cli` or `~/.pi/agent/sessions` (symlinks resolved), the server records it as the
-pane's current session and, in the background, titles that session once for
-the Agents panel: a title already in the Session Recall cache, else the
-agent's own (Claude's `ai-title`, agy's summary, a Pi session's name), else one the local Ollama
-makes from the first prompt and the agent's first reply. Never a cloud model.
+pane's current session and, in the background, reads the agent's own title
+for it (Claude's `ai-title`, agy's summary, a Pi session's name) for the
+Agents panel, cut to 60 characters. A session with none yet is read again at
+its next report; until then the panel shows the tab's title. The panel never
+shows a prompt as the title.
 A `reset_telemetry` without a usable `log_path`, a pane's shell command
 finishing, and the pane closing all end the pane's session, and its title
 with it. Anything else in these fields is ignored, never an error. Servers

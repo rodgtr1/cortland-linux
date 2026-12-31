@@ -69,7 +69,6 @@
 #include "sessionrecallmodel.h"
 #include "ipcserver.h"
 #include "notifier.h"
-#include "ollamamodels.h"
 #include "palette.h"
 #include "queuemodel.h"
 #include "markdowntext.h"
@@ -840,12 +839,7 @@ int main(int argc, char* argv[]) {
     } else if (!remotePendingConsent && !daemonControl.pendingTakeover()) {
         startLocalIpc();
     }
-    auto applySessionTitles = [&] {
-        sessionrecall::Titler::setPreferredModel(config.sessionTitlesOllamaModel());
-        automation.setSessionTitles(config.sessionTitlesEnabled() ? &liveTitles : nullptr);
-    };
-    QObject::connect(&config, &Config::changed, &automation, applySessionTitles);
-    applySessionTitles();
+    automation.setSessionTitles(&liveTitles);
     auto applyRates = [&] { automation.setRateOverrides(config.value("telemetry", "rates").toMap()); };
     QObject::connect(&config, &Config::changed, &automation, applyRates);
     applyRates();
@@ -959,7 +953,6 @@ int main(int argc, char* argv[]) {
     qmlRegisterType<QueueOverview>("Cortland", 1, 0, "QueueOverview");
     qmlRegisterType<QueueFolds>("Cortland", 1, 0, "QueueFolds");
     qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
-    qmlRegisterType<OllamaModels>("Cortland", 1, 0, "OllamaModels");
     ChangesModel::setEnvironment({
         &turnCoordinator,
         [&automation](const QString& paneId) { return automation.pane(paneId) != nullptr; },

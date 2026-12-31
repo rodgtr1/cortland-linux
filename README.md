@@ -31,9 +31,10 @@ and building from source.
   you, with a task's workers grouped under its lead (see [Agent
   inbox](#agent-inbox)). It shows each agent's state (working,
   waiting for you, done), what it's doing ("Running tests · 6m", when it says)
-  and which queue work it's for, context usage, and cost, under a title for the
-  session: the agent's own (Claude Code and Antigravity write one), or, when
-  it has none, one made by your local Ollama (never a cloud model).
+  and which queue work it's for, context usage, and cost, under the pane's name
+  or a worker's role, else the agent's own title for the session (Claude Code
+  and Antigravity write one, and a Pi session has the name you give it), else
+  the tab's title.
   `Ctrl+Shift+J` jumps to the next agent that needs you, and a desktop
   notification focuses that pane when you click it. A command that fails in a
   pane you aren't looking at joins the same cycle. What each closed tab's
@@ -286,8 +287,8 @@ and building from source.
   you asked; arrow through them to read their last few exchanges beside the
   list, and resume one in the right directory, or go to it where it's still
   running. A session is listed under the agent's own title; one without (Codex
-  never writes one, and Pi has only the name you give it) gets a short title from your local Ollama if it is
-  installed, and otherwise shows its first prompt.
+  never writes one, and Pi has only the name you give it) shows its first
+  prompt.
 
 `Ctrl+Shift+K` lists every shortcut. The Mac's `⌘` shortcuts are
 `Ctrl+Shift` here, since Hyprland owns Super; plain `Ctrl` keys go to the
@@ -1134,12 +1135,8 @@ paths, names, keys or logs, and nothing is sent anywhere.
   is off", so the skill can plan but not propose.
 
 Optional extras: `ripgrep` (faster Search), `fd` (faster quick open),
-`bubblewrap` (sandboxed panes), `ollama` (local titles in the Agents panel
-and Session Recall for sessions the agent didn't title; it uses
-`gemma4:12b` or the model picked in Preferences → Agents if installed, else
-the first installed model, and never downloads one), `qt6-svg` and
-`qt6-imageformats` (more image types in diffs), and Prettier, ruff, gofmt,
-or rustfmt for Format Document.
+`bubblewrap` (sandboxed panes), `qt6-svg` and `qt6-imageformats` (more image
+types in diffs), and Prettier, ruff, gofmt, or rustfmt for Format Document.
 
 ### Building without installing
 

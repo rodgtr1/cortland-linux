@@ -92,7 +92,6 @@ private:
     std::function<QString(const QString&)> m_runningPane;
     std::function<QString(const sessionrecall::Record&)> m_whyNot;
     sessionrecall::SessionIndex m_index;
-    sessionrecall::SessionTitleQueue* m_titles;
     QList<sessionrecall::Record> m_records;
     QList<sessionrecall::SessionIndex::Row> m_shown;
     std::shared_ptr<const sessionrecall::deep::Index> m_deepIndex;

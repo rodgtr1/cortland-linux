@@ -191,12 +191,6 @@ public:
     // [[sandbox.profile]]: per-repository settings (Sandbox::parseProfiles).
     QStringList sandboxEnv() const { return stringList("sandbox", "env"); }
     QVariantList sandboxProfiles() const { return value("sandbox", "profile").toList(); }
-    // [session_titles]: the Agents panel titles each agent session in a few
-    // words, from the agent's own title or the local Ollama (never a cloud
-    // model). ollama_model: the model to ask for first; empty means gemma4:12b,
-    // else the first one installed.
-    bool sessionTitlesEnabled() const { return flag("session_titles", "enabled", true); }
-    QString sessionTitlesOllamaModel() const { return str("session_titles", "ollama_model", ""); }
     // [remote] (Linux only): cortland-api HTTP server over Tailscale Serve.
     bool remoteEnabled() const { return flag("remote", "enabled", false); }
     QStringList remoteAllowedLogins() const { return stringList("remote", "allowed_logins"); }
