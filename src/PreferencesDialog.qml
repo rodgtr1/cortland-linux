@@ -301,6 +301,8 @@ Dialog {
         property string fallback
         // [{ value, text }]
         property var options: []
+        // For a key the file may spell in more than one way.
+        property var normalize: v => v
         Layout.preferredWidth: 300
         implicitHeight: 38
         topInset: 0
@@ -310,7 +312,7 @@ Dialog {
         model: options
         function indexForConfig() {
             void dialog.configRevision
-            const v = String(config.value(section, key, fallback))
+            const v = normalize(String(config.value(section, key, fallback)))
             const i = options.findIndex(o => o.value === v)
             return i >= 0 ? i : options.findIndex(o => o.value === fallback)
         }
@@ -881,6 +883,7 @@ Dialog {
 
                         Heading { text: qsTr("Work queue") }
                         Check {
+                            id: queueEnabled
                             objectName: "queueEnabledCheck"
                             section: "queue"; key: "enabled"; fallback: true
                             text: qsTr("Run queued specs as agent tasks, checked and reviewed by another model")
@@ -890,7 +893,33 @@ Dialog {
                                 contentItem.elide = Text.ElideNone
                             }
                         }
-                        Help { text: qsTr("Queue items live in .cortland/queue/ in each repository. Nothing is merged or pushed automatically: each item waits for you to accept it. Uncheck to hide the queue panel.") }
+                        Help { text: qsTr("Queue items live in .cortland/queue/ in each repository. Nothing is merged or pushed automatically. Uncheck to hide the queue panel.") }
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            Layout.topMargin: 8
+                            spacing: 6
+                            enabled: queueEnabled.checked
+                            opacity: enabled ? 1 : 0.5
+                            Label { text: qsTr("Items worked on at once, per repository") }
+                            SliderRow {
+                                objectName: "queueMaxRunningRow"
+                                section: "queue"; key: "max_running"; fallback: 2
+                                from: 1; to: 16
+                            }
+                            Label { Layout.topMargin: 4; text: qsTr("After the reviewer's verdict") }
+                            Choice {
+                                objectName: "queueReviewChoice"
+                                Layout.preferredWidth: 360
+                                section: "queue"; key: "review"; fallback: "suggest"
+                                // The spellings the queue accepts.
+                                normalize: v => v.trim().toLowerCase().replace(/-/g, "_")
+                                options: [{ value: "suggest", text: qsTr("Show it to me; I decide") },
+                                          { value: "send_back", text: qsTr("Send work back; I accept") },
+                                          { value: "accept", text: qsTr("Send work back and accept it") },
+                                          { value: "off", text: qsTr("Off: no reviewer") }]
+                            }
+                            Help { text: qsTr("An item's own review: setting wins. An accepted item still isn't merged. The worker, reviewer, timeouts and more are [queue] keys in config.toml.") }
+                        }
 
                         Heading { text: qsTr("When an agent finishes a turn that changed files") }
                         Choice {

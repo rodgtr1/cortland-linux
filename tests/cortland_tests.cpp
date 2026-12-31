@@ -13121,6 +13121,42 @@ private slots:
         QVERIFY(Config::defaultText().contains("commands = [\"cargo test\", { name = \"lint\", run = \"cargo clippy -- -D warnings\" }]"));
     }
 
+    void configQueueDefaults() {
+        QVERIFY(Config::defaultText().contains("\n[queue]\n"));
+        QVariantMap parsed;
+        QString error;
+        QVERIFY2(Config::parse(Config::defaultText().toUtf8(), parsed, error), qPrintable(error));
+        const QVariantMap queue = parsed.value("queue").toMap();
+        // A config without [queue] gives the built-in defaults.
+        QTemporaryDir dir;
+        const QString path = dir.path() + "/config.toml";
+        write(path, "");
+        Config config(path);
+        const QVariantMap defaults{
+            {"enabled", config.queueEnabled()},
+            {"max_running", config.queueMaxRunning()},
+            {"worker", config.queueWorker()},
+            {"reviewer", config.queueReviewer()},
+            {"review", config.queueReview()},
+            {"max_review_rounds", config.queueMaxReviewRounds()},
+            {"followups", config.queueFollowupsReady() ? "ready" : "draft"},
+            {"lead_timeout", config.queueLeadTimeout()},
+            {"idle_timeout", config.queueIdleTimeout()},
+            {"timeout", config.queueTimeout()},
+            {"heavy_checks", config.queueHeavyChecks()},
+            {"check_wait", config.queueCheckWait()},
+            {"auto_resume", config.queueAutoResume()},
+            {"retain_days", config.queueRetainDays()},
+        };
+        QCOMPARE(queue.keys(), defaults.keys());
+        for (auto it = defaults.begin(); it != defaults.end(); ++it) {
+            // The type too: a number written as a string would be ignored.
+            const bool text = it->typeId() == QMetaType::QString;
+            QVERIFY2((queue.value(it.key()).typeId() == QMetaType::QString) == text, qPrintable(it.key()));
+            QVERIFY2(queue.value(it.key()).toString() == it->toString(), qPrintable(it.key()));
+        }
+    }
+
     // --- sandbox --------------------------------------------------------------------------
 
     void configSandboxDefaultsAndRoundTrip() {
@@ -22320,6 +22356,35 @@ private slots:
         // An edit made elsewhere shows in the box.
         QVERIFY(config.setBool("queue", "enabled", false));
         QTRY_VERIFY(!check->property("checked").toBool());
+
+        // The other two queue settings are off while the queue is.
+        auto* row = prefs->findChild<QQuickItem*>("queueMaxRunningRow");
+        auto* review = prefs->findChild<QQuickItem*>("queueReviewChoice");
+        QVERIFY(row && review);
+        QVERIFY(!row->isEnabled());
+        QVERIFY(!review->isEnabled());
+        QVERIFY(config.setBool("queue", "enabled", true));
+        QTRY_VERIFY(row->isEnabled() && review->isEnabled());
+
+        // Moving the slider and picking a policy write [queue].
+        QQuickItem* slider = nullptr;
+        for (QQuickItem* child : row->childItems())
+            if (child->inherits("QQuickSlider")) slider = child;
+        QVERIFY(slider);
+        QCOMPARE(slider->property("value").toDouble(), 2.0);
+        slider->setProperty("value", 5);
+        QMetaObject::invokeMethod(slider, "moved");
+        QTRY_COMPARE(config.queueMaxRunning(), 5);
+        QCOMPARE(review->property("currentValue").toString(), QString("suggest"));
+        review->setProperty("currentIndex", 2);
+        QMetaObject::invokeMethod(review, "activated", Q_ARG(int, 2));
+        QTRY_COMPARE(config.queueReview(), QString("accept"));
+
+        // Edits made elsewhere show, in any spelling the queue accepts.
+        QVERIFY(config.setNumber("queue", "max_running", 3));
+        QVERIFY(config.setString("queue", "review", "Send-Back"));
+        QTRY_COMPARE(slider->property("value").toDouble(), 3.0);
+        QTRY_COMPARE(review->property("currentValue").toString(), QString("send_back"));
     }
 
     void queueCompactTrackDotOpensItsPhase() {
