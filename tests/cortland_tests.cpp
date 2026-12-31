@@ -138,7 +138,9 @@
 // a file being checked and linked. What it returns is the errno to fail with; 0
 // lets the call go on.
 static std::function<int()> g_beforeLinkat;
+static const char* g_linkatNewName = nullptr;  // that call's, for g_beforeLinkat
 extern "C" int linkat(int from, const char* name, int to, const char* newName, int flags) noexcept {
+    g_linkatNewName = newName;
     if (const int error = g_beforeLinkat ? g_beforeLinkat() : 0) {
         errno = error;
         return -1;
@@ -14140,6 +14142,158 @@ private slots:
         QCOMPARE(run(app, "grep SECRET-PROMPT ~/.claude/history.jsonl && echo MORE >> " + other + " && cat " +
                               claudeFile(app + "-old", "SECRET-SIMILAR") + ' ' + claudeFile(twin, "twin") + ' ' + claude + '/' + claudeFolderName(twin) + "/twin/tool-results/1.txt"), 0);
         QVERIFY(content(other).endsWith("MORE\n"));
+    }
+
+    // Live: /w/app and /w-app give both agents the same folder name. Once
+    // another project is known to use the workspace's, a pane sees none of its
+    // conversations there, and goes on seeing, resuming and saving its own.
+    void sandboxLiveHidesAProjectWithTheSameFolderName_data() {
+        QTest::addColumn<bool>("claude");
+        QTest::addColumn<QString>("what");
+        for (const bool claude : {true, false})
+            for (const char* what : {"later", "nocwd", "inside", "own"})
+                QTest::addRow("%s-%s", claude ? "claude" : "pi", what) << claude << QString(what);
+    }
+    void sandboxLiveHidesAProjectWithTheSameFolderName() {
+        QFETCH(bool, claude);
+        QFETCH(QString, what);
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QByteArray oldHome = qgetenv("HOME");
+        auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
+        qputenv("HOME", home.toUtf8());
+        const QString app = home + "/w-app", twin = home + "/w/app";
+        const auto name = claude ? sandboxsessions::claudeFolderName : sandboxsessions::piFolderName;
+        QCOMPARE(name(app), name(twin));
+        const QString shared = home + (claude ? "/.claude/projects/" : "/.pi/agent/sessions/") + name(app);
+        for (const QString& d : {app, shared}) QVERIFY(QDir().mkpath(d));
+        // In "inside", only the other project's transcript tells of it.
+        if (what != "inside") QVERIFY(QDir().mkpath(twin));
+        auto line = [](const QString& cwd, const QString& text) {
+            return QJsonDocument(QJsonObject{{"cwd", cwd}, {"text", text}}).toJson(QJsonDocument::Compact) + '\n';
+        };
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        write(shared + "/mine.jsonl", line(app, "MINE"));
+        QVERIFY(QDir().mkpath(shared + "/mine/tool-results"));
+        write(shared + "/mine/tool-results/1.txt", "MINE-RESULT");
+
+        // Runs `first` in a pane, then `during` out here, then `then` in it.
+        QString text;
+        auto run = [&](const QString& first, const std::function<void()>& during, const QString& then) {
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + home};
+            req.startDirectory = app;
+            req.sandboxed = true;
+            req.command = first + "; echo READY; read go; " + then;
+            const panelaunch::Result pane = panelaunch::prepare(panelaunch::buildSpec({}, req));
+            if (!pane.ok) return false;
+            QProcess p;
+            QProcessEnvironment env;
+            for (const QString& e : pane.mergedEnv) env.insert(e.section('=', 0, 0), e.section('=', 1));
+            p.setProcessEnvironment(env);
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(pane.program, pane.args);
+            QByteArray out;
+            while (!out.contains("READY") && p.waitForReadyRead(20000)) out += p.readAll();
+            during();
+            p.write("\n");
+            const bool ended = p.waitForFinished(20000) && p.exitCode() == 0;
+            text = QString::fromUtf8(out + p.readAll());
+            // What cortlandd does when the pane ends.
+            sandboxsessions::publishPane(panelaunch::sandboxSessionsBase(), req.paneId, true);
+            QDir(pane.proofDir).removeRecursively();
+            return ended;
+        };
+        const QString everything = "ls -RA ~/.claude ~/.pi 2>/dev/null; grep -rh . ~/.claude ~/.pi 2>/dev/null; true";
+
+        if (what != "own") {
+            const QString theirs = shared + "/theirs.jsonl";
+            const QByteArray talk = what == "nocwd" ? QByteArray("{\"text\":\"SECRET\"}\n")
+                                                    : line(what == "inside" ? twin + "/old" : twin, "SECRET");
+            if (what != "later") write(theirs, talk);
+            QVERIFY(run("true", [&] { if (what == "later") write(theirs, talk); }, everything + "; cat " + theirs + "; true"));
+            QVERIFY2(text.contains("MINE") && text.contains("MINE-RESULT"), qPrintable(text));
+            QVERIFY2(!text.contains("SECRET"), qPrintable(text));
+            QCOMPARE(content(theirs), QString::fromUtf8(talk));
+            return;
+        }
+
+        // A link and a named pipe among them are neither followed nor opened.
+        QVERIFY(QDir().mkpath(home + "/private"));
+        write(home + "/private/key.jsonl", line(app, "PRIVATE"));
+        QVERIFY(QFile::link(home + "/private/key.jsonl", shared + "/link.jsonl"));
+        QCOMPARE(::mkfifo(QFile::encodeName(shared + "/pipe.jsonl").constData(), 0600), 0);
+        write(shared + "/taken.jsonl", line(twin, "SECRET"));
+        if (claude) {
+            QVERIFY(QDir().mkpath(shared + "/memory"));
+            write(shared + "/memory/MEMORY.md", "MEMORY\n");
+        }
+        const QString resume = "echo ADDED >> " + shared + "/mine.jsonl; echo '" + line(app, "NEW").trimmed() + "' > " + shared +
+                               "/new.jsonl; echo '" + line(app, "OTHER").trimmed() + "' > " + shared + "/taken.jsonl" +
+                               (claude ? "; echo KEPT >> " + shared + "/memory/MEMORY.md" : QString());
+        QString meanwhile;
+        QVERIFY(run(resume, [&] { meanwhile = content(shared + "/mine.jsonl"); }, everything));
+        QVERIFY2(text.contains("MINE") && text.contains("MINE-RESULT") && text.contains("MEMORY") == claude, qPrintable(text));
+        QVERIFY2(!text.contains("PRIVATE") && !text.contains("SECRET"), qPrintable(text));
+        QVERIFY2(meanwhile.endsWith("ADDED\n"), qPrintable(meanwhile));
+        QCOMPARE(content(shared + "/mine.jsonl"), QString::fromUtf8(line(app, "MINE")) + "ADDED\n");
+        QCOMPARE(content(shared + "/new.jsonl"), QString::fromUtf8(line(app, "NEW")));
+        QCOMPARE(content(shared + "/taken.jsonl"), QString::fromUtf8(line(twin, "SECRET")));  // not replaced
+        if (claude) QCOMPARE(content(shared + "/memory/MEMORY.md"), QString("MEMORY\nKEPT\n"));
+        // The next pane has both.
+        QVERIFY(run("true", [] {}, everything));
+        QVERIFY2(text.contains("ADDED") && text.contains("NEW") && !text.contains("SECRET"), qPrintable(text));
+    }
+
+    // The same when the pane's own folder is on another file system, where a
+    // hard link can't lead: what was added is in the real file once the pane
+    // closes, unless that has gone on differently since.
+    void sandboxSharedFolderOnAnotherFileSystemKeepsWhatWasAdded() {
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QString app = home + "/w-app";
+        for (const QString& d : {app, home + "/w/app"}) QVERIFY(QDir().mkpath(d));
+        const QString name = sandboxsessions::claudeFolderName(app), shared = home + "/.claude/projects/" + name;
+        QVERIFY(QDir().mkpath(shared));
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        auto add = [](const QString& path, const QByteArray& data) {
+            QFile f(path);
+            return f.open(QIODevice::Append) && f.write(data) == data.size();
+        };
+        const QByteArray talk = QJsonDocument(QJsonObject{{"cwd", app}}).toJson(QJsonDocument::Compact) + '\n';
+        const QDateTime old = QDateTime::fromSecsSinceEpoch(1700000000);
+        for (const char* f : {"/resumed.jsonl", "/outside.jsonl", "/both.jsonl"}) {
+            write(shared + f, talk);
+            QFile file(shared + f);
+            QVERIFY(file.open(QIODevice::ReadWrite) && file.setFileTime(old, QFileDevice::FileModificationTime));
+        }
+        // Not for QSaveFile, which links its files by their whole path.
+        g_beforeLinkat = [] { return g_linkatNewName[0] == '/' ? 0 : EXDEV; };
+        const auto restore = qScopeGuard([] { g_beforeLinkat = nullptr; });
+        const QString pane = sandboxsessions::preparePane(home + "/panes", "far", {home, app, app, {}});
+        const QString own = pane + "/claude/" + name;
+        QCOMPARE(content(own + "/resumed.jsonl"), talk);
+        // `--continue` takes the one changed last.
+        QCOMPARE(QFileInfo(own + "/resumed.jsonl").lastModified(), old);
+        QVERIFY(add(own + "/resumed.jsonl", "ADDED\n") && add(shared + "/outside.jsonl", "OUTSIDE\n"));
+        sandboxsessions::publish(pane, false);
+        QCOMPARE(content(shared + "/resumed.jsonl"), talk);
+        QVERIFY(sandboxsessions::publish(pane, true));
+        QCOMPARE(content(shared + "/resumed.jsonl"), talk + "ADDED\n");
+        QCOMPARE(content(shared + "/outside.jsonl"), talk + "OUTSIDE\n");
+        QVERIFY(add(own + "/both.jsonl", "HERE\n") && add(shared + "/both.jsonl", "THERE\n"));
+        QVERIFY(!sandboxsessions::publish(pane, true));
+        QCOMPARE(content(shared + "/both.jsonl"), talk + "THERE\n");
+        QCOMPARE(content(own + "/both.jsonl"), talk + "HERE\n");
     }
 
     // Live: a pane has its workspace's Codex conversations and no other

@@ -62,20 +62,12 @@ struct Naming {
     }
 };
 
-// Whether a real folder: a link could lead anywhere, and one made by a
-// sandboxed program would choose what the next sandbox mounts.
-bool realFolder(const QString& path) {
-    const QFileInfo info(path);
-    return !info.isSymLink() && info.isDir();
-}
-
 // Where a conversation began: the first `cwd` in its transcript, which each
 // agent writes within the first lines. Empty when it has none, and for what
 // isn't a regular file: a link could lead anywhere, and opening a named pipe
 // waits for a writer. A sandboxed program can make either, or swap one in at any
 // moment, so the file is held first, and what's held is read.
-QString startedIn(const QString& transcript) {
-    const Fd held = privatefiles::holdRegular(AT_FDCWD, QFile::encodeName(transcript));
+QString startedIn(const Fd& held) {
     if (!held.ok()) return {};
     QFile f(QStringLiteral("/proc/self/fd/%1").arg(held.get()));
     if (!f.open(QIODevice::ReadOnly)) return {};
@@ -86,6 +78,9 @@ QString startedIn(const QString& transcript) {
         if (!cwd.isEmpty()) return QDir::cleanPath(cwd);
     }
     return {};
+}
+QString startedIn(const QString& transcript) {
+    return startedIn(privatefiles::holdRegular(AT_FDCWD, QFile::encodeName(transcript)));
 }
 
 // The workspace's own among the prompts typed to Claude Code. The person may keep
@@ -166,6 +161,27 @@ QStringList neighboursOf(const Workspace& w, const Naming& naming) {
     return out;
 }
 
+// Whether a directory other than the workspace has the workspace's own name.
+// Only directories whose names lead up to it are listed, from `around` down.
+bool hasTwin(const Workspace& w, const Naming& naming, const QString& around = QStringLiteral("/")) {
+    auto spelled = [&](const QString& dir) { return naming.claude ? claudeName(dir) : piName(dir); };
+    const QString own = spelled(w.root);
+    const QDir here(around);
+    for (const QString& name : here.entryList(QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
+        const QString dir = here.filePath(name);
+        if (dir == w.root) continue;
+        if (naming.folder(dir) == naming.folder(w.root)) return true;
+        if (own.startsWith(spelled(dir) + QLatin1Char('-')) && hasTwin(w, naming, dir)) return true;
+    }
+    return false;
+}
+
+// Whether another project is known to keep its conversations in the folder
+// named for the workspace's root.
+bool isShared(const QString& rootFolder, const Workspace& w, const Naming& naming) {
+    return ownerOf(rootFolder, w) == Owner::Other || hasTwin(w, naming);
+}
+
 struct Place {
     Naming naming;
     QString name;
@@ -181,7 +197,8 @@ QList<Place> places(const Workspace& w) {
 }
 
 // For a home on another file system than the agents' folders: a hard link can't
-// cross, so the file is copied once the pane is done with it.
+// cross, so the file is copied once the pane is done with it. With its times:
+// agents continue the conversation changed last.
 bool copyFile(const Fd& held, int to, const char* name) {
     // The held file itself, whatever its name leads to now.
     const Fd in(::open(("/proc/self/fd/" + QByteArray::number(held.get())).constData(), O_RDONLY | O_CLOEXEC));
@@ -200,9 +217,55 @@ bool copyFile(const Fd& held, int to, const char* name) {
             done += wrote;
         }
     }
-    if (n == 0) return true;
+    if (n == 0) {
+        struct stat st{};
+        if (::fstat(in.get(), &st) == 0) {
+            const timespec times[] = {st.st_atim, st.st_mtim};
+            ::futimens(out.get(), times);
+        }
+        return true;
+    }
     ::unlinkat(to, name, 0);
     return false;
+}
+
+// Where `to` has a separate copy of the file: adds what the held one has after
+// the same beginning. True when nothing in the held file is missing there;
+// false, changing nothing, when the two differ.
+bool addNewPart(const Fd& held, int to, const QByteArray& name) {
+    const Fd there = privatefiles::holdRegular(to, name);
+    if (!there.ok()) return false;
+    QFile from(QStringLiteral("/proc/self/fd/%1").arg(held.get())), into(QStringLiteral("/proc/self/fd/%1").arg(there.get()));
+    if (!from.open(QIODevice::ReadOnly) || !into.open(QIODevice::ReadOnly)) return false;
+    const qint64 common = qMin(from.size(), into.size());
+    constexpr qint64 kPart = 65536;
+    while (from.pos() < common) {
+        const qint64 size = qMin(kPart, common - from.pos());
+        const QByteArray part = from.read(size);
+        if (part.size() != size || part != into.read(size)) return false;
+    }
+    if (from.size() <= common) return true;
+    into.close();
+    if (!into.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::ExistingOnly | QIODevice::Unbuffered)) return false;
+    while (!from.atEnd()) {
+        const QByteArray part = from.read(kPart);
+        if (part.isEmpty() || into.write(part) != part.size()) return false;
+    }
+    return true;
+}
+
+// Gives the held file (`here` is its stat) the name in folder `to` as well.
+// Copies, or adds to a copy, only when `closing`. Never replaces anything.
+bool putInto(const Fd& held, const struct stat& here, int to, const QByteArray& name, bool closing) {
+    if (privatefiles::linkHeld(held, to, name)) return true;
+    const bool otherFileSystem = errno == EXDEV;
+    struct stat there{};
+    if (::fstatat(to, name.constData(), &there, AT_SYMLINK_NOFOLLOW) == 0 && there.st_ino == here.st_ino &&
+        there.st_dev == here.st_dev)
+        return true;
+    if (!closing) return false;
+    // Another file of that name is left as it is: neither is lost.
+    return (otherFileSystem && copyFile(held, to, name.constData())) || addNewPart(held, to, name);
 }
 
 // Hard links everything in folder `from` into folder `to`. By descriptor and
@@ -236,19 +299,35 @@ bool linkInto(int from, int to, bool closing, int depth = 0) {
                 complete = false;  // swapped or gone since
                 continue;
             }
-            if (privatefiles::linkHeld(held, to, name)) continue;
-            if (errno == EXDEV) {
-                if (!closing || !copyFile(held, to, name.constData())) complete = false;
-                continue;
-            }
-            struct stat there{};
-            if (::fstatat(to, name.constData(), &there, AT_SYMLINK_NOFOLLOW) != 0 || there.st_ino != here.st_ino ||
-                there.st_dev != here.st_dev)
-                complete = false;  // another file of that name: neither is lost
+            if (!putInto(held, here, to, name, closing)) complete = false;
         }
     }
     ::closedir(dir);
     return complete;
+}
+
+// Puts the conversations in `shared` that surely began in the workspace, with
+// the folders beside them, into the pane's own folder `name` in `store`. Each is
+// held first, so what was checked is what's put there; by hard link, so what's
+// added to one is in the real file at once. (On another file system it's a
+// copy, and that happens when the pane closes.)
+void showOwn(const QString& shared, const QString& store, const QString& name, const Workspace& w) {
+    const Fd from = privatefiles::openFolder(shared);
+    const Fd to = privatefiles::openFolderAt(privatefiles::openFolder(store).get(), QFile::encodeName(name), true);
+    if (!from.ok() || !to.ok()) return;
+    for (const QString& file : transcripts(shared)) {
+        const QByteArray transcript = QFile::encodeName(QFileInfo(file).fileName());
+        struct stat here{};
+        const Fd held = privatefiles::holdRegular(from.get(), transcript, &here);
+        const QString cwd = held.ok() ? startedIn(held) : QString();
+        if (cwd.isEmpty() || !pathutil::isWithin(cwd, w.root)) continue;
+        if (!putInto(held, here, to.get(), transcript, true)) continue;
+        const QByteArray beside = transcript.chopped(int(qstrlen(".jsonl")));
+        const Fd source = beside.isEmpty() ? Fd() : privatefiles::openFolderAt(from.get(), beside);
+        if (!source.ok()) continue;
+        const Fd target = privatefiles::openFolderAt(to.get(), beside, true);
+        if (target.ok()) linkInto(source.get(), target.get(), true);
+    }
 }
 
 bool isEmptyFolder(const QString& path) {
@@ -294,13 +373,16 @@ QList<Store> stores(const Workspace& w) {
         const QString prefix = place.parent + QLatin1Char('/');
         const QString rootName = place.naming.folder(w.root);
         const QStringList neighbours = neighboursOf(w, place.naming);
-        // The agent itself uses the root's folder, whoever else does.
+        // The agent itself uses the root's folder, whoever else does. When
+        // another project does, the pane has its own in that place
+        // (preparePane), with only Claude Code's memory from the real one.
         const QString rootFolder = prefix + rootName;
-        if (realFolder(rootFolder) || !QFileInfo(rootFolder).isSymLink()) store.folders << rootFolder;
-        for (const QString& file : transcripts(rootFolder)) {
-            const QString cwd = startedIn(file);
-            if (!cwd.isEmpty() && !pathutil::isWithin(cwd, w.root) && place.naming.folder(cwd) == rootName)
-                store.foreign << file;
+        // Never a link: it could lead anywhere, and one made by a sandboxed
+        // program would choose what the next sandbox mounts.
+        if (!QFileInfo(rootFolder).isSymLink()) {
+            const QString memory = rootFolder + QStringLiteral("/memory");
+            if (!isShared(rootFolder, w, place.naming)) store.folders << rootFolder;
+            else if (place.naming.claude && !QFileInfo(memory).isSymLink()) store.folders << memory;
         }
         if (place.naming.claude && !w.mainCheckout.isEmpty()) {
             const QString main = prefix + place.naming.folder(w.mainCheckout);
@@ -317,7 +399,7 @@ QList<Store> stores(const Workspace& w) {
         for (const QFileInfo& f : QDir(place.parent).entryInfoList(QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDir::Time)) {
             if (left == 0) break;
             const QString path = prefix + f.fileName();
-            if (store.folders.contains(path) || !couldBeInside(f.fileName(), w, place.naming, neighbours)) continue;
+            if (path == rootFolder || store.folders.contains(path) || !couldBeInside(f.fileName(), w, place.naming, neighbours)) continue;
             const bool own = ownerOf(path, w) == Owner::Workspace ||
                              // Made for this directory, and nothing in it yet.
                              (f.fileName() == startName && isEmptyFolder(path));
@@ -347,6 +429,11 @@ QString preparePane(const QString& base, const QString& paneId, const Workspace&
     if (!save(dir + kWorkspaceFile, QJsonDocument(about).toJson())) return {};
 
     if (!save(historyCopy(dir), promptsIn(w))) return {};
+    if (w.root.isEmpty()) return dir;
+    for (const Place& place : places(w)) {
+        const QString name = place.naming.folder(w.root), real = place.parent + QLatin1Char('/') + name;
+        if (isShared(real, w, place.naming)) showOwn(real, dir + QLatin1Char('/') + place.name, name, w);
+    }
     return dir;
 }
 

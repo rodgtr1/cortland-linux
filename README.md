@@ -136,8 +136,13 @@ and building from source.
   - **When a folder could be another project's, it's hidden.** The names are
     ambiguous: `app-old` and `app/old` get the same one. What an agent writes in
     `app/old` then goes to the workspace's own folder. If another project's path
-    gives exactly the workspace's name (`my.app` and `my-app`), the two share a
-    folder, and its conversations from before the pane started are hidden.
+    gives exactly the workspace's name (`w/app` and `w-app`), the two share a
+    folder. The pane then sees only the conversations in it that say they began
+    in the workspace, and its own new ones. It doesn't see the other project's,
+    even ones started later, or those that don't say where they began. Claude
+    Code's memory in that folder is still shared. Cortland looks for such a
+    project when the pane starts: if the first sign of one comes later, its
+    conversations can be read until the pane is restarted.
   - **An agent started in a directory with no conversations yet** has its
     transcript put in the real folder when it reports to Cortland, or at the
     latest when the pane closes. Until then it's under

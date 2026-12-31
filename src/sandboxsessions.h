@@ -20,6 +20,11 @@
 // where no folder is mounted (a directory without one yet) lands in the pane's
 // folder, and `publish` links it into the real one: the same file, so what the
 // agent adds later is there too.
+//
+// The folder named for the workspace's root can be another project's as well
+// (/w/app and /w-app). When one is known to use that name as the pane starts,
+// the real folder isn't mounted: the pane's own takes its place, holding links
+// to the conversations that surely began in the workspace.
 namespace sandboxsessions {
 
 struct Workspace {
@@ -41,22 +46,26 @@ struct Store {
     // The workspace's own folders in `parent`, whether or not they exist yet.
     // Claude Code keeps a linked worktree's memory with the main checkout, so
     // that one folder of the main checkout's is here, not its conversations.
+    // So is only the memory of a root's folder shared with another project.
     QStringList folders;
-    // In those, conversations of a project whose path has the same name.
+    // In those, conversations that don't say where they began.
     QStringList foreign;
 };
 // Only for the agents that have been used here (their folder in home exists).
 QList<Store> stores(const Workspace& workspace);
 
-// Makes the pane's own folder in `base` (panelaunch::sandboxSessionsBase), with a copy of Claude Code's prompt history that
-// has only the workspace's prompts, and returns it; empty when it can't be made.
+// Makes the pane's own folder in `base` (panelaunch::sandboxSessionsBase), with
+// a copy of Claude Code's prompt history that has only the workspace's prompts,
+// and the workspace's conversations from a root's folder shared with another
+// project. Returns it; empty when it can't be made.
 QString preparePane(const QString& base, const QString& paneId, const Workspace& workspace);
 QString historyCopy(const QString& paneFolder);
 
 // Links what the pane's agents wrote in its own folder into the real ones: the
 // folder it is named for when that is surely the workspace's, else the
 // workspace root's. Never replaces anything. While the pane runs, a
-// conversation that doesn't yet say where it began is left for `closing`.
+// conversation that doesn't yet say where it began is left for `closing`, as is
+// adding to a file there that has only the beginning of the pane's.
 // False when something couldn't be put in place; it stays in the pane's folder.
 bool publish(const QString& paneFolder, bool closing);
 bool publishPane(const QString& base, const QString& paneId, bool closing);
