@@ -677,7 +677,13 @@ private:
 // The queue over ManyRepos, with the real Config: in the real sidebar with its
 // rail badge, or as the full-width page. `web` is the focused pane's repository.
 struct Everywhere {
-    static inline QtMessageHandler s_previous = nullptr;
+    // The sidebar's other panels have nothing to show here.
+    static inline QtMessageHandler s_forward = nullptr;
+    static void quiet(QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+        static const QRegularExpression others("^qrc:/(?!Queue)|^qrc:/QueueLeadLine");
+        if (!others.match(msg).hasMatch()) s_forward(t, ctx, msg);
+    }
+    QtMessageHandler previous = nullptr;
     QTemporaryDir dir, themeDir;
     ManyRepos daemon{dir.path()};
     Theme theme{themeDir.path()};
@@ -693,11 +699,10 @@ struct Everywhere {
     QString web, api, docs;
 
     Everywhere() {
-        // The sidebar's other panels have nothing to show here.
-        s_previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
-            static const QRegularExpression others("^qrc:/(?!Queue)|^qrc:/QueueLeadLine");
-            if (!others.match(msg).hasMatch()) s_previous(t, ctx, msg);
-        });
+        // A second one at the same time finds quiet() already there: forwarding
+        // to that would be to itself, and the next message would never return.
+        previous = qInstallMessageHandler(quiet);
+        if (previous != quiet) s_forward = previous;
         QDesktopServices::setUrlHandler("https", &urls, "open");
         remote.insert("isRemote", false);
         remote.insert("fsSupported", true);
@@ -708,7 +713,7 @@ struct Everywhere {
         window.reset();
         QDesktopServices::unsetUrlHandler("https");
         QueueModel::setSocketPath({});
-        qInstallMessageHandler(s_previous);
+        qInstallMessageHandler(previous);
     }
     void threeRepos() {
         using M = ManyRepos;
