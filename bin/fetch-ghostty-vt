@@ -23,7 +23,7 @@ else
   echo "fetch-ghostty-vt: needs Zig $ZIG_WANT. Install it (on Arch: pacman -S zig) or install mise." >&2
   exit 1
 fi
-if ! command -v minisign >/dev/null 2>&1; then
+if ! minisign -v >/dev/null 2>&1; then
   if command -v mise >/dev/null 2>&1; then
     minisign() { mise x minisign@latest -- minisign "$@"; }
   else

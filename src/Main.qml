@@ -1323,6 +1323,7 @@ ApplicationWindow {
             splitRight: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
             splitDown: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/>',
             find: '<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>',
+            hosts: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
             up: '<path d="M12 19V7M6 11l6-6 6 6M5 3h14"/>',
             down: '<path d="M12 5v12M6 13l6 6 6-6M5 21h14"/>',
             file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
@@ -1436,6 +1437,9 @@ ApplicationWindow {
         if (editor) {
             const editorIcon = '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>'
             list.push({ title: qsTr("Save File"), shortcut: "Ctrl+S", icon: icon.file, run: () => editor.save(false, false) })
+            if (!editor.document.readOnly && !editor.document.isImage)
+                list.push({ title: qsTr("Find and Replace"), shortcut: "Ctrl+H", icon: icon.find,
+                            run: () => editor.openReplace() })
             if (editor.document.canFormat && !editor.readMode)
                 list.push({ title: qsTr("Format Document"), shortcut: "Ctrl+Shift+Alt+I", icon: editorIcon,
                             run: () => editor.formatDocument() })

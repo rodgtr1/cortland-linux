@@ -42,6 +42,9 @@ class EditorDocument : public QObject {
     Q_PROPERTY(bool externalChange READ externalChange NOTIFY externalChangeChanged)
     Q_PROPERTY(bool liveReload READ liveReload WRITE setLiveReload NOTIFY liveReloadChanged)
     Q_PROPERTY(QString searchTerm READ searchTerm WRITE setSearchTerm NOTIFY searchTermChanged)
+    // Find, replace and the highlighting of searchTerm match case.
+    Q_PROPERTY(bool searchCaseSensitive READ searchCaseSensitive WRITE setSearchCaseSensitive NOTIFY
+                   searchCaseSensitiveChanged)
     Q_PROPERTY(QString encodingName READ encodingName NOTIFY pathChanged)
     Q_PROPERTY(QString loadError READ loadError NOTIFY loadErrorChanged)
     Q_PROPERTY(bool readOnly READ readOnly NOTIFY readOnlyChanged)
@@ -84,6 +87,8 @@ public:
     void setLiveReload(bool on);
     QString searchTerm() const;
     void setSearchTerm(const QString& term);
+    bool searchCaseSensitive() const;
+    void setSearchCaseSensitive(bool on);
     QString encodingName() const { return editorfile::encodingName(m_contents.encoding); }
     QString loadError() const { return m_loadError; }
     bool readOnly() const { return m_readOnly; }
@@ -125,11 +130,11 @@ public:
     Q_INVOKABLE int positionOf(int line, int column = 1) const;
     // The 1-based line and column of an offset: {line, column}.
     Q_INVOKABLE QVariantMap lineColumn(int position) const;
-    // The next (or previous) occurrence of `term` from `from`, wrapping, case
-    // insensitive: {start, end}, or an empty map.
+    // The next (or previous) occurrence of `term` from `from`, wrapping, any case
+    // unless searchCaseSensitive: {start, end}, or an empty map.
     Q_INVOKABLE QVariantMap find(const QString& term, int from, bool backward) const;
-    // How many times `term` is in the text: any case, not overlapping, counted
-    // from the start. find() and the two below go by the same matches.
+    // How many times `term` is in the text: not overlapping, counted from the
+    // start. find() and the two below go by the same matches.
     Q_INVOKABLE int countOf(const QString& term) const;
     // Replaces the selection [start, end) when it is a match of `term`, and
     // returns the match after it (wrapping) to select, or an empty map. When
@@ -180,6 +185,7 @@ signals:
     void externalChangeChanged();
     void liveReloadChanged();
     void searchTermChanged();
+    void searchCaseSensitiveChanged();
     void loadErrorChanged();
     void readOnlyChanged();
     void lineCountChanged();

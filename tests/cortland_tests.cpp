@@ -7873,7 +7873,7 @@ private slots:
             const QRectF all = bar->mapRectToItem(pane, QRectF(0, 0, bar->width(), bar->height()));
             if (!QRectF(0, 0, pane->width(), pane->height()).contains(all)) return false;
             QList<QRectF> seen;
-            for (const char* name : {"findField", "replaceToggle", "findClose", "replaceField", "replaceButton", "replaceAllButton"}) {
+            for (const char* name : {"findField", "findCase", "replaceToggle", "findClose", "replaceField", "replaceButton", "replaceAllButton"}) {
                 QQuickItem* item = rig.find(name);
                 if (!item) return false;
                 const QRectF r = item->mapRectToItem(bar, QRectF(0, 0, item->width(), item->height()));
@@ -7967,6 +7967,44 @@ private slots:
         rig.key(Qt::Key_Tab);
         rig.key(Qt::Key_Return);
         QCOMPARE(d->text(), QString::fromUtf8(text));
+
+        // Aa: the count, the highlighting and stepping match case, until it's
+        // off; closed, the bar leaves later highlighting matching any case.
+        rig.key(Qt::Key_Tab);
+        clear();
+        rig.EndSessionsRig::type("Foo");
+        QCOMPARE(status(), QString("12 matches"));
+        QTRY_COMPARE(d->searchTerm(), QString("Foo"));
+        press("findCase");
+        QVERIFY(d->searchCaseSensitive());
+        QCOMPARE(status(), QString("10 matches"));
+        rig.shot("find-bar-match-case");
+        rig.key(Qt::Key_Escape);
+        QVERIFY(!d->searchCaseSensitive());
+        QCOMPARE(d->searchTerm(), QString());
+
+        // Ctrl+H: find with the replace row, from the text; Aa is as it was left.
+        in("edit.cursorPosition = 0");
+        QTRY_VERIFY(in("edit.activeFocus").toBool());
+        QTest::keyClick(rig.window, Qt::Key_H, Qt::ControlModifier);
+        QTRY_VERIFY(focused("replaceField"));
+        QVERIFY(d->searchCaseSensitive());
+        QCOMPARE(status(), QString("10 matches"));
+        QCOMPARE(d->text(), QString::fromUtf8(text));
+        press("findCase");
+        QCOMPARE(status(), QString("12 matches"));
+        rig.key(Qt::Key_Escape);
+        // From read mode too, and the field keeps the cursor.
+        in("pane.setReadMode(true)");
+        QTest::qWait(50);
+        QTest::keyClick(rig.window, Qt::Key_H, Qt::ControlModifier);
+        QTest::qWait(50);
+        QVERIFY(focused("replaceField"));
+        rig.key(Qt::Key_Tab);
+        QVERIFY(focused("findField"));
+        clear();
+        rig.key(Qt::Key_Tab);
+        QVERIFY(focused("replaceField"));
 
         // Narrow: a tab's thinnest pane, and some between.
         rig.key(Qt::Key_Tab);

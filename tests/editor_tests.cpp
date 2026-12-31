@@ -279,6 +279,103 @@ private slots:
                      "a Go keyword color survived the switch to plain text");
     }
 
+    // A new search term, its case, or new colors recolor every line from one
+    // query, and leave the syntax colors under the highlighting.
+    void searchTermRehighlightsFromOneQuery() {
+        QTextDocument doc;
+        SyntaxHighlighter h;
+        SyntaxHighlighter::Colors colors{Qt::white, Qt::gray, Qt::magenta, Qt::green,
+                                         Qt::cyan,  Qt::blue, Qt::yellow,  Qt::red};
+        h.setColors(colors);
+        h.setExtension("go");
+        h.attach(&doc);
+        QString text;
+        for (int i = 0; i < 500; ++i) text += "func f() int { return 1 } // Return\n";
+        doc.setPlainText(text);
+        QTest::qWait(20);
+        QVERIFY(h.usesTreeSitter());
+        // The highlighted stretches of one line, and whether "func" is a keyword.
+        const auto marked = [&](int line) {
+            QString out;
+            const QTextBlock b = doc.findBlockByNumber(line);
+            for (const QTextLayout::FormatRange& r : b.layout()->formats())
+                if (r.format.background().color() == QColor(Qt::red)) out += b.text().mid(r.start, r.length) + '|';
+            return out;
+        };
+        const auto keyword = [&](int line, const QColor& color) {
+            for (const QTextLayout::FormatRange& r : doc.findBlockByNumber(line).layout()->formats())
+                if (r.start == 0 && r.format.foreground().color() == color) return true;
+            return false;
+        };
+        int before = h.tree()->queries();
+        const auto queried = [&] {
+            const int now = h.tree()->queries();
+            return now - std::exchange(before, now);
+        };
+
+        h.setSearchTerm("return");
+        QCOMPARE(queried(), 1);
+        for (const int line : {0, 250, 499}) {
+            QCOMPARE(marked(line), QString("return|Return|"));
+            QVERIFY(keyword(line, Qt::magenta));
+        }
+        h.setSearchCaseSensitive(true);
+        QCOMPARE(queried(), 1);
+        QCOMPARE(marked(499), QString("return|"));
+        h.setSearchTerm("Return");
+        QCOMPARE(queried(), 1);
+        QCOMPARE(marked(499), QString("Return|"));
+        h.setSearchCaseSensitive(false);
+        QCOMPARE(marked(499), QString("return|Return|"));
+        queried();
+        colors.keyword = Qt::darkRed;
+        h.setColors(colors);
+        QCOMPARE(queried(), 1);
+        QVERIFY(keyword(499, Qt::darkRed));
+        h.setSearchTerm("");
+        QCOMPARE(queried(), 1);
+        QCOMPARE(marked(0), QString());
+        // The saved spans are dropped: a later edit is colored from the parse.
+        QTextCursor c(&doc);
+        c.insertText("var x = 1\n");
+        QVERIFY(keyword(0, Qt::darkRed));
+        QVERIFY(keyword(1, Qt::darkRed));
+    }
+
+    void findAndReplaceMatchCaseWhenAsked() {
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QTextDocument* text = textDocumentOf(edit.get())->textDocument();
+        text->setPlainText("foo Foo FOO foo");
+        const auto span = [](int start, int end) { return QVariantMap{{"start", start}, {"end", end}}; };
+        QSignalSpy changed(&doc, &EditorDocument::searchCaseSensitiveChanged);
+
+        QVERIFY(!doc.searchCaseSensitive());
+        QCOMPARE(doc.countOf("Foo"), 4);
+        QCOMPARE(doc.find("Foo", 1, false), span(4, 7));
+        QCOMPARE(doc.find("Foo", 8, true), span(4, 7));
+
+        doc.setSearchCaseSensitive(true);
+        QCOMPARE(changed.size(), 1);
+        QCOMPARE(doc.countOf("Foo"), 1);
+        QCOMPARE(doc.countOf("foo"), 2);
+        QCOMPARE(doc.find("foo", 1, false), span(12, 15));
+        QCOMPARE(doc.find("foo", 12, true), span(0, 3));
+        QVERIFY(doc.find("fOO", 0, false).isEmpty());
+        // Selected, but in another case: left alone.
+        QCOMPARE(doc.replaceMatch("foo", "x", 4, 7), span(12, 15));
+        QCOMPARE(doc.text(), QString("foo Foo FOO foo"));
+        QCOMPARE(doc.replaceMatch("foo", "x", 12, 15), span(0, 3));
+        QCOMPARE(doc.text(), QString("foo Foo FOO x"));
+        QCOMPARE(doc.replaceAllMatches("Foo", "bar"), 1);
+        QCOMPARE(doc.text(), QString("foo bar FOO x"));
+
+        doc.setSearchCaseSensitive(false);
+        QCOMPARE(doc.replaceAllMatches("foo", "y"), 2);
+        QCOMPARE(doc.text(), QString("y bar y x"));
+    }
+
     void highlighterKeepsTheMirrorThroughBlockEdits() {
         QTextDocument doc;
         SyntaxHighlighter h;
