@@ -174,68 +174,99 @@ needs from you, and its PR as last known.
 - **Agents:** a sandboxed pane is refused, as it has only its own repository's
   queue; so are queue workers, reviewers and a fix's agent.
 
-### This repo and All
+### Every repository on one page
 
-The switch in the panel's header says which queues it shows: **This repo**, the
-focused pane's as ever, or **All**, every repository with open work. In the
-sidebar it has a row of its own under the title, which names the repository
-shown or, over the All list, says how many things need you. Full width it's
-beside "Queue".
+Full width, the queue is one page for every repository with open work. The
+sidebar shows the focused pane's.
 
-    QUEUE                                  2 need you
-    [       This repo       |          All          ]
+    Queue                           4 running · 3 need you   Fold all
 
-    cortland-linux
-      ● Queue drawer timeline
-        Running the checks · 4m
-      ● Sign-in message
-        Fixing what the reviewer found · round 3
-        3 waiting · 1 draft
+    NEEDS YOU
+    [orchard-api · Review ]  [orchard-api · Blocked]  [cortland · PR #37   ]
+    [Search sort          ]  [Export as CSV        ]  [CI failed           ]
+    [Accept  Send back    ]  [Answer…  Open        ]  [Fix with an agent   ]
 
-    orchard-api
-      ? Export as CSV
-        Needs your answer                     Answer…
+    cortland                      Pause runner  2 running · max 4  + Add
+      Loose items   ● Queue drawer timeline   ● Sign-in message   ○ …
+    orchard-api                   Pause runner  0 running · max 4  + Add
+      Search sort   ●────○────○
+      Loose items   ● Export as CSV
 
-- **An entry** is a title and one status line, with Answer… (a blocked one) or
-  Review (anything else) only when it needs you: a review, a changed base,
-  accepted work, a proposed plan. A stack is one entry,
-  at the phase that needs you, else the one at work, with "2 of 5" after its
-  title. `queue::overviewList` makes them from `queue_overview`.
-- **What isn't moving yet** (drafts, ready and waiting) is one line for each
-  repository, "3 waiting · 1 draft", without the later phases of a stack that
-  has an entry.
-- **Accepted work with no open PR** says and offers what its card does, from
-  the same `queue::nextStep`: "Conflict with main · 1 file" with Fix with an
-  agent, or Go to agent while that fix's agent is open, with what that agent is
-  doing under it ("Fix with an agent" below); "1 new commit from your
-  fix" with Open PR. With nothing in its way, or while a conflict isn't known
-  yet, it says "Accepted, ready for a PR". Where its card has no button, Review
-  opens its drawer. `cortland-ctl queue list --all` says the same status.
-- **An open PR** the queue made is an entry too, "PR #37 · Release notes", with
-  the headline and button its card has in its own repository's queue (both from
-  `queue::nextStep`; "While a PR is open" lists them), and View PR. A stack
-  whose phases are all accepted is that entry only. When the PR can't be asked
-  about, the last known status stays with "Last checked 2h ago", and the button
-  is the card's, Refresh. The button reads that queue again first, and does
-  nothing but say so when the step has changed; an update over someone else's
-  push is confirmed in the drawer, which opens for it.
-- **Clicks:** an entry opens its drawer, Review on a review the review box, and
-  a proposed plan its repository's queue, where its preview is. A repository's
-  name, or its line for what isn't moving, shows its whole queue in the list's
-  place, with its name in the title row and All still lit; All goes back to
-  the list and This repo to the focused pane's queue.
-- **Everything goes to the item's own repository.** Each one opened from the
-  list has a view and a `QueueModel` of its own, whose folder never changes
-  (`QueuePanel.qml`), so an answer that comes late can't land in another's.
-  Nothing in All follows the focused pane, so it changing moves, scrolls and
-  closes nothing.
-- **Full width** is the same list with more room.
-- **Nothing open anywhere:** a line that says so, with "Plan work with an
-  agent" and "+ Add item" for the focused pane's repository.
-- **The rail's badge** counts every repository while All is on.
-- **It's kept** as `[queue] all_repos` in config.toml (off by default), so every
-  window has the same. A remote window has no switch: the queues are this
-  machine's.
+    PAST RUNS
+
+- **Proposed plans, then Needs you:** every repository's cards in one grid,
+  each with its repository's name first. Those that need you come first, then
+  PRs that are open; within those, by repository in the page's order.
+- **A section for each repository:** its runner and + Add, what stops things
+  there (paused, no checks, files that couldn't be read), its tracks and its
+  loose items. Dragging reorders within one repository.
+- **Folding:** a click on a repository's name, or its chevron, folds it to
+  compact rows (below). **Fold all**, with two or more repositories, folds
+  every one, and is **Open all** once all are.
+- **The order:** the repository the page was opened for, even with nothing
+  open, then the others with open work by name. Work starting or ending
+  doesn't reorder them. Two with the same folder name are told apart
+  (`queue::repoLabels`).
+- **Past runs** are one list, newest first, folded until you open it.
+- **Nothing open anywhere:** the empty queue's message, for the repository the
+  page was opened for.
+- **One page in a window:** opening the queue again shows the page that's open,
+  with that repository first now. A click on a notification about an item opens
+  the item there, in its own repository, and leaves the order as it is.
+- **Everything goes to the item's own repository.** Each has a view and a
+  `QueueModel` of its own, whose folder never changes (`QueuePage.qml`), so an
+  answer that comes late can't land in another's. Nothing on the page follows
+  the focused pane.
+- **An update moves nothing.** What's shown changes one piece at a time, so the
+  scroll position, an open drawer and an answer being typed stay.
+- **A repository is read only while the page shows.** One that's slow or can't
+  be read says so in its own section, and the others go on. One that already
+  couldn't be read when the page opened isn't in `queue_overview`, so it has no
+  section until it can be, unless the page was opened for it.
+- **The sidebar's last line** says how many things need you elsewhere, "1 needs
+  you in another repo" or "3 need you in other repos", and opens the page. It's
+  the badge's count less this repository's, and gone at 0.
+- **The rail's badge** counts every repository, whichever the sidebar shows.
+- **A remote window** has one repository on the page and no line in the
+  sidebar: the other queues are this machine's.
+
+#### A folded repository
+
+    > cortland   2 running            Work    Checks   Review   Accept    PR
+      Queue drawer timeline            ●───────◉────────○────────○────────○
+      Running the checks · 4m
+      Sign-in message                  ◉───────○────────○────────○────────○
+      Fixing what the reviewer found · round 3
+      Search sort   2 of 3             ●───────●────────●────────◉────────○
+      Waiting for your review · checks pass
+      1 draft
+
+- **It hides nothing that needs you:** the cards at the top stay, as does what
+  stops its runner. Its runner button, + Add and the no-checks note are away
+  with its tracks.
+- **A row** is a loose item, a stack with the phase it's at (the first that
+  waits for you, else the first open), or accepted work that has a card. Its
+  status is its station's; a card's is the card's ("Ready for PR", "PR #37
+  open"). Its fixes are one line, as in the sidebar. A click opens the drawer.
+- **The steps** come from the item's state (`queue::workStep`), not its words.
+  Those done are filled; the one it's at has the item's own dot:
+
+  | Step | The item is |
+  |---|---|
+  | none | a draft, ready, or waiting |
+  | Work | running (sent back too), blocked, stale, or in review because its run was cut short: at its time limit, or its worker left without a report |
+  | Checks | checking |
+  | Review | with the reviewer agent, or its verdict is with the lead |
+  | Accept | waiting for your decision |
+  | PR | accepted, with a PR or without |
+
+- **Drafts** are one line: how many loose items and stacks have nothing but
+  drafts. A stack that has started has a row, also when its next phase is a
+  draft.
+- **Open is the default.** Which are folded is kept by repository in
+  `$XDG_STATE_HOME/cortland/queue-folded.json`, beside the window's session, so
+  it's there whether or not tabs are restored.
+- **Narrow,** the steps are under each row's title and status.
 
 ## "Add it to my queue"
 
@@ -762,7 +793,7 @@ While the fix's agent is open and you haven't accepted its commits, the
 button reads **Go to agent** and goes to its tab; a request then answers with
 that pane instead of starting another.
 
-Under what it's fixing, the card, the drawer and All say what that agent is
+Under what it's fixing, the card and the drawer say what that agent is
 doing, and for how long (`queue::fixAgentLine`):
 
     Conflict with main · 1 file
@@ -2627,8 +2658,8 @@ sketched below where they differ.
   ready), then review and blocked items as a few large cards with their
   actions (Accept, Send back, Diff / Answer).
 - **The rail's Queue badge** counts what needs you: items in review, blocked
-  or stale, Stack ready and Ready for PR cards, and proposed plans, in the
-  focused pane's repository or, with All on, in every one. A card
+  or stale, Stack ready and Ready for PR cards, and proposed plans, in every
+  repository. A card
   whose PR is open, or that a draft fix holds, isn't counted.
 - **Ids and PR numbers:** you talk about work by id, so the panel shows it.
   The line under a station's, a fix's or a finished phase's title starts with
@@ -2737,8 +2768,8 @@ sketched below where they differ.
   the other ways in (ask an agent in any pane, drop a .md), and no runner
   control or counts. The
   runner, the counts and the Needs you and Tracks sections appear only once
-  there's something in them. The sidebar's title bar is one row (QUEUE, This
-  repo | All, the repo, and the icon that opens it full width); with items, one row holds
+  there's something in them. The sidebar's title bar is one row (QUEUE,
+  the repo, and the icon that opens the full-width page); with items, one row holds
   Start/Pause runner and + Add. A repo without checks gets one muted note,
   "No checks set up" (what that means is its tooltip), with "Set up checks →" (opens `.cortland/verify.toml`,
   writing a starter when there's none); the `done_when` rule is explained
@@ -2795,7 +2826,7 @@ can see where the time went and why it went round again:
   a muted dot, and earlier rounds a chevron; opened, their steps are indented, with
   a line of their own. They grow with the sidebar's text size. Where there's no
   room beside a step's text for its time, the time goes under it.
-- **What goes on now**, on its row, its card, All, the drawer's headline and in
+- **What goes on now**, on its row, its card, the drawer's headline and in
   `cortland-ctl`:
 
       Working · 12m

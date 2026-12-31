@@ -445,6 +445,23 @@ private:
     QString m_path;
 };
 
+// The repositories folded on the queue's full-width page (docs/queue.md, "Every
+// repository on one page"), by root: $XDG_STATE_HOME/cortland/queue-folded.json
+// (written atomically, 0600), beside the window's session. One that isn't in
+// it is open.
+class FoldStore {
+public:
+    // Empty: defaultPath().
+    explicit FoldStore(const QString& path = {});
+    static QString defaultPath();
+    QStringList folded() const;
+    // Folds or opens these, and leaves the others as the file has them.
+    bool set(const QStringList& roots, bool on, QString* error = nullptr);
+
+private:
+    QString m_path;
+};
+
 // Ready rule: an item can be marked ready only from draft, and in a repo with
 // no checks only if its done_when is a sentence (not "verify").
 bool canMarkReady(const Item& item, bool repoHasChecks, QString* why = nullptr);
@@ -1251,6 +1268,31 @@ QStringList applyOrder(QList<Item>& items, const QStringList& ids);
 // without the PR's number ("PR has everything accepted"), which `where` or `kind` has.
 QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 nowMs,
                       const QString& defaultWorker = {}, bool runnerOn = true, bool gh = true);
+// How far an item is, of the five steps a folded repository's rows show
+// (docs/queue.md, "Every repository on one page").
+enum class WorkStep {
+    None = -1,  // not started: a draft, ready, or waiting
+    Work,       // the worker's turn, first or sent back, a question of its included
+    Checks,
+    Review,     // the reviewer agent's, or its verdict with the lead
+    Accept,     // waits for your decision
+    Pr,         // accepted, with a PR or without
+};
+// Which step an item (as queue_list says it, or a station) is at now: the
+// ones before it are done. By its state, never its status words. One whose run
+// was cut short goes back to Work, where Resume or Retry takes it up again: at
+// its time limit, by its worker's exit, or by its base changing.
+WorkStep workStep(const QJsonObject& item);
+// A folded repository's rows, from its panelView:
+//   {rows, drafts}
+//   rows: one per piece of work: the stacks, the loose items, then accepted
+//         work on a card of its own: {id, title, step (WorkStep), role, dot,
+//         status, item, stations}, with `stack`, `phase` and `total` for a
+//         stack. `item` is the station it's at now: the first that waits for
+//         you, else the first open, else the last. Accepted work has no `item`
+//         and `accepted`: true
+//   drafts: how many pieces have nothing but drafts, which get no row
+QJsonObject foldedRows(const QJsonObject& view);
 // How many things need the person, from panelView's counts and how many plans
 // wait for their Add: the rail's Queue badge, and queue_overview's needs_you.
 int needsYou(const QJsonObject& counts, qsizetype proposals);

@@ -37,13 +37,27 @@ Rectangle {
     // Keeps model.attention (the rail's Queue badge) live while not shown:
     // a light queue_list on each change, no view.
     property bool counting: false
-    // Over the All list (QueuePanel.qml): only the drawer, the review box and
-    // what an action said show; the list under it is seen and clicked.
-    property bool bare: false
-    // The QueuePanel whose switch goes in the wide header (the sidebar has it
-    // in its title row).
-    property var host: null
-    readonly property bool narrow: width < 620
+    // One repository's section of the full-width page (QueuePage.qml): its
+    // name, runner, notes and tracks, as high as they are. The page shows its
+    // cards and past runs among the other repositories' (cardPiece and the
+    // other pieces), and its drawer, review box and what an action said over
+    // the whole page (`overlay`, `noticeHost`).
+    property bool part: false
+    property Item overlay: null
+    property Item noticeHost: null
+    // Its name on the page, also where a card or a run says whose it is.
+    property string repoLabel: ""
+    // In the page: nothing is open anywhere, so this one says how to start.
+    property bool showEmpty: true
+    // In the page: folded to its name and a row for each piece of work, its
+    // steps in columns (docs/queue.md, "Every repository on one page").
+    property bool folded: false
+    // In the page: a button is pressed in another section, so nothing moves.
+    property bool hold: false
+    property bool pressing: false
+    // What the drawer covers and slides in from.
+    readonly property Item frame: overlay || view
+    readonly property bool narrow: frame.width < 620
     property alias model: qm
     readonly property alias drawerItem: drawer  // scripts and screenshots
 
@@ -55,25 +69,27 @@ Rectangle {
     signal openDiff(string worktree, string base)
     // Plan work with an agent, Fix with an agent: a new agent pane in `directory` running `argv`.
     signal openAgent(string directory, var argv, string title)
+    // A click on its name, in the page: fold it, or open it.
+    signal foldToggled()
     // A press on one of its controls, which keep the press to themselves:
     // QueuePane makes itself the active pane on it.
     signal activated()
     // Such a control is pressed, or let go.
     function press(on) {
-        qm.held = on
+        pressing = on
         if (on) activated()
     }
 
-    color: bare ? "transparent" : narrow ? appTheme.mantle : appTheme.background
-    clip: true
+    color: part ? "transparent" : narrow ? appTheme.mantle : appTheme.background
+    clip: !part
+    implicitHeight: mainCol.implicitHeight
 
     QueueModel {
         id: qm
         directory: view.directory
         paneId: view.paneId
-        // Also while something it asked for isn't done, with another
-        // repository's drawer opened over it in All.
-        active: view.shown && config.queueEnabled && (view.visible || view.working)
+        active: view.shown && config.queueEnabled && view.visible
+        held: view.pressing || view.hold
         counting: view.counting && config.queueEnabled
     }
 
@@ -113,6 +129,9 @@ Rectangle {
     readonly property var loose: vd.loose || []
     readonly property var units: vd.units || []
     readonly property var counts: vd.counts || ({})
+    // Folded: its rows (queue::foldedRows), and its pieces that are only drafts.
+    readonly property var foldedRows: (folded && vd.folded && vd.folded.rows) || []
+    readonly property int foldedDrafts: (folded && vd.folded && vd.folded.drafts) || 0
     readonly property var status: qm.status || ({})
     readonly property bool runnerOn: !!status.running
     readonly property bool hasRoot: qm.root.length > 0
@@ -220,10 +239,6 @@ Rectangle {
         for (const st of (r.stations || [])) if (st.state === "done") return "done"
         return "dropped"
     }
-    readonly property string retentionText: config.queueRetainDays > 0
-        ? qsTr("Kept %1 days after they finish, then removed with their reports (branches stay)").arg(config.queueRetainDays)
-        : qsTr("Kept until you remove them ([queue] retain_days = 0)")
-
     function itemById(id) {
         if (!id) return null
         // A past run's item: a copy, as the drawer keeps it while Past runs'
@@ -248,6 +263,11 @@ Rectangle {
             // A Stack ready card's items left with uncommitted changes.
             for (const u of (n.items || [])) if (u.id === id) return u
         }
+        // An accepted stack has no track: its phases are where its past run has them.
+        for (const n of needs)
+            if (n.role === "stack_ready" && ((n.ready || {}).phases || []).some(p => p.id === id))
+                for (const r of past)
+                    for (const st of (r.stations || [])) if (st.id === id) return st
         return null
     }
     // --- an item's row: a click opens its drawer, a double click its worker ----------------------
@@ -318,81 +338,32 @@ Rectangle {
         notice = ""
         loadDetail()
     }
-    // --- from the All list ------------------------------------------------------------------------
-    // Opens the item (or accepted unit) `id` as its card here would: `how` is
-    // "answer" (the drawer's box), "review" (the review box) or "" (the
-    // drawer). This queue may not have been read yet, or not lately: then it's
-    // asked first. An item that's gone by then is said to be.
+    // Opens the item (or accepted unit) `id` as its card or its line would, from
+    // outside this view: a notification, a pane's header. This queue may not
+    // have been read yet, or not lately: then it's asked first. An item that's
+    // gone by then is said to be.
     property var opening: null
-    function openFor(id, how) {
-        const want = { id: id, how: how }
+    function openFor(id) {
+        const want = { id: id }
         opening = want
-        if (qm.loaded && openNow(want, false)) return
+        if (qm.loaded && openNow(want)) return
         qm.whenCurrent(ok => {
-            if (opening !== want || openNow(want, true)) return
+            if (opening !== want || openNow(want)) return
             opening = null
             say(ok ? qsTr("That isn't open any more.") : qm.error || qsTr("Couldn't read this queue."), true)
         })
     }
-    // `current`: the list is as it is now, so an item in another state than
-    // the All list had it in opens as it is.
-    function openNow(want, current) {
+    function openNow(want) {
         const card = needs.find(n => n.id === want.id && (n.role === "stack_ready" || n.role === "stack_held"))
-        // A stack with its PR open and no card, as a phase or fix is still at
-        // work: what its track's line opens.
+        // A stack with no card, as a phase or fix is still at work: what its
+        // track's line opens.
         const track = card ? null : tracks.find(t => t.stack === want.id)
         const item = track ? trackPick(track) : itemById(want.id)
         if (!card && !item) return false
-        if (!current && !card && ((want.how === "answer" && item.state !== "blocked") || (want.how === "review" && item.state !== "review")))
-            return false
         opening = null
         if (card) openCard(card)
-        else if (want.how === "answer" && item.state === "blocked") answerCard(want.id, null, null)
-        else if (want.how === "review" && item.state === "review") openReview(want.id, false)
         else select(item.id)
         return true
-    }
-    // A PR's next step from the All list, `shown` as its entry had it. This
-    // queue is read first, so it's the card's own step that runs, and only
-    // when that's still the one shown. (cortlandd asks origin and GitHub once
-    // more before it changes anything.) An update that must be confirmed is, in
-    // the drawer.
-    function runFor(unit, shown) {
-        if (prBusy(unit)) return
-        if (prPhase(unit) === "unsure") { runNext(unit, shown); return }
-        setPrWork(unit, "checking")
-        setPrProblem(unit, "")
-        say("", false)
-        const run = now => {
-            setPrWork(unit, "")
-            if (!now) say(qsTr("That isn't open any more."), true)
-            else if (now.action !== shown.action || !now.enabled || (now.expect_commit || "") !== (shown.expect_commit || "")
-                     || (now.expect_base || "") !== (shown.expect_base || ""))
-                say(qsTr("Nothing was done, as it changed meanwhile: %1").arg(now.headline), true)
-            else {
-                if (now.action === "preview_push") openNow({ id: unit, how: "" }, true)
-                runNext(unit, now)
-            }
-        }
-        qm.whenCurrent(ok => {
-            if (!ok) {
-                setPrWork(unit, "")
-                say(qm.error || qsTr("Couldn't read this queue."), true)
-                return
-            }
-            const card = needs.find(n => n.id === unit && n.role === "stack_ready" && n.next)
-            const track = tracks.find(t => t.stack === unit)
-            const item = track ? trackPick(track) : itemById(unit)
-            if (card || !item) { run(card ? card.next : null); return }
-            // No card, as a phase or fix is still open: its drawer's step.
-            act("queue_show", item.id, {}, (res) => {
-                const i = ((res || {}).item || {}).integration
-                run(i && i.unit === unit ? qm.nextStep(i) : null)
-            }, (err) => {
-                setPrWork(unit, "")
-                say(err || qsTr("That didn't work."), true)
-            })
-        })
     }
     // A review card opens the review box; ready/held cards open the drawer on
     // their latest phase (or loose item); the rest open the drawer directly.
@@ -429,9 +400,23 @@ Rectangle {
             for (const pane in view.newLeads) if (view.newLeads[pane].started) view.setNewLead(pane, null)
             view.settlePrProblems()
             view.settlePreview()
-            if (view.selected && view.sel === null && qm.loaded) view.closeDrawer()
+            // Not when it couldn't be read: what's typed there is kept until it can.
+            if (view.selected && view.sel === null && qm.loaded && !qm.error) view.closeDrawer()
             else view.loadDetail()
         }
+    }
+
+    // "1 ready for a PR · 2 to review", from a queue's counts (or several's, added).
+    function needsCountText(c) {
+        const parts = []
+        if (c.stack_ready) parts.push(qsTr("%1 ready for a PR").arg(c.stack_ready))
+        if (c.pr_open) parts.push(c.pr_open === 1 ? qsTr("1 PR open") : qsTr("%1 PRs open").arg(c.pr_open))
+        if (c.stack_held) parts.push(c.stack_held === 1 ? qsTr("1 draft fix to decide")
+                                                        : qsTr("%1 draft fixes to decide").arg(c.stack_held))
+        if (c.review) parts.push(qsTr("%1 to review").arg(c.review))
+        if (c.blocked) parts.push(qsTr("%1 blocked").arg(c.blocked))
+        if (c.stale) parts.push(qsTr("%1 stale").arg(c.stale))
+        return parts.join(" · ")
     }
 
     function say(text, isError) { notice = text; noticeIsError = !!isError }
@@ -1531,17 +1516,18 @@ Rectangle {
         ToolTip.text: view.runnerOn ? qsTr("Pause: nothing new starts; workers at work carry on")
                                     : qsTr("Start ready items, up to %1 at once").arg(view.status.max_running || 2)
     }
+    // What holds a slot, by state (blocked and checking ones count towards
+    // max too). `always`: "0 running" too.
+    function runningText(always) {
+        const parts = []
+        if (counts.running || always) parts.push(qsTr("%1 running").arg(counts.running || 0))
+        if (counts.blocked) parts.push(qsTr("%1 blocked").arg(counts.blocked))
+        if (counts.checking) parts.push(qsTr("%1 checking").arg(counts.checking))
+        return parts.join(" · ")
+    }
     component RunningCount: Text {
         anchors.verticalCenter: parent ? parent.verticalCenter : undefined
-        // What holds a slot, by state (blocked and checking ones count
-        // towards max too), then the max.
-        text: {
-            const c = view.vd.counts || {}
-            let t = qsTr("%1 running").arg(c.running || 0)
-            if (c.blocked) t += " · " + qsTr("%1 blocked").arg(c.blocked)
-            if (c.checking) t += " · " + qsTr("%1 checking").arg(c.checking)
-            return t + " · " + qsTr("max %1").arg(view.status.max_running || config.queueMaxRunning)
-        }
+        text: view.runningText(true) + " · " + qsTr("max %1").arg(view.status.max_running || config.queueMaxRunning)
         color: view.cSub
         font.pixelSize: view.px(view.narrow ? 12 : 13)
     }
@@ -1853,16 +1839,897 @@ Rectangle {
         }
     }
 
+    // A Needs you card, for `n` (one of queue::panelView's needs). Its first line
+    // starts with its repository on the page.
+    component NeedsCard: Rectangle {
+        id: card
+        property var n: ({})
+        readonly property bool agentAtWork: n.role === "stack_ready"
+            && view.agentAtWork(view.agentLine((qm.fixes || {})[n.id], n.next), n.next)
+        readonly property color t: agentAtWork ? view.cRunning : view.tone(n.role)
+        height: cardCol.implicitHeight + 2 * cardCol.y
+        radius: view.px(14)
+        color: view.cCard
+        border.width: 1
+        border.color: view.selected === n.id ? t : view.cLine
+        // Cortland's unsent message on an item that is also under
+        // agent review or with the lead: its role is review or
+        // blocked, but it's the Unsent card, so the drawer and no
+        // review/blocked/stale actions.
+        readonly property bool unsent: n.kind === "Unsent"
+        // Stopped at its time limit, and Resume can carry it on.
+        readonly property bool timedOut: n.role === "review" && !unsent && !!n.timed_out && view.canResume(n)
+        readonly property var draft: (n.role === "blocked" && !unsent && qm.drafts && qm.drafts[n.id]) || null
+        // The lead's advice, when it proposes a reply and no
+        // draft has text: what the card shows is what Answer
+        // puts in the box.
+        readonly property var leadReply: {
+            const a = (n.role === "blocked" && !unsent && qm.advice && qm.advice[n.id]) || null
+            const drafted = view.draftReply(draft)
+            return a && a.reply && !(drafted && drafted.text) ? a : null
+        }
+        readonly property bool recheckable: n.role === "review" && !unsent && view.needsRecheck(n)
+        function open() { view.openCard(n) }
+        objectName: "queueNeedsCard:" + n.id
+        // Its PR is open with everything accepted: the PR, one line
+        // on how it does, and what to do. The rest is the drawer's.
+        readonly property bool prOpen: !!n.next && n.next.status === "published"
+        // Anywhere on a review or ready/held card (buttons keep their own taps).
+        readonly property bool cardClickable: (card.n.role === "review" && !card.unsent)
+                                              || card.n.role === "stack_ready" || card.n.role === "stack_held"
+        HoverHandler { enabled: card.cardClickable; cursorShape: Qt.PointingHandCursor }
+        // Not while its button is at work: it's disabled then, so a double
+        // click's second one lands here, and the drawer would cover the card.
+        Tap { enabled: card.cardClickable && !view.prBusy(card.n.id); onTapped: card.open() }
+        Column {
+            id: cardCol
+            x: view.px(view.narrow ? 14 : 18)
+            y: view.px(view.narrow ? 12 : 16)
+            width: parent.width - 2 * x
+            spacing: view.px(10)
+            Row {
+                spacing: view.px(8)
+                width: parent.width
+                Rectangle {
+                    y: (cardWhere.height / Math.max(1, cardWhere.lineCount) - height) / 2
+                    width: view.px(7); height: width; radius: width / 2
+                    color: card.t
+                }
+                Text {
+                    id: cardWhere
+                    objectName: "queueNeedsWhere:" + card.n.id
+                    width: parent.width - view.px(15)
+                    elide: Text.ElideRight
+                    // A held stack's says what waits for you, last: whole.
+                    wrapMode: card.n.role === "stack_held" ? Text.Wrap : Text.NoWrap
+                    maximumLineCount: card.n.role === "stack_held" ? 2 : 1
+                    textFormat: Text.StyledText
+                    text: (view.repoLabel ? view.esc(view.repoLabel) + " · " : "") + card.n.kind + "<font color='" + view.cSub + "'> · "
+                          + String(card.n.where).replace(/&/g, "&amp;").replace(/</g, "&lt;") + "</font>"
+                    color: card.t
+                    font.pixelSize: view.px(12)
+                    font.weight: Font.Medium
+                }
+            }
+            Item {
+                width: parent.width
+                height: cardTitle.implicitHeight
+                Text {
+                    id: cardTitle
+                    width: parent.width
+                    text: view.titleOf(card.n)
+                    textFormat: Text.PlainText
+                    color: view.cText
+                    wrapMode: Text.Wrap
+                    lineHeight: 1.1
+                    font.pixelSize: view.px(view.narrow ? 14 : 15)
+                    font.weight: Font.DemiBold
+                }
+                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                Tap { onTapped: card.open() }
+            }
+            Text {
+                objectName: "queueNeedsMeta:" + card.n.id
+                width: parent.width
+                visible: text.length > 0
+                // Less the headline it ends with: QueueNext has that
+                // below, in its colour.
+                readonly property string told: card.n.next ? " · " + card.n.next.headline : ""
+                readonly property string meta: card.n.meta || ""
+                text: told && meta.endsWith(told) ? meta.slice(0, -told.length) : meta
+                color: view.cSub
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
+                lineHeight: 1.15
+                font.pixelSize: view.px(12)
+            }
+            // The answer the lead proposes to its question.
+            QueueVerdict {
+                objectName: "queueNeedsLeadReply:" + card.n.id
+                width: parent.width
+                qv: view
+                compact: true
+                headline: card.leadReply ? qsTr("The lead proposes an answer") : ""
+                tone: view.cBlocked
+                glyph: "→"
+                signoff: card.leadReply ? card.leadReply.reply : ""
+            }
+            // An agent's draft of your answer to its question.
+            Loader {
+                width: parent.width
+                visible: active
+                active: !!card.draft
+                sourceComponent: DraftNote { itemId: card.n.id; draft: card.draft }
+            }
+            // Checks not cleared (failing, or a pass on an earlier
+            // commit): why, and the one next step, as the drawer
+            // and cortland-ctl queue why say them.
+            Text {
+                objectName: "queueNeedsChecksWhy:" + card.n.id
+                width: parent.width
+                visible: text.length > 0
+                text: view.checksWhy(card.n.checks_explain)
+                color: view.cText
+                wrapMode: Text.WordWrap
+                maximumLineCount: 4
+                elide: Text.ElideRight
+                lineHeight: 1.15
+                font.pixelSize: view.px(12)
+            }
+            // What else needs a look before it's accepted.
+            QueueExceptions {
+                objectName: "queueNeedsExceptions:" + card.n.id
+                width: parent.width
+                qv: view
+                exceptions: card.n.role === "review" && !card.unsent
+                            ? (card.n.exceptions || []).filter(e => !String(card.n.signoff || "").includes(e)) : []
+            }
+            // The reviewer's verdict, in its colour, with
+            // its feedback or why it's yours.
+            QueueVerdict {
+                objectName: "queueNeedsVerdict:" + card.n.id
+                width: parent.width
+                qv: view
+                compact: true
+                verdict: card.n.verdict || ""
+                signoff: card.n.signoff || ""
+            }
+            // What its lead said of that verdict, or why the
+            // lead didn't decide it.
+            QueueVerdict {
+                objectName: "queueNeedsLeadNote:" + card.n.id
+                width: parent.width
+                qv: view
+                compact: true
+                headline: card.n.role === "review" && card.n.lead_note ? qsTr("From its lead") : ""
+                tone: view.cBlocked
+                glyph: "→"
+                signoff: card.n.lead_note || ""
+            }
+            // Stack ready: the branch for one PR, each phase
+            // with its exceptions, and the fix items with their state.
+            Column {
+                objectName: "queueStackReady:" + card.n.id
+                visible: card.n.role === "stack_ready"
+                readonly property var r: card.n.ready || ({})
+                width: parent.width
+                spacing: view.px(6)
+                Text {
+                    objectName: "queueStackBranch:" + card.n.id
+                    width: parent.width
+                    visible: !card.prOpen  // its PR's line has it
+                    text: parent.r.branch || ""
+                    color: view.cText
+                    font.family: view.mono
+                    font.pixelSize: view.px(12)
+                    elide: Text.ElideMiddle
+                }
+                Text {
+                    objectName: "queueStackBase:" + card.n.id
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    readonly property string onto: parent.r.pr_base || parent.r.base || qm.defaultBranch
+                    // "Not on a PR yet · onto …" below says it.
+                    readonly property bool told: !!card.n.next && card.n.next.status === "not_published"
+                                                 && card.n.next.onto === onto
+                    visible: text.length > 0 && !card.prOpen
+                    text: [told ? "" : qsTr("onto %1").arg(onto), parent.r.behind_text || "",
+                           parent.r.diff || ""].filter(x => x).join(" · ")
+                    color: view.cSub
+                    font.pixelSize: view.px(12)
+                }
+                // Where Open PR can't aim yet (the base isn't on
+                // origin: what it waits for), or why it goes onto
+                // the default branch (the base merged there).
+                Text {
+                    objectName: "queueStackPrBase:" + card.n.id
+                    width: parent.width
+                    visible: text.length > 0 && !card.prOpen
+                    text: parent.r.pr_waits || parent.r.pr_note || ""
+                    color: parent.r.pr_waits || parent.r.pr_rebase ? view.cBlocked : view.cSub
+                    wrapMode: Text.WordWrap
+                    maximumLineCount: view.narrow ? 2 : 100
+                    elide: Text.ElideRight
+                    font.pixelSize: view.px(12)
+                    HoverHandler { id: prBaseHover }
+                    ToolTip.visible: prBaseHover.hovered && truncated
+                    ToolTip.delay: 600
+                    ToolTip.text: text
+                }
+                // Open PR used already: its PR, a tap opens it.
+                Item {  // a Tap right on a Text in a Flickable never fires
+                    width: parent.width
+                    height: prOpened.implicitHeight
+                    visible: prOpened.text.length > 0 && !card.n.next
+                    Text {
+                        id: prOpened
+                        objectName: "queueStackPrOpened:" + card.n.id
+                        width: parent.width
+                        text: view.prOpenedText(card.n.ready)
+                        color: (card.n.ready || {}).pr_current ? view.cDone : view.cBlocked
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: view.px(12)
+                        font.weight: Font.Medium
+                    }
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    Tap { onTapped: Qt.openUrlExternally(card.n.ready.pr_url) }
+                }
+                // Where its accepted work stands, from the integration
+                // view: the PR (a tap opens it), the headline, why,
+                // what remains, and why no update is offered.
+                QueueNext {
+                    objectName: "queueStackNext:" + card.n.id
+                    width: parent.width
+                    visible: !!card.n.next
+                    qv: view
+                    unit: card.n.id
+                    next: card.n.next || null
+                    card: true
+                    atTarget: !!card.n.at_target
+                    brief: view.narrow
+                }
+                // What every phase needs a look for, once.
+                QueueExceptions {
+                    objectName: "queueStackExceptions:" + card.n.id
+                    width: parent.width
+                    qv: view
+                    exceptions: card.n.role === "stack_ready" ? (card.n.ready.exceptions || []) : []
+                }
+                // Each phase in a line, its exceptions under it (a tap
+                // opens its drawer), and the fixes. In the sidebar the
+                // line above counts them, and only exceptions show.
+                Repeater {
+                    model: card.n.role === "stack_ready" ? (card.n.ready.phases || []) : []
+                    delegate: Column {
+                        id: phase
+                        required property var modelData
+                        required property int index
+                        readonly property bool named: !view.narrow && !card.prOpen
+                        width: parent.width
+                        spacing: 2
+                        Text {
+                            objectName: "queueStackPhase:" + phase.modelData.id
+                            width: parent.width
+                            visible: phase.named
+                            text: view.phaseLine(phase.modelData)
+                            color: view.cText
+                            elide: Text.ElideRight
+                            font.pixelSize: view.px(12)
+                            font.weight: Font.Medium
+                        }
+                        QueueExceptions {
+                            objectName: "queueStackPhaseExceptions:" + phase.modelData.id
+                            width: parent.width
+                            qv: view
+                            prefix: phase.named || card.n.loose ? "" : qsTr("Phase %1: ").arg(phase.index + 1)
+                            exceptions: phase.modelData.exceptions || []
+                            links: true
+                            onTapped: view.select(phase.modelData.id)
+                        }
+                    }
+                }
+                Repeater {
+                    model: card.n.role === "stack_ready" ? (card.n.ready.fixes || []).filter(f => !(view.narrow || card.prOpen) || f.open) : []
+                    delegate: Text {
+                        required property var modelData
+                        objectName: "queueStackFix:" + modelData.id
+                        width: parent.width
+                        text: view.fixLine(modelData)
+                        // An open fix: the stack isn't really finished.
+                        color: modelData.open ? view.cBlocked : view.cSub
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: view.px(12)
+                    }
+                }
+                // A fix accepted with uncommitted changes, left in its
+                // worktree: that work isn't on the branch. A tap
+                // opens its drawer.
+                Repeater {
+                    model: card.n.role === "stack_ready" ? (card.n.ready.uncommitted || []).filter(u => !told || !phases.some(p => p.id === u.id)) : []
+                    readonly property var phases: (card.n.ready || {}).phases || []
+                    // The phases' are among their exceptions (not from an older cortlandd).
+                    readonly property bool told: !!(card.n.ready || {}).exceptions || phases.some(p => !!p.exceptions)
+                    delegate: Item {
+                        id: leftLine
+                        required property var modelData
+                        width: parent.width
+                        height: leftText.implicitHeight
+                        Text {
+                            id: leftText
+                            objectName: "queueStackUncommitted:" + leftLine.modelData.id
+                            width: parent.width
+                            text: qsTr("%1: uncommitted changes").arg(leftLine.modelData.label)
+                            color: view.cBlocked
+                            wrapMode: Text.WordWrap
+                            font.pixelSize: view.px(12)
+                        }
+                        HoverHandler { id: leftHover; cursorShape: Qt.PointingHandCursor }
+                        Tap { onTapped: view.select(leftLine.modelData.id) }
+                        ToolTip.visible: leftHover.hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: qsTr("Left in its worktree when it was accepted, so not on this branch")
+                    }
+                }
+            }
+            // Stack not ready (or a loose item, Not ready for PR):
+            // all accepted, but held by draft fixes nobody marked
+            // ready. Its phases, PR and evidence show; each draft
+            // has its id, why it holds it, and Mark ready or Drop
+            // (a second click drops it).
+            // Nothing here publishes.
+            Column {
+                id: heldCol
+                objectName: "queueStackHeld:" + card.n.id
+                visible: card.n.role === "stack_held"
+                readonly property var h: card.n.held || ({})
+                property string confirmDrop: ""
+                Timer { id: heldDropLapse; interval: 4000; onTriggered: heldCol.confirmDrop = "" }
+                width: parent.width
+                spacing: view.px(6)
+                Text {
+                    objectName: "queueStackHeldWhy:" + card.n.id
+                    width: parent.width
+                    text: qsTr("Accept or drop each fix first")
+                    color: view.cText
+                    wrapMode: Text.Wrap
+                    font.pixelSize: view.px(12)
+                    HoverHandler { id: heldWhyHover }
+                    ToolTip.visible: heldWhyHover.hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: qsTr("Open PR and Update PR wait until every fix is accepted or dropped. An open PR stays as it is until then.")
+                }
+                Item {  // a Tap right on a Text in a Flickable never fires
+                    width: parent.width
+                    height: heldPr.implicitHeight
+                    visible: !!heldCol.h.pr_url
+                    Text {
+                        id: heldPr
+                        objectName: "queueStackHeldPr:" + card.n.id
+                        width: parent.width
+                        text: (card.n.pr_state === "MERGED" ? qsTr("%1 was merged")
+                               : card.n.pr_state === "CLOSED" ? qsTr("%1 was closed")
+                               : qsTr("%1 is open"))
+                              .arg(heldCol.h.pr_number ? qsTr("PR #%1").arg(heldCol.h.pr_number) : qsTr("Its PR"))
+                        color: view.cSub
+                        wrapMode: Text.Wrap
+                        font.pixelSize: view.px(12)
+                        font.weight: Font.Medium
+                    }
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    Tap { onTapped: Qt.openUrlExternally(heldCol.h.pr_url) }
+                }
+                Repeater {
+                    model: card.n.role === "stack_held" && !view.narrow ? (heldCol.h.phases || []) : []
+                    delegate: Text {
+                        required property var modelData
+                        objectName: "queueStackHeldPhase:" + modelData.id
+                        width: parent.width
+                        text: view.phaseLine(modelData)
+                        color: view.cSub
+                        elide: Text.ElideRight
+                        font.pixelSize: view.px(12)
+                    }
+                }
+                Repeater {
+                    model: card.n.role === "stack_held" ? (card.n.drafts || []) : []
+                    delegate: Column {
+                        id: draftRow
+                        required property var modelData
+                        objectName: "queueStackHeldDraft:" + modelData.id
+                        width: parent.width
+                        spacing: view.px(4)
+                        topPadding: view.px(4)
+                        Item {  // a Tap right on a Text in a Flickable never fires
+                            width: parent.width
+                            height: heldTitle.implicitHeight
+                            Text {
+                                id: heldTitle
+                                objectName: "queueStackHeldTitle:" + draftRow.modelData.id
+                                width: parent.width
+                                // Its id, then what it fixes ("Fix: …" once).
+                                text: draftRow.modelData.id + " · " + view.fixHeading(draftRow.modelData)
+                                textFormat: Text.PlainText
+                                color: view.cNeeds
+                                wrapMode: Text.Wrap
+                                font.pixelSize: view.px(12)
+                                font.weight: Font.Medium
+                            }
+                            HoverHandler { id: heldHover; cursorShape: Qt.PointingHandCursor }
+                            Tap { onTapped: view.select(draftRow.modelData.id) }
+                            ToolTip.visible: heldHover.hovered && view.narrow
+                            ToolTip.delay: 600
+                            ToolTip.text: draftRow.modelData.reason || ""
+                        }
+                        Text {
+                            objectName: "queueStackHeldReason:" + draftRow.modelData.id
+                            width: parent.width
+                            visible: !view.narrow && text.length > 0  // there, on hover
+                            text: draftRow.modelData.reason || ""
+                            color: view.cSub
+                            wrapMode: Text.Wrap
+                            font.pixelSize: view.px(12)
+                        }
+                        Text {  // when it would run
+                            objectName: "queueStackHeldTiming:" + draftRow.modelData.id
+                            width: parent.width
+                            visible: text.length > 0
+                            text: draftRow.modelData.timing || ""
+                            textFormat: Text.PlainText
+                            color: view.cText
+                            wrapMode: Text.Wrap
+                            font.pixelSize: view.px(12)
+                        }
+                        Flow {
+                            width: parent.width
+                            spacing: view.px(8)
+                            QueueButton {
+                                objectName: "queueStackHeldReady:" + draftRow.modelData.id
+                                qv: view
+                                maxWidth: parent.width
+                                pending: view.readyBusy({ id: draftRow.modelData.id, stack: card.n.id, state: "draft" })
+                                reserveText: qsTr("Mark ready")
+                                text: pending ? qsTr("Marking\u2026") : reserveText; primary: true; size: 32
+                                onClicked: view.markReady(draftRow.modelData.id)
+                            }
+                            QueueButton {
+                                objectName: "queueStackHeldDrop:" + draftRow.modelData.id
+                                qv: view
+                                maxWidth: parent.width
+                                readonly property bool confirming: heldCol.confirmDrop === draftRow.modelData.id
+                                text: confirming ? qsTr("Click again to drop") : qsTr("Drop")
+                                primary: confirming; fill: view.cDanger; size: 32
+                                onClicked: {
+                                    if (!confirming) {
+                                        heldCol.confirmDrop = draftRow.modelData.id
+                                        heldDropLapse.restart()
+                                        return
+                                    }
+                                    heldCol.confirmDrop = ""
+                                    view.act("queue_drop", draftRow.modelData.id)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Flow {
+                width: parent.width
+                spacing: view.px(8)
+                topPadding: 2
+                QueueButton {
+                    objectName: "queueStackCopy:" + card.n.id
+                    qv: view
+                    maxWidth: parent.width
+                    visible: card.n.role === "stack_ready"
+                    text: qsTr("Copy branch"); size: 32
+                    onClicked: view.copyBranch(card.n.ready.branch)
+                }
+                QueueButton {
+                    objectName: "queueStackDiff:" + card.n.id
+                    qv: view
+                    visible: card.n.role === "stack_ready"
+                    text: qsTr("Open diff"); size: 32
+                    onClicked: view.openStackDiff(card.n.id)
+                }
+                QueueButton {
+                    objectName: "queueStackPr:" + card.n.id
+                    qv: view
+                    maxWidth: parent.width
+                    // Pushes the branch, creates its PR (or finds the
+                    // open one), and opens it.
+                    // Once it has, View PR just opens it; after a
+                    // fix moved the branch, Push to PR updates it.
+                    // Not while its base waits for a PR of its own.
+                    // With the integration view (card.n.next), its one
+                    // next step instead: Open PR, Push to PR, Preview
+                    // update, Refresh or View PR; none where nothing
+                    // should be pushed (wait, resolve, a merged PR).
+                    readonly property var nx: card.n.next || null
+                    visible: card.n.role === "stack_ready" &&
+                             (nx ? !!nx.label && !(view.confirmPush && view.confirmPush.stack === card.n.id)
+                                 : (opened || (!!view.status.gh && !r.pr_waits)))
+                    readonly property var r: card.n.ready || ({})
+                    readonly property bool opened: nx ? view.prOpen(nx) : (!!r.pr_url && !!r.pr_current)
+                    readonly property bool unsure: view.prPhase(card.n.id) === "unsure"
+                    enabled: !view.prBusy(card.n.id) && (unsure || !nx || !!nx.enabled)
+                    text: view.prLabel(card.n.id, nx ? nx.label
+                          : opened ? qsTr("View PR")
+                          : r.pr_url ? qsTr("Update PR") : qsTr("Open PR"), nx ? nx.action : "")
+                    primary: !card.agentAtWork; size: 32
+                    onClicked: nx || unsure ? view.runNext(card.n.id, nx)
+                                  : opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id, {}, !!r.pr_url)
+                }
+                // Beside Fix with an agent, for a check that failed.
+                QueueButton {
+                    objectName: "queueStackAlso:" + card.n.id
+                    qv: view
+                    maxWidth: parent.width
+                    readonly property var also: (card.n.next || {}).also || null
+                    visible: card.n.role === "stack_ready" && !!also
+                    enabled: !view.prBusy(card.n.id) && !!also && !!also.enabled
+                    text: !also ? "" : view.prPhase(card.n.id) === "rerunning"
+                          ? view.prLabel(card.n.id, also.label, also.action) : also.label
+                    size: 32
+                    onClicked: view.runNext(card.n.id, also)
+                }
+                // Whatever comes first, for a PR behind its base.
+                QueueButton {
+                    objectName: "queueStackUpdate:" + card.n.id
+                    qv: view
+                    maxWidth: parent.width
+                    readonly property var update: (card.n.next || {}).update || null
+                    visible: card.n.role === "stack_ready" && !!update
+                    enabled: !view.prBusy(card.n.id) && !!update && !!update.enabled
+                    text: !update ? "" : view.prPhase(card.n.id) === "branching"
+                          ? view.prLabel(card.n.id, update.label, update.action) : update.label
+                    size: 32
+                    onClicked: view.runNext(card.n.id, update)
+                }
+                // After a preview: what's on origin, and the push
+                // that goes only if it's still there.
+                QueueButton {
+                    objectName: "queueStackPushAnyway:" + card.n.id
+                    qv: view
+                    visible: card.n.role === "stack_ready" && !!view.confirmPush && view.confirmPush.stack === card.n.id
+                    enabled: !view.prBusy(card.n.id)
+                    text: view.prLabel(card.n.id, qsTr("Update PR")); primary: true; size: 32
+                    onClicked: view.openStackPr(card.n.id, view.confirmPush.expect, true)
+                }
+                QueueButton {
+                    objectName: "queueStackPushCancel:" + card.n.id
+                    qv: view
+                    visible: card.n.role === "stack_ready" && !!view.confirmPush && view.confirmPush.stack === card.n.id
+                    enabled: !view.prBusy(card.n.id)
+                    text: qsTr("Cancel"); size: 32
+                    onClicked: view.confirmPush = null
+                }
+                QueueButton {
+                    objectName: "queueStackDismiss:" + card.n.id
+                    qv: view
+                    visible: card.n.role === "stack_ready"
+                    // With its PR open the card stays until that's merged,
+                    // unless you close it.
+                    readonly property bool opened: card.n.next ? view.prOpen(card.n.next)
+                        : !!(card.n.ready || {}).pr_url && !!(card.n.ready || {}).pr_current
+                    text: opened ? qsTr("Close") : qsTr("Dismiss"); size: 32
+                    onClicked: view.dismissStack(card.n.id)
+                    ToolTip.visible: hovered && opened
+                    ToolTip.delay: 600
+                    ToolTip.text: qsTr("Hide this card and stop following its PR. Once the PR is merged the card goes by itself.")
+                }
+                // Its worker was stopped at its time limit: carrying on
+                // comes first, then Accept.
+                QueueButton {
+                    qv: view
+                    visible: card.timedOut
+                    objectName: "queueNeedsResume:" + card.n.id
+                    text: qsTr("Resume"); primary: true; size: 32
+                    onClicked: view.resume(card.n.id)
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: view.resumeTip(card.n)
+                }
+                RecheckButton {
+                    item: card.n
+                    visible: card.recheckable && !card.timedOut
+                    objectName: "queueNeedsRecheck:" + card.n.id
+                    primary: true
+                }
+                QueueButton {
+                    qv: view
+                    visible: card.n.role === "review" && !card.unsent
+                    objectName: "queueNeedsAccept:" + card.n.id
+                    // Filled unless the reviewer said otherwise, or the work isn't checked.
+                    readonly property string v: card.n.verdict || ""
+                    text: qsTr("Accept"); size: 32
+                    primary: !card.timedOut && v !== "send_back" && v !== "needs_you" && !view.uncheckedWork(card.n); fill: v ? view.cDone : view.cNeeds
+                    onClicked: view.accept(card.n.id)
+                }
+                RecheckButton {  // after Resume and Accept
+                    item: card.n
+                    visible: card.recheckable && card.timedOut
+                    objectName: "queueNeedsRecheckAfter:" + card.n.id
+                }
+                QueueButton {
+                    qv: view
+                    visible: card.n.role === "review" && !card.unsent
+                    objectName: "queueNeedsSendBack:" + card.n.id
+                    text: qsTr("Send back"); size: 32
+                    primary: !card.timedOut && card.n.verdict === "send_back" && !view.needsRecheck(card.n); fill: view.cDanger
+                    onClicked: view.openReview(card.n.id, true)
+                }
+                QueueButton {
+                    qv: view
+                    visible: card.n.role === "review" && !card.unsent && !!card.n.worktree
+                    objectName: "queueNeedsDiff:" + card.n.id
+                    text: qsTr("Diff"); size: 32
+                    onClicked: view.openItemDiff(card.n)
+                }
+                QueueButton {
+                    qv: view
+                    visible: card.n.role === "blocked" && !card.unsent
+                    objectName: "queueNeedsAnswer:" + card.n.id
+                    maxWidth: parent.width
+                    text: card.leadReply ? qsTr("Review the lead's answer…") : qsTr("Answer…")
+                    primary: true; fill: view.cBlocked; size: 32
+                    onClicked: view.answerCard(card.n.id, card.draft, card.leadReply)
+                }
+                QueueButton {
+                    qv: view
+                    visible: card.n.role === "blocked" && !card.unsent && view.hasWorkers(card.n)
+                    objectName: "queueNeedsOpen:" + card.n.id
+                    text: qsTr("Open"); size: 32
+                    onClicked: view.openItem(card.n.id)
+                    ToolTip.visible: hovered
+                    ToolTip.delay: 600
+                    ToolTip.text: view.openTip
+                }
+                QueueButton {
+                    qv: view
+                    visible: card.n.role === "stale" && !card.unsent
+                    objectName: "queueNeedsRetry:" + card.n.id
+                    text: qsTr("Retry"); primary: true; fill: view.cBlocked; size: 32
+                    onClicked: view.act("queue_retry", card.n.id)
+                }
+            }
+            // Why its PR button did nothing, or isn't there.
+            Text {
+                objectName: "queueStackPrProblem:" + card.n.id
+                readonly property var r: card.n.ready || ({})
+                readonly property bool noGh: !card.n.next && view.status.gh === false && !r.pr_waits
+                                             && !(r.pr_url && r.pr_current)
+                width: parent.width
+                visible: card.n.role === "stack_ready" && text.length > 0
+                text: view.prProblem(card.n.id, card.n.next)
+                      || (noGh ? qsTr("Open PR needs the GitHub CLI (gh) on cortlandd's PATH") : "")
+                color: noGh && !view.prProblem(card.n.id, null) ? view.cBlocked : view.cDanger
+                wrapMode: Text.WordWrap
+                font.pixelSize: view.px(12)
+            }
+        }
+    }
+
+    // --- a folded repository's rows ----------------------------------------------------------------
+    readonly property var stepNames: [qsTr("Work"), qsTr("Checks"), qsTr("Review"), qsTr("Accept"), qsTr("PR")]
+    // The steps' columns: at the same place in every section, as each is as
+    // wide as the page. Beside the title, or under it where they don't fit.
+    readonly property real rowIndent: px(20)
+    readonly property bool stepsBeside: mainCol.width - 5 * px(76) - px(24) >= px(240)
+    readonly property real stepWidth: stepsBeside ? px(76) : Math.min(px(76), (mainCol.width - rowIndent) / 5)
+    readonly property real stepsX: stepsBeside ? Math.min(px(480), mainCol.width - 5 * stepWidth) : rowIndent
+    component StepNames: Row {
+        objectName: "queueStepNames"
+        x: view.stepsX
+        Repeater {
+            model: view.stepNames
+            Text {
+                required property string modelData
+                width: view.stepWidth
+                horizontalAlignment: Text.AlignHCenter
+                elide: Text.ElideRight
+                text: modelData
+                color: view.cSub
+                font.pixelSize: view.px(11)
+            }
+        }
+    }
+    // The five steps: those done, the one it's at (-1: none yet) with the
+    // item's own dot, and the rest hollow.
+    component Steps: Item {
+        id: steps
+        property int step: -1
+        property string role: "waiting"
+        property string kind: "ring"
+        width: 5 * view.stepWidth
+        height: 22
+        Repeater {
+            model: 5
+            delegate: Item {
+                id: stepCol
+                required property int index
+                x: index * view.stepWidth
+                width: view.stepWidth
+                height: steps.height
+                Rectangle {
+                    visible: stepCol.index < 4
+                    x: (parent.width + stepDot.width) / 2
+                    y: parent.height / 2 - 1
+                    width: parent.width - stepDot.width; height: 2
+                    color: stepCol.index < steps.step ? view.cDone : view.cBorder
+                }
+                Dot {
+                    id: stepDot
+                    objectName: "queueStepDot"
+                    anchors.centerIn: parent
+                    role: stepCol.index < steps.step ? "done" : stepCol.index === steps.step ? steps.role : "waiting"
+                    kind: stepCol.index < steps.step ? "filled" : stepCol.index === steps.step ? steps.kind : "ring"
+                    scaleBy: 0.7
+                }
+            }
+        }
+    }
+    // One of queue::foldedRows' rows. A click opens the drawer.
+    component FoldedRow: Item {
+        id: fr
+        property var r: ({})
+        readonly property var item: r.item || null
+        readonly property int step: r.step === undefined ? -1 : r.step
+        readonly property string title: r.stack || !item ? r.title || "" : view.titleOf(item)
+        readonly property string place: r.phase ? qsTr("%1 of %2").arg(r.phase).arg(r.total) : ""
+        readonly property real textWidth: Math.max(0, (view.stepsBeside ? view.stepsX - view.px(16) : width) - view.rowIndent)
+        objectName: "queueRow:" + (r.id || "")
+        width: parent ? parent.width : 0
+        height: (rowFixes.visible ? rowFixes.y + rowFixes.height : rowFixes.y) + view.px(4)
+        function open() {
+            if (r.accepted) view.openFor(r.id)
+            else view.rowTapped(item)
+        }
+        Accessible.role: Accessible.Button
+        Accessible.name: [title, place, r.status || "",
+                          step < 0 ? qsTr("not started") : qsTr("step: %1").arg(view.stepNames[step])].filter(x => x).join(", ")
+        Accessible.onPressAction: open()
+        Rectangle {
+            anchors.fill: parent
+            visible: rowHover.hovered || (!!fr.item && view.selected === fr.item.id)
+            color: Qt.rgba(1, 1, 1, 0.04)
+        }
+        Text {
+            id: rowTitle
+            objectName: "queueRowTitle:" + (fr.r.id || "")
+            x: view.rowIndent
+            y: view.px(4)
+            width: Math.min(implicitWidth, Math.max(0, fr.textWidth - (rowPlace.visible ? rowPlace.implicitWidth + view.px(10) : 0)))
+            text: fr.title
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            color: view.cText
+            font.pixelSize: view.px(13)
+            font.weight: Font.Medium
+            Accessible.ignored: true  // the row says it
+            HoverHandler { id: rowTitleHover }
+            ToolTip.visible: rowTitleHover.hovered && (truncated || !!fr.r.phase)
+            ToolTip.delay: 600
+            ToolTip.text: text + (fr.r.phase ? "\n" + (fr.item.label || fr.item.title || "") : "")
+        }
+        Text {
+            id: rowPlace
+            objectName: "queueRowPhase:" + (fr.r.id || "")
+            visible: text.length > 0
+            x: rowTitle.x + rowTitle.width + view.px(10)
+            anchors.baseline: rowTitle.baseline
+            text: fr.place
+            color: view.cSub
+            font.pixelSize: view.px(12)
+            Accessible.ignored: true
+        }
+        Text {
+            id: rowStatus
+            objectName: "queueRowStatus:" + (fr.r.id || "")
+            x: view.rowIndent
+            y: rowTitle.y + rowTitle.height + view.px(2)
+            width: Math.min(implicitWidth, fr.textWidth)
+            text: fr.r.status || ""
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            color: view.tone(fr.r.role)
+            font.pixelSize: view.px(12)
+            Accessible.ignored: true
+            HoverHandler { id: rowStatusHover }
+            ToolTip.visible: rowStatusHover.hovered && truncated
+            ToolTip.delay: 600
+            ToolTip.text: text
+        }
+        Steps {
+            id: rowSteps
+            objectName: "queueRowSteps:" + (fr.r.id || "")
+            x: view.stepsX
+            y: view.stepsBeside ? rowTitle.y + (rowTitle.height - height) / 2 : rowStatus.y + rowStatus.height + view.px(4)
+            step: fr.step
+            role: fr.r.role || "waiting"
+            kind: fr.r.dot || "ring"
+        }
+        HoverHandler { id: rowHover; cursorShape: Qt.PointingHandCursor }
+        Tap { onTapped: fr.open() }
+        FixBadge {
+            id: rowFixes
+            objectName: "queueRowFixes:" + (fr.r.id || "")
+            readonly property var station: view.stationOfFix(fr.r, sum.first)
+            x: view.rowIndent
+            y: (view.stepsBeside ? rowStatus : rowSteps).y + (view.stepsBeside ? rowStatus : rowSteps).height
+            maxWidth: fr.textWidth
+            fixes: view.trackFixes(fr.r)
+            opens: station ? station.id : ""
+        }
+    }
+
+    // What the tracks' marks mean.
+    component Legend: Flow {
+        width: parent ? parent.width : 0
+        topPadding: view.px(12)
+        spacing: view.px(22)
+        Repeater {
+            model: [
+                { label: qsTr("done"), role: "done", kind: "filled" },
+                { label: qsTr("review"), role: "review", kind: "ring", strong: true },
+                { label: qsTr("blocked"), role: "blocked", kind: "ring", strong: true },
+                { label: qsTr("running"), role: "running", kind: "filled" },
+                { label: qsTr("ready / waiting"), role: "waiting", kind: "ring" },
+                { label: qsTr("draft"), role: "draft", kind: "dashed" }
+            ]
+            delegate: Row {
+                required property var modelData
+                spacing: view.px(6)
+                Item {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: view.px(12); height: width
+                    Rectangle {
+                        visible: modelData.kind !== "dashed"
+                        anchors.centerIn: parent
+                        width: view.px(modelData.kind === "filled" ? 10 : 12); height: width; radius: width / 2
+                        color: modelData.kind === "filled" ? view.tone(modelData.role) : "transparent"
+                        border.width: modelData.kind === "ring" ? 2 : 0
+                        border.color: modelData.strong ? view.tone(modelData.role) : view.cMuted
+                    }
+                    Dot {
+                        visible: modelData.kind === "dashed"
+                        anchors.centerIn: parent
+                        role: "draft"; kind: "dashed"; scaleBy: 12 / 14
+                    }
+                }
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: modelData.label
+                    color: view.cSub
+                    font.pixelSize: view.px(12)
+                }
+            }
+        }
+        Row {
+            spacing: view.px(6)
+            Spur { anchors.verticalCenter: parent.verticalCenter }
+            Text { anchors.verticalCenter: parent.verticalCenter; text: qsTr("fix"); color: view.cSub; font.pixelSize: view.px(12) }
+        }
+    }
+
+    // --- the pieces the page shows among other repositories' ------------------------------------------
+    // Made with createObject by QueuePage, each of them this queue's: what's
+    // pressed on it acts here.
+    readonly property Component cardPiece: Component { NeedsCard {} }
+    readonly property Component proposalPiece: Component { QueueProposal { qv: view; diagram: proposalDiagram } }
+    readonly property Component pastPiece: Component { PastRun {} }
+    readonly property Component legendPiece: Component { Legend {} }
+
     // --- layout --------------------------------------------------------------------------------------
-    readonly property real drawerWidth: narrow ? width : Math.min(440, Math.max(380, width * 0.3))
+    readonly property real drawerWidth: narrow ? frame.width : Math.min(440, Math.max(380, frame.width * 0.3))
 
     Flickable {
         id: mainFlick
-        visible: !view.bare
+        interactive: !view.part
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         anchors.left: parent.left
-        width: view.narrow || !view.drawerOpen ? view.width : view.width - view.drawerWidth
+        width: view.part || view.narrow || !view.drawerOpen ? view.width : view.width - view.drawerWidth
         contentWidth: width
         contentHeight: mainCol.implicitHeight + mainCol.y * 2
         boundsBehavior: Flickable.StopAtBounds
@@ -1870,45 +2737,69 @@ Rectangle {
 
         Column {
             id: mainCol
-            x: view.narrow ? view.px(12) : view.px(40)
-            y: view.narrow ? view.px(12) : view.px(32)
+            x: view.part ? 0 : view.narrow ? view.px(12) : view.px(40)
+            y: view.part ? 0 : view.narrow ? view.px(12) : view.px(32)
             width: mainFlick.width - 2 * x
-            spacing: view.narrow ? view.px(20) : view.px(36)
+            spacing: view.part ? view.px(14) : view.narrow ? view.px(20) : view.px(36)
 
             // Header. Wide: the repository on the left; the runner, how many
             // run and + Add on the right (those only once there are items).
             // Narrow (the sidebar's title bar names the repository): one row,
             // the runner on the left and + Add on the right, once there are items.
+            // A section of the page has them whenever there's a queue, so there's
+            // always a + Add, and narrow, its name over them.
             Item {
                 id: header
-                visible: !view.narrow || (view.hasRoot && view.hasItems)
+                visible: view.part || !view.narrow || (view.hasRoot && view.hasItems)
                 width: parent.width
+                // Folded, its runner and + Add are away with its tracks.
+                readonly property bool acts: view.hasRoot && !view.folded && (view.hasItems || (view.part && !emptyState.visible))
+                // The steps' names over the rows: on this line where nothing
+                // comes between, else right above them.
+                readonly property bool namesSteps: view.foldedRows.length > 0 && view.stepsBeside && !notesCol.visible
+                readonly property real nameRoom: (namesSteps ? view.stepsX : width)
+                                                 - (foldedCount.visible ? foldedCount.implicitWidth + headLeft.spacing : 0)
                 readonly property bool stacked: !view.narrow && headRight.visible
                                                 && headLeft.width + headRight.width + view.px(16) > width
-                height: view.narrow ? narrowHead.height
+                height: view.narrow ? (view.part ? headLeft.height : 0)
+                                      + (narrowHead.visible ? narrowHead.y - (view.part ? headLeft.height : 0) + narrowHead.height : 0)
                         : stacked ? headLeft.height + view.px(10) + headRight.height
                         : Math.max(headLeft.height, headRight.visible ? headRight.height : 0)
                 Row {
                     id: headLeft
-                    visible: !view.narrow
-                    y: header.stacked ? 0 : (header.height - height) / 2
+                    visible: view.part || !view.narrow
+                    y: header.stacked || view.narrow ? 0 : (header.height - height) / 2
                     spacing: view.px(14)
                     Text {
                         id: headTitle
-                        text: qsTr("Queue")
+                        leftPadding: view.part ? view.rowIndent : 0  // the chevron's
+                        objectName: view.part ? "queueSectionName" : ""
+                        text: view.part ? view.repoLabel : qsTr("Queue")
+                        textFormat: Text.PlainText
+                        width: view.part ? Math.min(implicitWidth, Math.max(view.px(80), header.nameRoom)) : implicitWidth
+                        elide: Text.ElideMiddle
                         color: view.cText
-                        font.pixelSize: view.px(22)
+                        HoverHandler { id: headTitleHover; enabled: view.part }
+                        ToolTip.visible: headTitleHover.hovered
+                        ToolTip.delay: 600
+                        ToolTip.text: (qm.root || view.directory) + (qm.defaultBranch ? " · " + qm.defaultBranch : "")
+                        font.pixelSize: view.px(view.part ? 16 : 22)
                         font.weight: Font.DemiBold
                         font.letterSpacing: -0.2
                     }
-                    QueueScope {
-                        visible: !!view.host && view.host.hasScope
-                        panel: view.host
-                        anchors.verticalCenter: headTitle.verticalCenter
+                    // Folded, what runs there; open, that's by its runner.
+                    Text {
+                        id: foldedCount
+                        objectName: "queueFoldedCount"
+                        visible: view.folded && text.length > 0
+                        anchors.baseline: headTitle.baseline
+                        text: view.runningText(false)
+                        color: view.cSub
+                        font.pixelSize: view.px(12)
                     }
                     Text {
                         objectName: "queueRepoName"
-                        visible: qm.repoName.length > 0
+                        visible: !view.part && qm.repoName.length > 0
                         anchors.baseline: headTitle.baseline
                         text: qm.repoName + (qm.defaultBranch ? " · " + qm.defaultBranch : "")
                         color: view.cSub
@@ -1916,9 +2807,40 @@ Rectangle {
                         font.pixelSize: view.px(13)
                     }
                 }
+                // Its name and chevron: a click folds it, or opens it.
+                Item {
+                    id: foldHit
+                    objectName: "queueFold"
+                    visible: view.part
+                    y: headLeft.y
+                    width: headTitle.width
+                    height: headLeft.height
+                    Accessible.role: Accessible.Button
+                    Accessible.name: (view.folded ? qsTr("Open %1") : qsTr("Fold %1")).arg(view.repoLabel)
+                    Accessible.onPressAction: view.foldToggled()
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: view.px(14)
+                        horizontalAlignment: Text.AlignHCenter
+                        text: "›"
+                        rotation: view.folded ? 0 : 90
+                        Behavior on rotation { NumberAnimation { duration: 150; easing.type: Easing.OutQuad } }
+                        color: foldHover.hovered ? view.cText : view.cSub
+                        font.pixelSize: view.px(17)
+                        font.weight: Font.DemiBold
+                        Accessible.ignored: true
+                    }
+                    HoverHandler { id: foldHover; cursorShape: Qt.PointingHandCursor }
+                    Tap { onTapped: view.foldToggled() }
+                }
+                StepNames {
+                    visible: header.namesSteps
+                    y: headLeft.y + headTitle.baselineOffset - baselineOffsetOfNames
+                    readonly property real baselineOffsetOfNames: children.length > 0 ? children[0].baselineOffset || 0 : 0
+                }
                 Row {
                     id: headRight
-                    visible: !view.narrow && view.hasRoot && view.hasItems
+                    visible: !view.narrow && header.acts
                     x: header.width - width
                     y: header.stacked ? headLeft.height + view.px(10) : (header.height - height) / 2
                     spacing: view.px(10)
@@ -1935,7 +2857,8 @@ Rectangle {
                 }
                 Item {
                     id: narrowHead
-                    visible: view.narrow
+                    visible: view.narrow && header.acts
+                    y: view.part ? headLeft.height + view.px(8) : 0
                     width: parent.width
                     height: stacked ? narrowAdd.y + narrowAdd.height : narrowRunner.height
                     // The runner's label is the long one where it fits beside
@@ -1982,18 +2905,37 @@ Rectangle {
                 spacing: view.px(8)
                 readonly property bool showPaused: view.hasItems && !view.runnerOn
                     && ((view.counts.startable || 0) > 0 || (view.status.paused_why || "").length > 0)
-                readonly property bool showMoving: view.narrow && view.hasItems && view.runnerOn
+                readonly property bool showMoving: !view.folded && view.narrow && view.hasItems && view.runnerOn
                     && (view.counts.running || 0) > 0
                 // Items waiting their turn say so on their stations, and with
                 // every worker busy the running count and its max say it.
                 readonly property bool showWhy: view.hasItems && view.runnerOn && (view.status.why || "").length > 0
                     && !view.status.why.startsWith("Max workers reached")
                     && !/^q[a-z0-9]{4} waits for [^;]*(; q[a-z0-9]{4} waits for [^;]*)*$/.test(view.status.why)
-                readonly property bool showChecks: view.noChecks && view.hasItems
-                readonly property bool showNotice: view.notice.length > 0 && !view.drawerOpen && !view.reviewOpen && !view.empty
-                visible: qm.error.length > 0 || showPaused || showMoving || showWhy || showChecks
+                readonly property bool showChecks: !view.folded && view.noChecks && view.hasItems
+                readonly property bool showNotice: !view.part && view.notice.length > 0 && !view.drawerOpen && !view.reviewOpen && !view.empty
+                // Its first answer takes long: said, while the others show.
+                readonly property bool showReading: view.part && !qm.loaded && slowTimer.late
+                Timer {
+                    id: slowTimer
+                    property bool late: false
+                    interval: 1000
+                    running: view.part && qm.active && !qm.loaded
+                    onTriggered: late = true
+                }
+                visible: showReading || qm.error.length > 0 || showPaused || showMoving || showWhy || showChecks
                          || qm.errors.length > 0 || showNotice
                 Text {
+                    objectName: "queueReading"
+                    width: parent.width
+                    visible: parent.showReading
+                    text: qsTr("Still reading this queue\u2026")
+                    color: view.cSub
+                    wrapMode: Text.WordWrap
+                    font.pixelSize: view.px(13)
+                }
+                Text {
+                    objectName: "queueError"
                     width: parent.width
                     visible: qm.error.length > 0
                     text: qm.error
@@ -2058,14 +3000,14 @@ Rectangle {
             // workers, reviewers and how hands-off, then Add (QueueProposal).
             Column {
                 objectName: "queueProposalsSection"
-                visible: view.hasRoot && view.proposals.length > 0
+                visible: !view.part && view.hasRoot && view.proposals.length > 0
                 width: parent.width
                 spacing: view.px(14)
                 SectionTitle { text: view.proposals.length === 1 ? qsTr("Proposed plan") : qsTr("Proposed plans") }
                 // By count, not the list: each refresh brings a new list, and
                 // a new delegate would lose the choices made in the preview.
                 Repeater {
-                    model: view.proposals.length
+                    model: view.part ? 0 : view.proposals.length
                     delegate: QueueProposal {
                         required property int index
                         qv: view
@@ -2098,7 +3040,7 @@ Rectangle {
             // on the same line, held clear of it (and elided) in the sidebar.
             Column {
                 objectName: "queueNeedsSection"
-                visible: view.hasRoot && view.needs.length > 0
+                visible: !view.part && view.hasRoot && view.needs.length > 0
                 width: parent.width
                 spacing: view.px(14)
                 Item {
@@ -2119,17 +3061,7 @@ Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         horizontalAlignment: Text.AlignRight
                         elide: Text.ElideRight
-                        text: {
-                            const c = view.counts, parts = []
-                            if (c.stack_ready) parts.push(qsTr("%1 ready for a PR").arg(c.stack_ready))
-                            if (c.pr_open) parts.push(c.pr_open === 1 ? qsTr("1 PR open") : qsTr("%1 PRs open").arg(c.pr_open))
-                            if (c.stack_held) parts.push(c.stack_held === 1 ? qsTr("1 draft fix to decide")
-                                                                            : qsTr("%1 draft fixes to decide").arg(c.stack_held))
-                            if (c.review) parts.push(qsTr("%1 to review").arg(c.review))
-                            if (c.blocked) parts.push(qsTr("%1 blocked").arg(c.blocked))
-                            if (c.stale) parts.push(qsTr("%1 stale").arg(c.stale))
-                            return parts.join(" · ")
-                        }
+                        text: view.needsCountText(view.counts)
                         color: view.cSub
                         font.pixelSize: view.px(12)
                     }
@@ -2149,676 +3081,40 @@ Rectangle {
                     rowSpacing: gap
                     readonly property real cardWidth: (width - (columns - 1) * gap) / columns
                     Repeater {
-                        model: view.needs
-                        delegate: Rectangle {
-                            id: card
+                        model: view.part ? [] : view.needs
+                        delegate: NeedsCard {
                             required property var modelData
-                            readonly property var n: modelData
-                            readonly property bool agentAtWork: n.role === "stack_ready"
-                                && view.agentAtWork(view.agentLine((qm.fixes || {})[n.id], n.next), n.next)
-                            readonly property color t: agentAtWork ? view.cRunning : view.tone(n.role)
+                            n: modelData
                             width: needsGrid.cardWidth
-                            height: cardCol.implicitHeight + 2 * cardCol.y
-                            radius: view.px(14)
-                            color: view.cCard
-                            border.width: 1
-                            border.color: view.selected === n.id ? t : view.cLine
-                            // Cortland's unsent message on an item that is also under
-                            // agent review or with the lead: its role is review or
-                            // blocked, but it's the Unsent card, so the drawer and no
-                            // review/blocked/stale actions.
-                            readonly property bool unsent: n.kind === "Unsent"
-                            // Stopped at its time limit, and Resume can carry it on.
-                            readonly property bool timedOut: n.role === "review" && !unsent && !!n.timed_out && view.canResume(n)
-                            readonly property var draft: (n.role === "blocked" && !unsent && qm.drafts && qm.drafts[n.id]) || null
-                            // The lead's advice, when it proposes a reply and no
-                            // draft has text: what the card shows is what Answer
-                            // puts in the box.
-                            readonly property var leadReply: {
-                                const a = (n.role === "blocked" && !unsent && qm.advice && qm.advice[n.id]) || null
-                                const drafted = view.draftReply(draft)
-                                return a && a.reply && !(drafted && drafted.text) ? a : null
-                            }
-                            readonly property bool recheckable: n.role === "review" && !unsent && view.needsRecheck(n)
-                            function open() { view.openCard(n) }
-                            objectName: "queueNeedsCard:" + n.id
-                            // Its PR is open with everything accepted: the PR, one line
-                            // on how it does, and what to do. The rest is the drawer's.
-                            readonly property bool prOpen: !!n.next && n.next.status === "published"
-                            // Anywhere on a review or ready/held card (buttons keep their own taps).
-                            readonly property bool cardClickable: (card.n.role === "review" && !card.unsent)
-                                                                  || card.n.role === "stack_ready" || card.n.role === "stack_held"
-                            HoverHandler { enabled: card.cardClickable; cursorShape: Qt.PointingHandCursor }
-                            Tap { enabled: card.cardClickable; onTapped: card.open() }
-                            Column {
-                                id: cardCol
-                                x: view.px(view.narrow ? 14 : 18)
-                                y: view.px(view.narrow ? 12 : 16)
-                                width: parent.width - 2 * x
-                                spacing: view.px(10)
-                                Row {
-                                    spacing: view.px(8)
-                                    width: parent.width
-                                    Rectangle {
-                                        y: (cardWhere.height / Math.max(1, cardWhere.lineCount) - height) / 2
-                                        width: view.px(7); height: width; radius: width / 2
-                                        color: card.t
-                                    }
-                                    Text {
-                                        id: cardWhere
-                                        objectName: "queueNeedsWhere:" + card.n.id
-                                        width: parent.width - view.px(15)
-                                        elide: Text.ElideRight
-                                        // A held stack's says what waits for you, last: whole.
-                                        wrapMode: card.n.role === "stack_held" ? Text.Wrap : Text.NoWrap
-                                        maximumLineCount: card.n.role === "stack_held" ? 2 : 1
-                                        textFormat: Text.StyledText
-                                        text: card.n.kind + "<font color='" + view.cSub + "'> · "
-                                              + String(card.n.where).replace(/&/g, "&amp;").replace(/</g, "&lt;") + "</font>"
-                                        color: card.t
-                                        font.pixelSize: view.px(12)
-                                        font.weight: Font.Medium
-                                    }
-                                }
-                                Item {
-                                    width: parent.width
-                                    height: cardTitle.implicitHeight
-                                    Text {
-                                        id: cardTitle
-                                        width: parent.width
-                                        text: view.titleOf(card.n)
-                                        textFormat: Text.PlainText
-                                        color: view.cText
-                                        wrapMode: Text.Wrap
-                                        lineHeight: 1.1
-                                        font.pixelSize: view.px(view.narrow ? 14 : 15)
-                                        font.weight: Font.DemiBold
-                                    }
-                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                    Tap { onTapped: card.open() }
-                                }
-                                Text {
-                                    objectName: "queueNeedsMeta:" + card.n.id
-                                    width: parent.width
-                                    visible: text.length > 0
-                                    // Less the headline it ends with: QueueNext has that
-                                    // below, in its colour.
-                                    readonly property string told: card.n.next ? " · " + card.n.next.headline : ""
-                                    readonly property string meta: card.n.meta || ""
-                                    text: told && meta.endsWith(told) ? meta.slice(0, -told.length) : meta
-                                    color: view.cSub
-                                    wrapMode: Text.Wrap
-                                    maximumLineCount: 3
-                                    elide: Text.ElideRight
-                                    lineHeight: 1.15
-                                    font.pixelSize: view.px(12)
-                                }
-                                // The answer the lead proposes to its question.
-                                QueueVerdict {
-                                    objectName: "queueNeedsLeadReply:" + card.n.id
-                                    width: parent.width
-                                    qv: view
-                                    compact: true
-                                    headline: card.leadReply ? qsTr("The lead proposes an answer") : ""
-                                    tone: view.cBlocked
-                                    glyph: "→"
-                                    signoff: card.leadReply ? card.leadReply.reply : ""
-                                }
-                                // An agent's draft of your answer to its question.
-                                Loader {
-                                    width: parent.width
-                                    visible: active
-                                    active: !!card.draft
-                                    sourceComponent: DraftNote { itemId: card.n.id; draft: card.draft }
-                                }
-                                // Checks not cleared (failing, or a pass on an earlier
-                                // commit): why, and the one next step, as the drawer
-                                // and cortland-ctl queue why say them.
-                                Text {
-                                    objectName: "queueNeedsChecksWhy:" + card.n.id
-                                    width: parent.width
-                                    visible: text.length > 0
-                                    text: view.checksWhy(card.n.checks_explain)
-                                    color: view.cText
-                                    wrapMode: Text.WordWrap
-                                    maximumLineCount: 4
-                                    elide: Text.ElideRight
-                                    lineHeight: 1.15
-                                    font.pixelSize: view.px(12)
-                                }
-                                // What else needs a look before it's accepted.
-                                QueueExceptions {
-                                    objectName: "queueNeedsExceptions:" + card.n.id
-                                    width: parent.width
-                                    qv: view
-                                    exceptions: card.n.role === "review" && !card.unsent
-                                                ? (card.n.exceptions || []).filter(e => !String(card.n.signoff || "").includes(e)) : []
-                                }
-                                // The reviewer's verdict, in its colour, with
-                                // its feedback or why it's yours.
-                                QueueVerdict {
-                                    objectName: "queueNeedsVerdict:" + card.n.id
-                                    width: parent.width
-                                    qv: view
-                                    compact: true
-                                    verdict: card.n.verdict || ""
-                                    signoff: card.n.signoff || ""
-                                }
-                                // What its lead said of that verdict, or why the
-                                // lead didn't decide it.
-                                QueueVerdict {
-                                    objectName: "queueNeedsLeadNote:" + card.n.id
-                                    width: parent.width
-                                    qv: view
-                                    compact: true
-                                    headline: card.n.role === "review" && card.n.lead_note ? qsTr("From its lead") : ""
-                                    tone: view.cBlocked
-                                    glyph: "→"
-                                    signoff: card.n.lead_note || ""
-                                }
-                                // Stack ready: the branch for one PR, each phase
-                                // with its exceptions, and the fix items with their state.
-                                Column {
-                                    objectName: "queueStackReady:" + card.n.id
-                                    visible: card.n.role === "stack_ready"
-                                    readonly property var r: card.n.ready || ({})
-                                    width: parent.width
-                                    spacing: view.px(6)
-                                    Text {
-                                        objectName: "queueStackBranch:" + card.n.id
-                                        width: parent.width
-                                        visible: !card.prOpen  // its PR's line has it
-                                        text: parent.r.branch || ""
-                                        color: view.cText
-                                        font.family: view.mono
-                                        font.pixelSize: view.px(12)
-                                        elide: Text.ElideMiddle
-                                    }
-                                    Text {
-                                        objectName: "queueStackBase:" + card.n.id
-                                        width: parent.width
-                                        wrapMode: Text.WordWrap
-                                        readonly property string onto: parent.r.pr_base || parent.r.base || qm.defaultBranch
-                                        // "Not on a PR yet · onto …" below says it.
-                                        readonly property bool told: !!card.n.next && card.n.next.status === "not_published"
-                                                                     && card.n.next.onto === onto
-                                        visible: text.length > 0 && !card.prOpen
-                                        text: [told ? "" : qsTr("onto %1").arg(onto), parent.r.behind_text || "",
-                                               parent.r.diff || ""].filter(x => x).join(" · ")
-                                        color: view.cSub
-                                        font.pixelSize: view.px(12)
-                                    }
-                                    // Where Open PR can't aim yet (the base isn't on
-                                    // origin: what it waits for), or why it goes onto
-                                    // the default branch (the base merged there).
-                                    Text {
-                                        objectName: "queueStackPrBase:" + card.n.id
-                                        width: parent.width
-                                        visible: text.length > 0 && !card.prOpen
-                                        text: parent.r.pr_waits || parent.r.pr_note || ""
-                                        color: parent.r.pr_waits || parent.r.pr_rebase ? view.cBlocked : view.cSub
-                                        wrapMode: Text.WordWrap
-                                        maximumLineCount: view.narrow ? 2 : 100
-                                        elide: Text.ElideRight
-                                        font.pixelSize: view.px(12)
-                                        HoverHandler { id: prBaseHover }
-                                        ToolTip.visible: prBaseHover.hovered && truncated
-                                        ToolTip.delay: 600
-                                        ToolTip.text: text
-                                    }
-                                    // Open PR used already: its PR, a tap opens it.
-                                    Item {  // a Tap right on a Text in a Flickable never fires
-                                        width: parent.width
-                                        height: prOpened.implicitHeight
-                                        visible: prOpened.text.length > 0 && !card.n.next
-                                        Text {
-                                            id: prOpened
-                                            objectName: "queueStackPrOpened:" + card.n.id
-                                            width: parent.width
-                                            text: view.prOpenedText(card.n.ready)
-                                            color: (card.n.ready || {}).pr_current ? view.cDone : view.cBlocked
-                                            wrapMode: Text.WordWrap
-                                            font.pixelSize: view.px(12)
-                                            font.weight: Font.Medium
-                                        }
-                                        HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                        Tap { onTapped: Qt.openUrlExternally(card.n.ready.pr_url) }
-                                    }
-                                    // Where its accepted work stands, from the integration
-                                    // view: the PR (a tap opens it), the headline, why,
-                                    // what remains, and why no update is offered.
-                                    QueueNext {
-                                        objectName: "queueStackNext:" + card.n.id
-                                        width: parent.width
-                                        visible: !!card.n.next
-                                        qv: view
-                                        unit: card.n.id
-                                        next: card.n.next || null
-                                        card: true
-                                        atTarget: !!card.n.at_target
-                                        brief: view.narrow
-                                    }
-                                    // What every phase needs a look for, once.
-                                    QueueExceptions {
-                                        objectName: "queueStackExceptions:" + card.n.id
-                                        width: parent.width
-                                        qv: view
-                                        exceptions: card.n.role === "stack_ready" ? (card.n.ready.exceptions || []) : []
-                                    }
-                                    // Each phase in a line, its exceptions under it (a tap
-                                    // opens its drawer), and the fixes. In the sidebar the
-                                    // line above counts them, and only exceptions show.
-                                    Repeater {
-                                        model: card.n.role === "stack_ready" ? (card.n.ready.phases || []) : []
-                                        delegate: Column {
-                                            id: phase
-                                            required property var modelData
-                                            required property int index
-                                            readonly property bool named: !view.narrow && !card.prOpen
-                                            width: parent.width
-                                            spacing: 2
-                                            Text {
-                                                objectName: "queueStackPhase:" + phase.modelData.id
-                                                width: parent.width
-                                                visible: phase.named
-                                                text: view.phaseLine(phase.modelData)
-                                                color: view.cText
-                                                elide: Text.ElideRight
-                                                font.pixelSize: view.px(12)
-                                                font.weight: Font.Medium
-                                            }
-                                            QueueExceptions {
-                                                objectName: "queueStackPhaseExceptions:" + phase.modelData.id
-                                                width: parent.width
-                                                qv: view
-                                                prefix: phase.named || card.n.loose ? "" : qsTr("Phase %1: ").arg(phase.index + 1)
-                                                exceptions: phase.modelData.exceptions || []
-                                                links: true
-                                                onTapped: view.select(phase.modelData.id)
-                                            }
-                                        }
-                                    }
-                                    Repeater {
-                                        model: card.n.role === "stack_ready" ? (card.n.ready.fixes || []).filter(f => !(view.narrow || card.prOpen) || f.open) : []
-                                        delegate: Text {
-                                            required property var modelData
-                                            objectName: "queueStackFix:" + modelData.id
-                                            width: parent.width
-                                            text: view.fixLine(modelData)
-                                            // An open fix: the stack isn't really finished.
-                                            color: modelData.open ? view.cBlocked : view.cSub
-                                            wrapMode: Text.WordWrap
-                                            font.pixelSize: view.px(12)
-                                        }
-                                    }
-                                    // A fix accepted with uncommitted changes, left in its
-                                    // worktree: that work isn't on the branch. A tap
-                                    // opens its drawer.
-                                    Repeater {
-                                        model: card.n.role === "stack_ready" ? (card.n.ready.uncommitted || []).filter(u => !told || !phases.some(p => p.id === u.id)) : []
-                                        readonly property var phases: (card.n.ready || {}).phases || []
-                                        // The phases' are among their exceptions (not from an older cortlandd).
-                                        readonly property bool told: !!(card.n.ready || {}).exceptions || phases.some(p => !!p.exceptions)
-                                        delegate: Item {
-                                            id: leftLine
-                                            required property var modelData
-                                            width: parent.width
-                                            height: leftText.implicitHeight
-                                            Text {
-                                                id: leftText
-                                                objectName: "queueStackUncommitted:" + leftLine.modelData.id
-                                                width: parent.width
-                                                text: qsTr("%1: uncommitted changes").arg(leftLine.modelData.label)
-                                                color: view.cBlocked
-                                                wrapMode: Text.WordWrap
-                                                font.pixelSize: view.px(12)
-                                            }
-                                            HoverHandler { id: leftHover; cursorShape: Qt.PointingHandCursor }
-                                            Tap { onTapped: view.select(leftLine.modelData.id) }
-                                            ToolTip.visible: leftHover.hovered
-                                            ToolTip.delay: 600
-                                            ToolTip.text: qsTr("Left in its worktree when it was accepted, so not on this branch")
-                                        }
-                                    }
-                                }
-                                // Stack not ready (or a loose item, Not ready for PR):
-                                // all accepted, but held by draft fixes nobody marked
-                                // ready. Its phases, PR and evidence show; each draft
-                                // has its id, why it holds it, and Mark ready or Drop
-                                // (a second click drops it).
-                                // Nothing here publishes.
-                                Column {
-                                    id: heldCol
-                                    objectName: "queueStackHeld:" + card.n.id
-                                    visible: card.n.role === "stack_held"
-                                    readonly property var h: card.n.held || ({})
-                                    property string confirmDrop: ""
-                                    Timer { id: heldDropLapse; interval: 4000; onTriggered: heldCol.confirmDrop = "" }
-                                    width: parent.width
-                                    spacing: view.px(6)
-                                    Text {
-                                        objectName: "queueStackHeldWhy:" + card.n.id
-                                        width: parent.width
-                                        text: qsTr("Accept or drop each fix first")
-                                        color: view.cText
-                                        wrapMode: Text.Wrap
-                                        font.pixelSize: view.px(12)
-                                        HoverHandler { id: heldWhyHover }
-                                        ToolTip.visible: heldWhyHover.hovered
-                                        ToolTip.delay: 600
-                                        ToolTip.text: qsTr("Open PR and Update PR wait until every fix is accepted or dropped. An open PR stays as it is until then.")
-                                    }
-                                    Item {  // a Tap right on a Text in a Flickable never fires
-                                        width: parent.width
-                                        height: heldPr.implicitHeight
-                                        visible: !!heldCol.h.pr_url
-                                        Text {
-                                            id: heldPr
-                                            objectName: "queueStackHeldPr:" + card.n.id
-                                            width: parent.width
-                                            text: (card.n.pr_state === "MERGED" ? qsTr("%1 was merged")
-                                                   : card.n.pr_state === "CLOSED" ? qsTr("%1 was closed")
-                                                   : qsTr("%1 is open"))
-                                                  .arg(heldCol.h.pr_number ? qsTr("PR #%1").arg(heldCol.h.pr_number) : qsTr("Its PR"))
-                                            color: view.cSub
-                                            wrapMode: Text.Wrap
-                                            font.pixelSize: view.px(12)
-                                            font.weight: Font.Medium
-                                        }
-                                        HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                        Tap { onTapped: Qt.openUrlExternally(heldCol.h.pr_url) }
-                                    }
-                                    Repeater {
-                                        model: card.n.role === "stack_held" && !view.narrow ? (heldCol.h.phases || []) : []
-                                        delegate: Text {
-                                            required property var modelData
-                                            objectName: "queueStackHeldPhase:" + modelData.id
-                                            width: parent.width
-                                            text: view.phaseLine(modelData)
-                                            color: view.cSub
-                                            elide: Text.ElideRight
-                                            font.pixelSize: view.px(12)
-                                        }
-                                    }
-                                    Repeater {
-                                        model: card.n.role === "stack_held" ? (card.n.drafts || []) : []
-                                        delegate: Column {
-                                            id: draftRow
-                                            required property var modelData
-                                            objectName: "queueStackHeldDraft:" + modelData.id
-                                            width: parent.width
-                                            spacing: view.px(4)
-                                            topPadding: view.px(4)
-                                            Item {  // a Tap right on a Text in a Flickable never fires
-                                                width: parent.width
-                                                height: heldTitle.implicitHeight
-                                                Text {
-                                                    id: heldTitle
-                                                    objectName: "queueStackHeldTitle:" + draftRow.modelData.id
-                                                    width: parent.width
-                                                    // Its id, then what it fixes ("Fix: …" once).
-                                                    text: draftRow.modelData.id + " · " + view.fixHeading(draftRow.modelData)
-                                                    textFormat: Text.PlainText
-                                                    color: view.cNeeds
-                                                    wrapMode: Text.Wrap
-                                                    font.pixelSize: view.px(12)
-                                                    font.weight: Font.Medium
-                                                }
-                                                HoverHandler { id: heldHover; cursorShape: Qt.PointingHandCursor }
-                                                Tap { onTapped: view.select(draftRow.modelData.id) }
-                                                ToolTip.visible: heldHover.hovered && view.narrow
-                                                ToolTip.delay: 600
-                                                ToolTip.text: draftRow.modelData.reason || ""
-                                            }
-                                            Text {
-                                                objectName: "queueStackHeldReason:" + draftRow.modelData.id
-                                                width: parent.width
-                                                visible: !view.narrow && text.length > 0  // there, on hover
-                                                text: draftRow.modelData.reason || ""
-                                                color: view.cSub
-                                                wrapMode: Text.Wrap
-                                                font.pixelSize: view.px(12)
-                                            }
-                                            Text {  // when it would run
-                                                objectName: "queueStackHeldTiming:" + draftRow.modelData.id
-                                                width: parent.width
-                                                visible: text.length > 0
-                                                text: draftRow.modelData.timing || ""
-                                                textFormat: Text.PlainText
-                                                color: view.cText
-                                                wrapMode: Text.Wrap
-                                                font.pixelSize: view.px(12)
-                                            }
-                                            Flow {
-                                                width: parent.width
-                                                spacing: view.px(8)
-                                                QueueButton {
-                                                    objectName: "queueStackHeldReady:" + draftRow.modelData.id
-                                                    qv: view
-                                                    maxWidth: parent.width
-                                                    pending: view.readyBusy({ id: draftRow.modelData.id, stack: card.n.id, state: "draft" })
-                                                    reserveText: qsTr("Mark ready")
-                                                    text: pending ? qsTr("Marking\u2026") : reserveText; primary: true; size: 32
-                                                    onClicked: view.markReady(draftRow.modelData.id)
-                                                }
-                                                QueueButton {
-                                                    objectName: "queueStackHeldDrop:" + draftRow.modelData.id
-                                                    qv: view
-                                                    maxWidth: parent.width
-                                                    readonly property bool confirming: heldCol.confirmDrop === draftRow.modelData.id
-                                                    text: confirming ? qsTr("Click again to drop") : qsTr("Drop")
-                                                    primary: confirming; fill: view.cDanger; size: 32
-                                                    onClicked: {
-                                                        if (!confirming) {
-                                                            heldCol.confirmDrop = draftRow.modelData.id
-                                                            heldDropLapse.restart()
-                                                            return
-                                                        }
-                                                        heldCol.confirmDrop = ""
-                                                        view.act("queue_drop", draftRow.modelData.id)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                Flow {
-                                    width: parent.width
-                                    spacing: view.px(8)
-                                    topPadding: 2
-                                    QueueButton {
-                                        objectName: "queueStackCopy:" + card.n.id
-                                        qv: view
-                                        maxWidth: parent.width
-                                        visible: card.n.role === "stack_ready"
-                                        text: qsTr("Copy branch"); size: 32
-                                        onClicked: view.copyBranch(card.n.ready.branch)
-                                    }
-                                    QueueButton {
-                                        objectName: "queueStackDiff:" + card.n.id
-                                        qv: view
-                                        visible: card.n.role === "stack_ready"
-                                        text: qsTr("Open diff"); size: 32
-                                        onClicked: view.openStackDiff(card.n.id)
-                                    }
-                                    QueueButton {
-                                        objectName: "queueStackPr:" + card.n.id
-                                        qv: view
-                                        maxWidth: parent.width
-                                        // Pushes the branch, creates its PR (or finds the
-                                        // open one), and opens it.
-                                        // Once it has, View PR just opens it; after a
-                                        // fix moved the branch, Push to PR updates it.
-                                        // Not while its base waits for a PR of its own.
-                                        // With the integration view (card.n.next), its one
-                                        // next step instead: Open PR, Push to PR, Preview
-                                        // update, Refresh or View PR; none where nothing
-                                        // should be pushed (wait, resolve, a merged PR).
-                                        readonly property var nx: card.n.next || null
-                                        visible: card.n.role === "stack_ready" &&
-                                                 (nx ? !!nx.label && !(view.confirmPush && view.confirmPush.stack === card.n.id)
-                                                     : (opened || (!!view.status.gh && !r.pr_waits)))
-                                        readonly property var r: card.n.ready || ({})
-                                        readonly property bool opened: nx ? view.prOpen(nx) : (!!r.pr_url && !!r.pr_current)
-                                        readonly property bool unsure: view.prPhase(card.n.id) === "unsure"
-                                        enabled: !view.prBusy(card.n.id) && (unsure || !nx || !!nx.enabled)
-                                        text: view.prLabel(card.n.id, nx ? nx.label
-                                              : opened ? qsTr("View PR")
-                                              : r.pr_url ? qsTr("Update PR") : qsTr("Open PR"), nx ? nx.action : "")
-                                        primary: !card.agentAtWork; size: 32
-                                        onClicked: nx || unsure ? view.runNext(card.n.id, nx)
-                                                      : opened ? Qt.openUrlExternally(r.pr_url) : view.openStackPr(card.n.id, {}, !!r.pr_url)
-                                    }
-                                    // Beside Fix with an agent, for a check that failed.
-                                    QueueButton {
-                                        objectName: "queueStackAlso:" + card.n.id
-                                        qv: view
-                                        maxWidth: parent.width
-                                        readonly property var also: (card.n.next || {}).also || null
-                                        visible: card.n.role === "stack_ready" && !!also
-                                        enabled: !view.prBusy(card.n.id) && !!also && !!also.enabled
-                                        text: !also ? "" : view.prPhase(card.n.id) === "rerunning"
-                                              ? view.prLabel(card.n.id, also.label, also.action) : also.label
-                                        size: 32
-                                        onClicked: view.runNext(card.n.id, also)
-                                    }
-                                    // Whatever comes first, for a PR behind its base.
-                                    QueueButton {
-                                        objectName: "queueStackUpdate:" + card.n.id
-                                        qv: view
-                                        maxWidth: parent.width
-                                        readonly property var update: (card.n.next || {}).update || null
-                                        visible: card.n.role === "stack_ready" && !!update
-                                        enabled: !view.prBusy(card.n.id) && !!update && !!update.enabled
-                                        text: !update ? "" : view.prPhase(card.n.id) === "branching"
-                                              ? view.prLabel(card.n.id, update.label, update.action) : update.label
-                                        size: 32
-                                        onClicked: view.runNext(card.n.id, update)
-                                    }
-                                    // After a preview: what's on origin, and the push
-                                    // that goes only if it's still there.
-                                    QueueButton {
-                                        objectName: "queueStackPushAnyway:" + card.n.id
-                                        qv: view
-                                        visible: card.n.role === "stack_ready" && !!view.confirmPush && view.confirmPush.stack === card.n.id
-                                        enabled: !view.prBusy(card.n.id)
-                                        text: view.prLabel(card.n.id, qsTr("Update PR")); primary: true; size: 32
-                                        onClicked: view.openStackPr(card.n.id, view.confirmPush.expect, true)
-                                    }
-                                    QueueButton {
-                                        objectName: "queueStackPushCancel:" + card.n.id
-                                        qv: view
-                                        visible: card.n.role === "stack_ready" && !!view.confirmPush && view.confirmPush.stack === card.n.id
-                                        enabled: !view.prBusy(card.n.id)
-                                        text: qsTr("Cancel"); size: 32
-                                        onClicked: view.confirmPush = null
-                                    }
-                                    QueueButton {
-                                        objectName: "queueStackDismiss:" + card.n.id
-                                        qv: view
-                                        visible: card.n.role === "stack_ready"
-                                        // With its PR open the card stays until that's merged,
-                                        // unless you close it.
-                                        readonly property bool opened: card.n.next ? view.prOpen(card.n.next)
-                                            : !!(card.n.ready || {}).pr_url && !!(card.n.ready || {}).pr_current
-                                        text: opened ? qsTr("Close") : qsTr("Dismiss"); size: 32
-                                        onClicked: view.dismissStack(card.n.id)
-                                        ToolTip.visible: hovered && opened
-                                        ToolTip.delay: 600
-                                        ToolTip.text: qsTr("Hide this card and stop following its PR. Once the PR is merged the card goes by itself.")
-                                    }
-                                    // Its worker was stopped at its time limit: carrying on
-                                    // comes first, then Accept.
-                                    QueueButton {
-                                        qv: view
-                                        visible: card.timedOut
-                                        objectName: "queueNeedsResume:" + card.n.id
-                                        text: qsTr("Resume"); primary: true; size: 32
-                                        onClicked: view.resume(card.n.id)
-                                        ToolTip.visible: hovered
-                                        ToolTip.delay: 600
-                                        ToolTip.text: view.resumeTip(card.n)
-                                    }
-                                    RecheckButton {
-                                        item: card.n
-                                        visible: card.recheckable && !card.timedOut
-                                        objectName: "queueNeedsRecheck:" + card.n.id
-                                        primary: true
-                                    }
-                                    QueueButton {
-                                        qv: view
-                                        visible: card.n.role === "review" && !card.unsent
-                                        objectName: "queueNeedsAccept:" + card.n.id
-                                        // Filled unless the reviewer said otherwise, or the work isn't checked.
-                                        readonly property string v: card.n.verdict || ""
-                                        text: qsTr("Accept"); size: 32
-                                        primary: !card.timedOut && v !== "send_back" && v !== "needs_you" && !view.uncheckedWork(card.n); fill: v ? view.cDone : view.cNeeds
-                                        onClicked: view.accept(card.n.id)
-                                    }
-                                    RecheckButton {  // after Resume and Accept
-                                        item: card.n
-                                        visible: card.recheckable && card.timedOut
-                                        objectName: "queueNeedsRecheckAfter:" + card.n.id
-                                    }
-                                    QueueButton {
-                                        qv: view
-                                        visible: card.n.role === "review" && !card.unsent
-                                        objectName: "queueNeedsSendBack:" + card.n.id
-                                        text: qsTr("Send back"); size: 32
-                                        primary: !card.timedOut && card.n.verdict === "send_back" && !view.needsRecheck(card.n); fill: view.cDanger
-                                        onClicked: view.openReview(card.n.id, true)
-                                    }
-                                    QueueButton {
-                                        qv: view
-                                        visible: card.n.role === "review" && !card.unsent && !!card.n.worktree
-                                        objectName: "queueNeedsDiff:" + card.n.id
-                                        text: qsTr("Diff"); size: 32
-                                        onClicked: view.openItemDiff(card.n)
-                                    }
-                                    QueueButton {
-                                        qv: view
-                                        visible: card.n.role === "blocked" && !card.unsent
-                                        objectName: "queueNeedsAnswer:" + card.n.id
-                                        maxWidth: parent.width
-                                        text: card.leadReply ? qsTr("Review the lead's answer…") : qsTr("Answer…")
-                                        primary: true; fill: view.cBlocked; size: 32
-                                        onClicked: view.answerCard(card.n.id, card.draft, card.leadReply)
-                                    }
-                                    QueueButton {
-                                        qv: view
-                                        visible: card.n.role === "blocked" && !card.unsent && view.hasWorkers(card.n)
-                                        objectName: "queueNeedsOpen:" + card.n.id
-                                        text: qsTr("Open"); size: 32
-                                        onClicked: view.openItem(card.n.id)
-                                        ToolTip.visible: hovered
-                                        ToolTip.delay: 600
-                                        ToolTip.text: view.openTip
-                                    }
-                                    QueueButton {
-                                        qv: view
-                                        visible: card.n.role === "stale" && !card.unsent
-                                        objectName: "queueNeedsRetry:" + card.n.id
-                                        text: qsTr("Retry"); primary: true; fill: view.cBlocked; size: 32
-                                        onClicked: view.act("queue_retry", card.n.id)
-                                    }
-                                }
-                                // Why its PR button did nothing, or isn't there.
-                                Text {
-                                    objectName: "queueStackPrProblem:" + card.n.id
-                                    readonly property var r: card.n.ready || ({})
-                                    readonly property bool noGh: !card.n.next && view.status.gh === false && !r.pr_waits
-                                                                 && !(r.pr_url && r.pr_current)
-                                    width: parent.width
-                                    visible: card.n.role === "stack_ready" && text.length > 0
-                                    text: view.prProblem(card.n.id, card.n.next)
-                                          || (noGh ? qsTr("Open PR needs the GitHub CLI (gh) on cortlandd's PATH") : "")
-                                    color: noGh && !view.prProblem(card.n.id, null) ? view.cBlocked : view.cDanger
-                                    wrapMode: Text.WordWrap
-                                    font.pixelSize: view.px(12)
-                                }
-                            }
                         }
                     }
+                }
+            }
+
+            // --- Folded: a row for each piece of work ------------------------------------------------------
+            Column {
+                objectName: "queueFoldedRows"
+                visible: view.hasRoot && (view.foldedRows.length > 0 || view.foldedDrafts > 0)
+                width: parent.width
+                spacing: view.px(2)
+                StepNames { visible: view.foldedRows.length > 0 && !header.namesSteps }
+                // By count, not the list: a refresh keeps each row, so what
+                // pulses goes on pulsing.
+                Repeater {
+                    model: view.foldedRows.length
+                    delegate: FoldedRow {
+                        required property int index
+                        r: view.foldedRows[index] || ({})
+                    }
+                }
+                Text {
+                    objectName: "queueFoldedDrafts"
+                    visible: view.foldedDrafts > 0
+                    x: view.rowIndent
+                    topPadding: view.px(4)
+                    text: view.foldedDrafts === 1 ? qsTr("1 draft") : qsTr("%1 drafts").arg(view.foldedDrafts)
+                    color: view.cSub
+                    font.pixelSize: view.px(12)
                 }
             }
 
@@ -2826,10 +3122,11 @@ Rectangle {
             Column {
                 id: tracksSection
                 objectName: "queueTracksSection"
-                visible: view.hasRoot && (view.tracks.length > 0 || view.loose.length > 0)
+                visible: view.hasRoot && !view.folded && (view.tracks.length > 0 || view.loose.length > 0)
                 width: parent.width
                 spacing: view.px(6)
                 SectionTitle {
+                    visible: !view.part
                     text: qsTr("Tracks")
                     tip: view.termTip("track") + "\n" + view.termTip("stack")
                     bottomPadding: view.px(view.narrow ? 4 : 10)
@@ -2844,7 +3141,7 @@ Rectangle {
                     property int dropIndex: -1
                     Repeater {
                         id: trackRepeater
-                        model: view.narrow ? [] : view.tracks
+                        model: view.narrow || view.folded ? [] : view.tracks
                         delegate: Item {
                             id: track
                             required property var modelData
@@ -3007,7 +3304,7 @@ Rectangle {
                                 property int dropIndex: -1
                                 Repeater {
                                     id: looseRepeater
-                                    model: view.narrow ? [] : view.loose
+                                    model: view.narrow || view.folded ? [] : view.loose
                                     delegate: StationColumn {
                                         id: looseStation
                                         required property var modelData
@@ -3076,7 +3373,7 @@ Rectangle {
                     // Stacks then loose items, each a row: {kind, key, data}.
                     readonly property var rows: {
                         const out = []
-                        if (!view.narrow) return out
+                        if (!view.narrow || view.folded) return out
                         for (const t of view.tracks) out.push({ kind: "stack", key: "s:" + t.stack, t: t })
                         for (const l of view.loose) out.push({ kind: "item", key: "q:" + l.id, t: l })
                         return out
@@ -3459,63 +3756,19 @@ Rectangle {
 
                 // The legend, under a rule.
                 Rectangle {
-                    visible: !view.narrow && (view.tracks.length > 0 || view.loose.length > 0)
+                    visible: legend.visible
                     width: parent.width; height: 1; color: view.cLine
                 }
-                Flow {
-                    visible: !view.narrow && (view.tracks.length > 0 || view.loose.length > 0)
-                    width: parent.width
-                    topPadding: view.px(12)
-                    spacing: view.px(22)
-                    Repeater {
-                        model: [
-                            { label: qsTr("done"), role: "done", kind: "filled" },
-                            { label: qsTr("review"), role: "review", kind: "ring", strong: true },
-                            { label: qsTr("blocked"), role: "blocked", kind: "ring", strong: true },
-                            { label: qsTr("running"), role: "running", kind: "filled" },
-                            { label: qsTr("ready / waiting"), role: "waiting", kind: "ring" },
-                            { label: qsTr("draft"), role: "draft", kind: "dashed" }
-                        ]
-                        delegate: Row {
-                            required property var modelData
-                            spacing: view.px(6)
-                            Item {
-                                anchors.verticalCenter: parent.verticalCenter
-                                width: view.px(12); height: width
-                                Rectangle {
-                                    visible: modelData.kind !== "dashed"
-                                    anchors.centerIn: parent
-                                    width: view.px(modelData.kind === "filled" ? 10 : 12); height: width; radius: width / 2
-                                    color: modelData.kind === "filled" ? view.tone(modelData.role) : "transparent"
-                                    border.width: modelData.kind === "ring" ? 2 : 0
-                                    border.color: modelData.strong ? view.tone(modelData.role) : view.cMuted
-                                }
-                                Dot {
-                                    visible: modelData.kind === "dashed"
-                                    anchors.centerIn: parent
-                                    role: "draft"; kind: "dashed"; scaleBy: 12 / 14
-                                }
-                            }
-                            Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: modelData.label
-                                color: view.cSub
-                                font.pixelSize: view.px(12)
-                            }
-                        }
-                    }
-                    Row {
-                        spacing: view.px(6)
-                        Spur { anchors.verticalCenter: parent.verticalCenter }
-                        Text { anchors.verticalCenter: parent.verticalCenter; text: qsTr("fix"); color: view.cSub; font.pixelSize: view.px(12) }
-                    }
+                Legend {
+                    id: legend
+                    visible: !view.part && !view.narrow && (view.tracks.length > 0 || view.loose.length > 0)
                 }
             }
 
             // --- Past runs ---------------------------------------------------------------------------
             // Nothing open: under the empty message, which scrolls with it.
             Item {
-                visible: view.empty && view.past.length > 0
+                visible: emptyState.visible && (view.part || view.past.length > 0)
                 width: parent.width
                 height: Math.max(0, emptyCol.anchors.topMargin + emptyCol.height + view.px(24)
                                     - (view.narrow ? mainCol.y : mainCol.spacing))
@@ -3531,12 +3784,12 @@ Rectangle {
     Item {
         id: emptyState
         objectName: "queueEmptyState"
-        visible: view.empty && !view.bare
+        visible: view.empty && view.showEmpty
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.bottom: parent.bottom
-        anchors.topMargin: (view.narrow ? 0 : mainCol.y + header.height) - mainFlick.contentY
+        anchors.topMargin: (view.narrow && !view.part ? 0 : mainCol.y + header.height) - mainFlick.contentY
         Column {
             id: emptyCol
             anchors.top: parent.top
@@ -3675,7 +3928,7 @@ Rectangle {
                 visible: text.length > 0
                 horizontalAlignment: Text.AlignHCenter
                 wrapMode: Text.WordWrap
-                text: view.drawerOpen || view.reviewOpen ? "" : view.notice
+                text: view.part || view.drawerOpen || view.reviewOpen ? "" : view.notice
                 color: view.noticeIsError ? view.cDanger : view.cSub
                 font.pixelSize: view.px(12)
             }
@@ -3695,190 +3948,163 @@ Rectangle {
     component PastRuns: Column {
         id: pastSec
         objectName: "queuePastSection"
-        visible: view.hasRoot && view.past.length > 0
+        visible: !view.part && view.hasRoot && view.past.length > 0
         width: parent ? parent.width : 0
         spacing: view.px(view.narrow ? 4 : 8)
-        Item {
-            objectName: "queuePastToggle"
-            width: parent.width
-            height: view.px(26)
-            Text {
-                id: pastChevron
-                anchors.verticalCenter: parent.verticalCenter
-                width: view.px(14)
-                text: "›"
-                rotation: view.pastOpen ? 90 : 0
-                Behavior on rotation { NumberAnimation { duration: 150; easing.type: Easing.OutQuad } }
-                color: pastToggleHover.hovered ? view.cText : view.cSub
-                font.pixelSize: view.px(16)
-                font.weight: Font.DemiBold
-                horizontalAlignment: Text.AlignHCenter
-            }
-            SectionTitle {
-                id: pastTitle
-                x: pastChevron.width + view.px(6)
-                anchors.verticalCenter: parent.verticalCenter
-                text: qsTr("Past runs")
-            }
-            Text {
-                objectName: "queuePastCount"
-                anchors.left: pastTitle.right
-                anchors.leftMargin: view.px(10)
-                anchors.verticalCenter: parent.verticalCenter
-                text: String(view.past.length)
-                color: view.cMuted
-                font.pixelSize: view.px(12)
-            }
-            HoverHandler { id: pastToggleHover; cursorShape: Qt.PointingHandCursor }
-            Tap { onTapped: view.pastOpen = !view.pastOpen }
-            ToolTip.visible: pastToggleHover.hovered
-            ToolTip.delay: 600
-            ToolTip.text: (view.pastOpen ? qsTr("Hide finished stacks and items") : qsTr("Show finished stacks and items"))
-                          + "\n" + view.retentionText
+        QueuePastHead {
+            qv: view
+            count: view.past.length
+            open: view.pastOpen
+            onToggled: view.pastOpen = !view.pastOpen
         }
         Repeater {
             model: view.pastOpen ? view.past : []
-            delegate: Column {
-                id: run
+            delegate: PastRun {
                 required property var modelData
-                readonly property var r: modelData
-                readonly property bool isStack: r.kind === "stack"
-                readonly property bool open: !view.narrow || !!view.pastExpanded[r.id]
-                objectName: "queuePastRun:" + r.id
-                width: pastSec.width
+                r: modelData
+            }
+        }
+    }
+    // One of them; on the page its line under the title starts with its
+    // repository.
+    component PastRun: Column {
+        id: run
+        property var r: ({})
+        readonly property bool isStack: r.kind === "stack"
+        readonly property bool open: !view.narrow || !!view.pastExpanded[r.id]
+        objectName: "queuePastRun:" + r.id
+        width: parent ? parent.width : 0
+        spacing: view.px(2)
+        // The run: a dot, its title, and what it came to.
+        Item {
+            width: parent.width
+            height: Math.max(runTitleCol.implicitHeight, view.px(24)) + view.px(8)
+            Rectangle {
+                anchors.fill: parent
+                visible: runHover.hovered
+                color: Qt.rgba(1, 1, 1, 0.04)
+                radius: view.px(4)
+            }
+            Dot {
+                id: runDot
+                x: view.px(2)
+                y: view.px(4) + (view.px(18) - height) / 2
+                role: view.pastRole(run.r)
+                kind: role === "done" ? "filled" : "ring"
+                scaleBy: 0.7
+            }
+            Column {
+                id: runTitleCol
+                x: runDot.x + runDot.width + view.px(8)
+                y: view.px(4)
+                width: parent.width - x - view.px(4)
                 spacing: view.px(2)
-                // The run: a dot, its title, and what it came to.
-                Item {
+                Row {  // a stack's id stays whole beside its title
                     width: parent.width
-                    height: Math.max(runTitleCol.implicitHeight, view.px(24)) + view.px(8)
-                    Rectangle {
-                        anchors.fill: parent
-                        visible: runHover.hovered
-                        color: Qt.rgba(1, 1, 1, 0.04)
-                        radius: view.px(4)
+                    Text {
+                        width: Math.min(implicitWidth, parent.width - runId.width)
+                        text: run.r.title || ""
+                        elide: Text.ElideRight
+                        color: view.cText
+                        font.pixelSize: view.px(13)
+                        font.weight: Font.DemiBold
                     }
-                    Dot {
-                        id: runDot
-                        x: view.px(2)
-                        y: view.px(4) + (view.px(18) - height) / 2
-                        role: view.pastRole(run.r)
-                        kind: role === "done" ? "filled" : "ring"
-                        scaleBy: 0.7
-                    }
-                    Column {
-                        id: runTitleCol
-                        x: runDot.x + runDot.width + view.px(8)
-                        y: view.px(4)
-                        width: parent.width - x - view.px(4)
-                        spacing: view.px(2)
-                        Row {  // a stack's id stays whole beside its title
-                            width: parent.width
-                            Text {
-                                width: Math.min(implicitWidth, parent.width - runId.width)
-                                text: run.r.title || ""
-                                elide: Text.ElideRight
-                                color: view.cText
-                                font.pixelSize: view.px(13)
-                                font.weight: Font.DemiBold
-                            }
-                            Text {
-                                id: runId
-                                objectName: "queuePastRunId:" + run.r.id
-                                width: run.isStack ? implicitWidth : 0
-                                visible: run.isStack
-                                text: " · " + run.r.id
-                                color: view.cSub
-                                font.pixelSize: view.px(13)
-                            }
-                        }
-                        Text {
-                            objectName: "queuePastRunMeta:" + run.r.id
-                            width: parent.width
-                            text: view.pastMeta(run.r)
-                            elide: Text.ElideRight
-                            color: view.cSub
-                            font.pixelSize: view.px(12)
-                        }
-                    }
-                    HoverHandler { id: runHover; cursorShape: Qt.PointingHandCursor }
-                    Tap {
-                        onTapped: {
-                            if (!run.isStack) view.selectPast(run.r.id)
-                            else if (view.narrow) view.togglePast(run.r.id)
-                        }
+                    Text {
+                        id: runId
+                        objectName: "queuePastRunId:" + run.r.id
+                        width: run.isStack ? implicitWidth : 0
+                        visible: run.isStack
+                        text: " · " + run.r.id
+                        color: view.cSub
+                        font.pixelSize: view.px(13)
                     }
                 }
-                // Its phases, each with its review and sign-off, and fixes under them.
-                Column {
-                    visible: run.isStack && run.open
+                Text {
+                    objectName: "queuePastRunMeta:" + run.r.id
                     width: parent.width
+                    text: (view.repoLabel ? view.repoLabel + " · " : "") + view.pastMeta(run.r)
+                    elide: Text.ElideRight
+                    color: view.cSub
+                    font.pixelSize: view.px(12)
+                }
+            }
+            HoverHandler { id: runHover; cursorShape: Qt.PointingHandCursor }
+            Tap {
+                onTapped: {
+                    if (!run.isStack) view.selectPast(run.r.id)
+                    else if (view.narrow) view.togglePast(run.r.id)
+                }
+            }
+        }
+        // Its phases, each with its review and sign-off, and fixes under them.
+        Column {
+            visible: run.isStack && run.open
+            width: parent.width
+            Repeater {
+                model: run.isStack && run.open ? run.r.stations : []
+                delegate: Column {
+                    id: pastPhase
+                    required property var modelData
+                    required property int index
+                    width: parent.width
+                    PastRow { item: pastPhase.modelData; fix: !!item.is_fix; indent: view.px(26) }
                     Repeater {
-                        model: run.isStack && run.open ? run.r.stations : []
-                        delegate: Column {
-                            id: pastPhase
+                        model: pastPhase.modelData.fixes || []
+                        delegate: PastRow {
                             required property var modelData
-                            required property int index
-                            width: parent.width
-                            PastRow { item: pastPhase.modelData; fix: !!item.is_fix; indent: view.px(26) }
-                            Repeater {
-                                model: pastPhase.modelData.fixes || []
-                                delegate: PastRow {
-                                    required property var modelData
-                                    item: modelData
-                                    fix: true
-                                    indent: view.px(26 + 18 * Math.min(3, modelData.depth || 1))
-                                }
-                            }
+                            item: modelData
+                            fix: true
+                            indent: view.px(26 + 18 * Math.min(3, modelData.depth || 1))
                         }
                     }
                 }
-                // The branch it left (for the PR) and the PR.
-                Flow {
-                    visible: run.open && (!!run.r.branch || !!run.r.pr)
-                    x: view.px(26)
-                    width: parent.width - x
-                    spacing: view.px(14)
-                    topPadding: view.px(2)
-                    bottomPadding: view.px(8)
-                    Item {
-                        objectName: "queuePastBranch:" + run.r.id
-                        readonly property alias text: branchText.text
-                        visible: !!run.r.branch
-                        width: branchText.width
-                        height: branchText.implicitHeight
-                        Text {
-                            id: branchText
-                            width: Math.min(implicitWidth, run.width - view.px(26))
-                            elide: Text.ElideMiddle
-                            text: run.r.branch || ""
-                            color: branchHover.hovered ? view.cText : view.cSub
-                            font.family: view.mono
-                            font.pixelSize: view.px(12)
-                        }
-                        HoverHandler { id: branchHover; cursorShape: Qt.PointingHandCursor }
-                        Tap { onTapped: view.copyBranch(run.r.branch) }
-                        ToolTip.visible: branchHover.hovered
-                        ToolTip.delay: 600
-                        ToolTip.text: qsTr("Copy the branch name")
-                    }
-                    Item {
-                        objectName: "queuePastPr:" + run.r.id
-                        visible: !!run.r.pr
-                        width: prText.implicitWidth
-                        height: prText.implicitHeight
-                        Text {
-                            id: prText
-                            text: qsTr("Pull request ↗")
-                            color: prHover.hovered ? view.cText : view.cRunning
-                            font.pixelSize: view.px(12)
-                        }
-                        HoverHandler { id: prHover; cursorShape: Qt.PointingHandCursor }
-                        Tap { onTapped: Qt.openUrlExternally(run.r.pr) }
-                        ToolTip.visible: prHover.hovered
-                        ToolTip.delay: 300
-                        ToolTip.text: run.r.pr || ""
-                    }
+            }
+        }
+        // The branch it left (for the PR) and the PR.
+        Flow {
+            visible: run.open && (!!run.r.branch || !!run.r.pr)
+            x: view.px(26)
+            width: parent.width - x
+            spacing: view.px(14)
+            topPadding: view.px(2)
+            bottomPadding: view.px(8)
+            Item {
+                objectName: "queuePastBranch:" + run.r.id
+                readonly property alias text: branchText.text
+                visible: !!run.r.branch
+                width: branchText.width
+                height: branchText.implicitHeight
+                Text {
+                    id: branchText
+                    width: Math.min(implicitWidth, run.width - view.px(26))
+                    elide: Text.ElideMiddle
+                    text: run.r.branch || ""
+                    color: branchHover.hovered ? view.cText : view.cSub
+                    font.family: view.mono
+                    font.pixelSize: view.px(12)
                 }
+                HoverHandler { id: branchHover; cursorShape: Qt.PointingHandCursor }
+                Tap { onTapped: view.copyBranch(run.r.branch) }
+                ToolTip.visible: branchHover.hovered
+                ToolTip.delay: 600
+                ToolTip.text: qsTr("Copy the branch name")
+            }
+            Item {
+                objectName: "queuePastPr:" + run.r.id
+                visible: !!run.r.pr
+                width: prText.implicitWidth
+                height: prText.implicitHeight
+                Text {
+                    id: prText
+                    text: qsTr("Pull request ↗")
+                    color: prHover.hovered ? view.cText : view.cRunning
+                    font.pixelSize: view.px(12)
+                }
+                HoverHandler { id: prHover; cursorShape: Qt.PointingHandCursor }
+                Tap { onTapped: Qt.openUrlExternally(run.r.pr) }
+                ToolTip.visible: prHover.hovered
+                ToolTip.delay: 300
+                ToolTip.text: run.r.pr || ""
             }
         }
     }
@@ -4226,12 +4452,14 @@ Rectangle {
     // tap puts it away.
     Rectangle {
         objectName: "queueNoticeFloat"
-        visible: view.bare ? view.notice.length > 0 && !view.drawerOpen && !view.reviewOpen
+        parent: view.noticeHost || view
+        visible: view.part ? view.notice.length > 0 && !view.drawerOpen && !view.reviewOpen
                            : notesCol.showNotice && mainFlick.contentY > mainCol.y + notesCol.y + noticeLine.y
-        x: mainCol.x
-        width: mainCol.width
+        x: view.part ? 0 : mainCol.x
+        width: view.part ? parent.width : mainCol.width
         height: floatText.implicitHeight + 2 * view.px(11)
-        anchors.bottom: parent.bottom
+        // On the page they stack, one of each repository that says something.
+        anchors.bottom: view.part ? undefined : parent.bottom
         anchors.bottomMargin: view.px(12)
         radius: view.px(10)
         color: view.cNote
@@ -4239,9 +4467,10 @@ Rectangle {
         border.color: view.noticeIsError ? view.cDanger : view.cBorder
         Text {
             id: floatText
+            objectName: "queueNoticeText"
             x: view.px(12); y: view.px(11)
             width: parent.width - 2 * x
-            text: view.notice
+            text: (view.part && view.repoLabel ? view.repoLabel + ": " : "") + view.notice
             color: view.noticeIsError ? view.cDanger : view.cText
             wrapMode: Text.WordWrap
             font.pixelSize: view.px(12)
@@ -4252,11 +4481,12 @@ Rectangle {
     // --- the detail drawer -----------------------------------------------------------------------------
     QueueDrawer {
         id: drawer
+        parent: view.frame
         queueView: view
         width: view.drawerWidth
-        height: view.height
+        height: view.frame.height
         // As in the mock: it slides 24 px in from the right as it fades in.
-        x: view.width - width + (view.drawerOpen ? 0 : 24)
+        x: view.frame.width - width + (view.drawerOpen ? 0 : 24)
         opacity: view.drawerOpen ? 1 : 0
         visible: opacity > 0
         Behavior on x { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
@@ -4266,13 +4496,14 @@ Rectangle {
     // --- Change lead… ------------------------------------------------------------------------------
     QueueLeadPicker {
         id: leadPicker
-        parent: view
+        parent: view.frame
         qv: view
     }
 
     // --- the review box ----------------------------------------------------------------------------
     QueueReviewBox {
         id: reviewBox
+        parent: view.frame
         queueView: view
         anchors.fill: parent
     }

@@ -13,6 +13,7 @@
 #include "queueverification.h"
 #include "theme.h"
 
+#include <QAccessible>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QElapsedTimer>
@@ -577,7 +578,10 @@ public:
     QHash<QString, QJsonObject> known;  // unit → what the list of all knew before
     bool quiet = false;                 // the list of all isn't told of a change
     QStringList roots;
-    QHash<QString, QJsonArray> items, stacks;
+    QStringList unreadable;             // queue_list there fails
+    QStringList silent;                 // and there it isn't answered
+    QStringList unlisted;               // not in the list of all
+    QHash<QString, QJsonArray> items, stacks, proposals;
     int overviews = 0;
     QStringList lists;          // the folder of each queue_list
     QList<QJsonObject> asked;   // the actions, unanswered until the test says
@@ -591,6 +595,7 @@ private:
         QJsonArray repos;
         int all = 0;
         for (const QString& root : roots) {
+            if (unlisted.contains(root)) continue;
             QJsonArray open;
             int needs = 0;
             for (const QJsonValue& v : items[root]) {
@@ -643,8 +648,11 @@ private:
         }
         if (action == "queue_list") {
             lists << cwd;
-            if (!roots.contains(cwd)) return c->reply({{"ok", false}, {"error", "No queue here"}});
-            return say({{"root", cwd}, {"default_branch", "main"}, {"items", items[cwd]}, {"stacks", stacks[cwd]}});
+            if (!roots.contains(cwd)) return c->reply({{"ok", false}, {"error", "Not in a git repository: " + cwd}});
+            if (unreadable.contains(cwd)) return c->reply({{"ok", false}, {"error", "Can't read the queue there"}});
+            if (silent.contains(cwd)) return;
+            return say({{"root", cwd}, {"default_branch", "main"}, {"items", items[cwd]}, {"stacks", stacks[cwd]},
+                        {"proposals", proposals[cwd]}});
         }
         if (action == "queue_status") return say({{"running", true}, {"gh", true}, {"has_checks", true}, {"default_worker", "claude"}});
         if (action == "queue_show") {
@@ -666,11 +674,16 @@ private:
     IpcServer m_server;
 };
 
-// The panel over ManyRepos, with the real Config (the switch is kept there):
-// in the real sidebar with its rail badge, or as a pane. `web` is the focused
-// pane's repository.
+// The queue over ManyRepos, with the real Config: in the real sidebar with its
+// rail badge, or as the full-width page. `web` is the focused pane's repository.
 struct Everywhere {
-    static inline QtMessageHandler s_previous = nullptr;
+    // The sidebar's other panels have nothing to show here.
+    static inline QtMessageHandler s_forward = nullptr;
+    static void quiet(QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
+        static const QRegularExpression others("^qrc:/(?!Queue)|^qrc:/QueueLeadLine");
+        if (!others.match(msg).hasMatch()) s_forward(t, ctx, msg);
+    }
+    QtMessageHandler previous = nullptr;
     QTemporaryDir dir, themeDir;
     ManyRepos daemon{dir.path()};
     Theme theme{themeDir.path()};
@@ -682,25 +695,25 @@ struct Everywhere {
     UrlCatcher urls;
     std::unique_ptr<QQuickView> window;
     QQuickItem* host = nullptr;   // the Sidebar, or the QueuePane
-    QObject* panel = nullptr;     // the QueuePanel
+    QObject* panel = nullptr;     // the QueuePanel, or the QueuePage
     QString web, api, docs;
 
     Everywhere() {
-        // The sidebar's other panels have nothing to show here.
-        s_previous = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext& ctx, const QString& msg) {
-            static const QRegularExpression others("^qrc:/(?!Queue)|^qrc:/QueueLeadLine");
-            if (!others.match(msg).hasMatch()) s_previous(t, ctx, msg);
-        });
+        // A second one at the same time finds quiet() already there: forwarding
+        // to that would be to itself, and the next message would never return.
+        previous = qInstallMessageHandler(quiet);
+        if (previous != quiet) s_forward = previous;
         QDesktopServices::setUrlHandler("https", &urls, "open");
         remote.insert("isRemote", false);
         remote.insert("fsSupported", true);
         config = std::make_unique<Config>(dir.filePath("config.toml"));
+        qputenv("XDG_STATE_HOME", dir.filePath("state").toUtf8());  // what's folded
     }
     ~Everywhere() {
         window.reset();
         QDesktopServices::unsetUrlHandler("https");
         QueueModel::setSocketPath({});
-        qInstallMessageHandler(s_previous);
+        qInstallMessageHandler(previous);
     }
     void threeRepos() {
         using M = ManyRepos;
@@ -723,7 +736,9 @@ struct Everywhere {
              M::item("qfiv1", "Print", "draft", {{"stack", "sbook"}})},
             {QJsonObject{{"id", "sbook"}, {"title", "The handbook"}, {"items", QJsonArray{"qone1", "qtwo1", "qthr1", "qfou1", "qfiv1"}}}});
     }
-    void open(int width = 360, int height = 700) {
+    void open(int width = 360, int height = 700) { show(width >= 620, width, height); }
+    void openPage(int width = 1100, int height = 900) { show(true, width, height); }
+    void show(bool wide, int width, int height) {
         if (QueueModel::socketPath() != daemon.path()) {
             QVERIFY(daemon.listen());
             QueueModel::setSocketPath(daemon.path());
@@ -738,7 +753,6 @@ struct Everywhere {
         ctx->setContextProperty("desktop", &desktop);
         ctx->setContextProperty("riskCenter", &risks);
         ctx->setContextProperty("remoteHelper", &remote);
-        const bool wide = width >= 620;
         const QUrl url("qrc:/EverywhereHarness.qml");
         auto* c = new QQmlComponent(window->engine(), window.get());
         c->setData(wide ? "import QtQuick\nQueuePane { objectName: \"host\"; paneId: \"queue\" }"
@@ -767,7 +781,7 @@ struct Everywhere {
         QTest::qWait(300);
         QVERIFY(QQuickTest::qWaitForPolish(window.get()));
     }
-    // The one on screen: each repository opened has a drawer of its own.
+    // The one on screen: each repository has a drawer of its own.
     QQuickItem* find(const QString& name, QQuickItem* in = nullptr) {
         if (!in) in = host;
         if (!in->isVisible()) return nullptr;
@@ -776,13 +790,13 @@ struct Everywhere {
             if (QQuickItem* hit = find(name, c)) return hit;
         return nullptr;
     }
-    QString text(const QString& name) {
-        QQuickItem* i = find(name);
+    QString text(const QString& name, QQuickItem* in = nullptr) {
+        QQuickItem* i = find(name, in);
         return i ? i->property("text").toString() : QString();
     }
-    void tap(const QString& name) {
+    void tap(const QString& name, QQuickItem* in = nullptr) {
         QQuickTest::qWaitForPolish(window.get());
-        QQuickItem* i = find(name);
+        QQuickItem* i = find(name, in);
         QVERIFY2(i, qPrintable(name));
         QTest::mouseClick(window.get(), Qt::LeftButton, {}, i->mapToScene(QPointF(i->width() / 2, i->height() / 2)).toPoint());
     }
@@ -792,8 +806,20 @@ struct Everywhere {
             if (i->objectName() == name) return true;
         return false;
     }
-    // The focused pane's queue shows, whole.
-    bool thisRepo() { return find("queueLooseCount") || find("queueLooseLine:qtim1"); }
+    // The page's section for a repository, and which it has, top to bottom.
+    QQuickItem* section(const QString& root) { return find("queueSection:" + root); }
+    QStringList sections() {
+        QMap<qreal, QString> at;
+        for (const QString& r : std::as_const(daemon.roots))
+            if (QQuickItem* i = section(r)) at[i->mapToScene({0, 0}).y()] = r;
+        return at.values();
+    }
+    void openItem(const QString& root, const QString& id) {
+        QMetaObject::invokeMethod(panel, "openItem", Q_ARG(QVariant, root), Q_ARG(QVariant, id));
+    }
+    void type(const char* text) {
+        for (; *text; ++text) QTest::keyClick(window.get(), *text);
+    }
     bool drawer() { return view()->property("drawerOpen").toBool(); }
     void shot(const QString& name) {
         const QString to = qEnvironmentVariable("CORTLAND_QUEUE_UI_SHOTS");
@@ -825,6 +851,7 @@ private slots:
     void initTestCase() {
         qmlRegisterType<QueueModel>("Cortland", 1, 0, "QueueModel");
         qmlRegisterType<QueueOverview>("Cortland", 1, 0, "QueueOverview");
+        qmlRegisterType<QueueFolds>("Cortland", 1, 0, "QueueFolds");
         qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
     }
 
@@ -2982,235 +3009,221 @@ private slots:
         p.shot(QString("no-audit-%1").arg(width));
     }
 
-    // All: each repository's name, its entries and one line for what isn't
-    // moving, the same at both widths; the badge counts them all.
-    void allListsEveryRepository_data() {
+    // The full-width page: every repository's cards in one grid, each saying
+    // whose it is, those that need you first; then a section for each, the one
+    // it was opened for first.
+    void pageShowsEveryRepository_data() {
         QTest::addColumn<int>("width");
-        QTest::newRow("sidebar") << 360;
-        QTest::newRow("sidebar at its default width") << 240;
         QTest::newRow("pane") << 1100;
+        QTest::newRow("narrow pane") << 480;
     }
-    void allListsEveryRepository() {
+    void pageShowsEveryRepository() {
         QFETCH(int, width);
+        using M = ManyRepos;
         Everywhere e;
         e.threeRepos();
-        e.open(width);
-        e.shot(QString("this-repo-%1").arg(width));
-        QCOMPARE(e.panel->property("attention").toInt(), 0);  // this repo's
-        QCOMPARE(e.daemon.overviews, 0);
-        e.tap("queueScopeAll");
-        QTRY_VERIFY(e.find("queueAllRepo:" + e.web) && e.find("queueAllRepo:" + e.api) && e.find("queueAllRepo:" + e.docs));
-        QCOMPARE(e.text("queueAllStatus:" + e.web + ":qtim1"), QString("Running tests · 1h 16m"));
-        QCOMPARE(e.text("queueAllStatus:" + e.web + ":qsig1"), QString("Fixing what the reviewer found · round 3"));
-        QCOMPARE(e.text("queueAllIdleText:" + e.web), QString("3 waiting · 1 draft"));
-        QCOMPARE(e.text("queueAllStatus:" + e.api + ":qexp1"), QString("Needs your answer"));
-        QCOMPARE(e.text("queueAllAction:" + e.api + ":qexp1"), QString("Answer…"));
-        QCOMPARE(e.text("queueAllAction:" + e.api + ":qlim1"), QString("Review"));
-        QVERIFY(!e.find("queueAllAction:" + e.web + ":qtim1"));
-        // The stack is one entry, at its current phase.
-        QCOMPARE(e.text("queueAllTitle:" + e.docs + ":qtwo1"), QString("Write the first chapters"));
-        QCOMPARE(e.text("queueAllCount:" + e.docs + ":qtwo1"), QString("2 of 5"));
-        QVERIFY(!e.find("queueAllEntry:" + e.docs + ":qthr1") && !e.find("queueAllIdle:" + e.docs));
-        QCOMPARE(e.panel->property("attention").toInt(), 2);
-        if (width >= 620) QCOMPARE(e.text("queueAllNeeds"), QString("2 need you"));
-        else QCOMPARE(e.text("sidebarQueueRepo"), QString("2 need you"));
+        e.daemon.addPr(e.web, "qrel1", "Release notes", 37, {{"pr", M::pr(37, "app-tests", "FAILURE")}});
+        e.daemon.addAccepted(e.docs, "sgls1", "Glossary", {});
+        e.openPage(width, 1900);
+        QTRY_VERIFY(e.section(e.web) && e.section(e.api) && e.section(e.docs));
         e.settle();
-        e.shot(QString("all-%1").arg(width));
-
-        // An entry opens its drawer, in its own repository.
-        e.tap("queueAllEntry:" + e.docs + ":qtwo1");
-        QTRY_VERIFY(e.drawer());
-        QCOMPARE(e.view()->property("selected").toString(), QString("qtwo1"));
-        QCOMPARE(e.daemon.lists.last(), e.docs);
-        QTest::qWait(300);
-        e.shot(QString("all-drawer-%1").arg(width));
-        QTest::keyClick(e.window.get(), Qt::Key_Escape);
-        if (e.drawer()) e.tap("queueDrawerClose");
-        QTRY_VERIFY(!e.drawer());
-        QTest::qWait(300);
-
-        // Its name opens its whole queue; All goes back to the list.
-        e.tap("queueAllRepo:" + e.docs);
-        QTRY_VERIFY(!e.find("queueAllList"));
-        QTRY_VERIFY(e.find("queueTracksSection"));
-        QCOMPARE(e.view()->property("directory").toString(), e.docs);
-        QCOMPARE(e.panel->property("attention").toInt(), 2);
-        e.settle();
-        e.shot(QString("one-of-all-%1").arg(width));
-        e.tap("queueScopeAll");
-        QTRY_VERIFY(e.find("queueAllList"));
-        // So does the line for what isn't moving.
-        e.tap("queueAllIdle:" + e.web);
-        QTRY_COMPARE(e.panel->property("repo").toString(), e.web);
-        // This repo: the focused pane's again.
-        e.tap("queueScopeHere");
-        QTRY_VERIFY(!e.panel->property("all").toBool());
-        QTRY_VERIFY(e.thisRepo());
-        QCOMPARE(e.panel->property("attention").toInt(), 0);
-    }
-
-    // The sidebar's switch has a row of its own under the title row, which has
-    // room for the repository's name or how many things need you.
-    void switchHasItsOwnRow_data() {
-        QTest::addColumn<int>("width");
-        QTest::newRow("240") << 240;
-        QTest::newRow("360") << 360;
-    }
-    void switchHasItsOwnRow() {
-        QFETCH(int, width);
-        Everywhere e;
-        e.threeRepos();
-        e.open(width);
-        auto rect = [&](const QString& name) {
-            QQuickItem* i = e.find(name);
-            return i ? i->mapRectToScene(QRectF(0, 0, i->width(), i->height())) : QRectF();
-        };
-        // Where the panel starts: the header's height.
-        auto headerHeight = [&] { return qobject_cast<QQuickItem*>(e.panel)->mapToScene(QPointF()).y(); };
-        auto laidOut = [&](const QString& says) {
-            QCOMPARE(e.text("sidebarQueueRepo"), says);
-            QVERIFY(!e.find("sidebarQueueRepo")->property("truncated").toBool());
-            QCOMPARE(rect("queueScope"), QRectF(12, 32, width - 24, 24));
-            QVERIFY(rect("sidebarQueueRepo").bottom() <= 32);
-            QVERIFY(rect("sidebarQueueRepo").right() <= rect("sidebarQueueExpand").left());
-            QCOMPARE(rect("queueScopeHere"), QRectF(12, 32, (width - 24) / 2.0, 24));
-            QCOMPARE(rect("queueScopeAll"), QRectF(width / 2.0, 32, (width - 24) / 2.0, 24));
-            QCOMPARE(headerHeight(), 66.0);
-        };
-        laidOut("cortland-linux");
-        e.tap("queueScopeAll");
-        QTRY_VERIFY(e.find("queueAllRepo:" + e.docs));
-        e.settle();
-        laidOut("2 need you");
-        e.tap("queueAllRepo:" + e.docs);
-        QTRY_COMPARE(e.panel->property("repo").toString(), e.docs);
-        e.settle();
-        laidOut("handbook");
-
-        // It grows with the sidebar's text.
-        QVERIFY(e.config->setNumber("sidebar", "font_size", 19.5));
-        e.settle();
-        QCOMPARE(rect("queueScope").height(), 36.0);
-        QCOMPARE(headerHeight(), 48.0 + 36 + 15);
-        QVERIFY(e.config->setNumber("sidebar", "font_size", 13));
-
-        // Other panels' headers are the title row alone, and so is the queue's
-        // in a remote window.
-        for (const char* other : {"agents", "changes", "files", "search"}) {
-            e.host->setProperty("panel", other);
-            e.settle();
-            QVERIFY(!e.find("queueScope"));
-            QCOMPARE(qobject_cast<QQuickItem*>(e.panel)->parentItem()->y(), 32.0);
+        QCOMPARE(e.text("queueTotals"), QString("3 running · 3 need you"));
+        QCOMPARE(e.sections(), (QStringList{e.web, e.docs, e.api}));  // then by name
+        QCOMPARE(e.text("queueSectionName", e.section(e.web)), QString("cortland-linux"));
+        // Each card, with its repository's name; the open PR last.
+        const QList<QStringList> cards{{"sgls1", "handbook · Stack ready"}, {"qlim1", "orchard-api · Review"},
+                                       {"qexp1", "orchard-api · Blocked"}, {"qrel1", "cortland-linux · PR #37 open"}};
+        QPointF at(-1, -1);
+        for (const QStringList& c : cards) {
+            QQuickItem* card = e.find("queueNeedsCard:" + c[0]);
+            QVERIFY2(card, qPrintable(c[0]));
+            QVERIFY2(e.text("queueNeedsWhere:" + c[0]).startsWith(c[1]), qPrintable(e.text("queueNeedsWhere:" + c[0])));
+            const QPointF p = card->mapToScene({0, 0});
+            QVERIFY(p.y() > at.y() || (p.y() == at.y() && p.x() > at.x()));
+            at = p;
         }
-        e.host->setProperty("panel", "queue");
-        e.remote.insert("isRemote", true);
-        e.settle();
-        QVERIFY(!e.find("queueScope"));
-        QCOMPARE(headerHeight(), 32.0);
-    }
+        QCOMPARE(e.text("queueStackPr:qrel1"), kFix);
+        QCOMPARE(e.text("queueNeedsCount"), QString("1 ready for a PR · 1 PR open · 1 to review · 1 blocked"));
+        // Its own work in each section, with its runner and + Add; no switch,
+        // no title for the tracks, and the legend once.
+        const bool wide = width >= 620;
+        QVERIFY(e.find(wide ? "queueStation:qtim1" : "queueLooseLine:qtim1", e.section(e.web)));
+        QVERIFY(e.find(wide ? "queueStation:qtwo1" : "queueTrackLead:sbook", e.section(e.docs)) || !wide);
+        for (const QString& root : {e.web, e.api, e.docs}) {
+            QVERIFY(e.find(wide ? "queueAdd" : "queueNarrowAdd", e.section(root)));
+            QVERIFY(e.find(wide ? "queueRunnerButton" : "queueNarrowRunner", e.section(root)));
+        }
+        QVERIFY(!e.find("queueScope") && !e.find("queueRepoName"));
+        QCOMPARE(!!e.find("queueLegend"), wide);
+        // Nothing is wider than the page.
+        for (const QStringList& c : cards) {
+            QQuickItem* card = e.find("queueNeedsCard:" + c[0]);
+            QVERIFY(card->mapToScene({card->width(), 0}).x() <= width);
+        }
+        e.shot(QString("page-%1").arg(width));
 
-    // A repository opened from All: its name in the title row, All still lit.
-    void allStaysLitOverOneRepository_data() {
-        QTest::addColumn<int>("width");
-        QTest::newRow("sidebar at its default width") << 240;
-        QTest::newRow("sidebar") << 360;
-        QTest::newRow("pane") << 1100;
-    }
-    void allStaysLitOverOneRepository() {
-        QFETCH(int, width);
-        Everywhere e;
-        e.threeRepos();
-        e.open(width);
-        auto lit = [&](const QString& side) { return e.find(side) && e.find(side)->property("on").toBool(); };
-        QVERIFY(lit("queueScopeHere") && !lit("queueScopeAll"));
-        e.tap("queueScopeAll");
-        QTRY_VERIFY(e.find("queueAllRepo:" + e.docs));
-        QVERIFY(!lit("queueScopeHere") && lit("queueScopeAll"));
-        e.tap("queueAllRepo:" + e.docs);
-        QTRY_VERIFY(e.find("queueTracksSection"));
-        QVERIFY(!lit("queueScopeHere") && lit("queueScopeAll"));
-        QTRY_VERIFY(e.text(width < 620 ? "sidebarQueueRepo" : "queueRepoName").startsWith("handbook"));
-        e.tap("queueScopeAll");
-        QTRY_VERIFY(e.find("queueAllList"));
-        QVERIFY(!lit("queueScopeHere") && lit("queueScopeAll"));
-        e.tap("queueAllRepo:" + e.docs);
-        QTRY_VERIFY(e.find("queueTracksSection"));
-        e.tap("queueScopeHere");
-        QTRY_VERIFY(e.thisRepo());
-        QVERIFY(lit("queueScopeHere") && !lit("queueScopeAll"));
-    }
-
-    // An answer and an accept in a repository that isn't the focused pane's,
-    // the focus changing between every step: each goes to the item's own.
-    void allActsInTheItemsOwnRepository_data() {
-        QTest::addColumn<int>("width");
-        QTest::newRow("sidebar") << 360;
-        QTest::newRow("pane") << 1100;
-    }
-    void allActsInTheItemsOwnRepository() {
-        QFETCH(int, width);
-        Everywhere e;
-        e.threeRepos();
-        e.config->setBool("queue", "all_repos", true);
-        e.open(width);
-        auto focus = [&](const QString& root) { if (width < 620) e.focus(root, "elsewhere"); };
-        e.tap("queueAllAction:" + e.api + ":qexp1");
-        focus(e.docs);
+        // An open PR's button and its drawer.
+        e.tap("queueNeedsWhere:qrel1");
         QTRY_VERIFY(e.drawer());
-        QTRY_VERIFY(e.focusIn("queueAnswer"));
+        QCOMPARE(e.view()->property("directory").toString(), e.web);
         QTest::qWait(300);
-        for (const char ch : QByteArray("commas")) QTest::keyClick(e.window.get(), ch);
-        focus(e.web);
+        e.shot(QString("page-drawer-%1").arg(width));
+        QTest::keyClick(e.window.get(), Qt::Key_Escape);
+        QTRY_VERIFY(!e.drawer());
+    }
+
+    // A plan proposed in another repository, above the cards: whose it is, and
+    // Add goes there. It isn't made anew by an update elsewhere.
+    void pageShowsProposedPlans() {
+        Everywhere e;
+        e.threeRepos();
+        queue::Proposal p;
+        p.id = "pabcd";
+        p.text = "---\ntitle: Search sort\nstack: true\n---\n## Sort in the query layer\nNewest first.\n## Sort control\nA menu.\n";
+        QJsonObject preview = *queue::proposalPreview(p);
+        preview["modes"] = queue::handsOffJson();
+        e.daemon.proposals[e.api] = {preview};
+        e.openPage(1100, 1900);
+        QTRY_VERIFY(e.find("queueProposal:pabcd"));
         e.settle();
-        QVERIFY(e.drawer());
-        QCOMPARE(e.text("queueAnswer"), QString("commas"));
-        e.shot(QString("answer-%1").arg(width));
+        QPointer<QQuickItem> card = e.find("queueProposal:pabcd");
+        QVERIFY(card->mapToScene({0, 0}).y() < e.find("queueNeedsCard:qexp1")->mapToScene({0, 0}).y());
+        QVERIFY(e.text("queueProposalWhere:pabcd").startsWith("orchard-api · "));
+        e.shot("page-proposal");
+        e.daemon.set(e.docs, "qtwo1", "state", "review");
+        QTRY_VERIFY(e.find("queueNeedsCard:qtwo1"));
+        QVERIFY(card);
+        e.tap("queueProposalAdd");
+        QTRY_COMPARE(e.daemon.asked.size(), 1);
+        QCOMPARE(e.daemon.asked[0]["cwd"].toString(), e.api);
+    }
+
+    // A drag reorders within its own repository.
+    void pageDragsWithinOneRepository() {
+        Everywhere e;
+        e.threeRepos();
+        e.openPage(480, 1700);
+        QTRY_VERIFY(e.find("queueLooseLine:qrea1") && e.section(e.docs));
+        e.settle();
+        const QPoint from = e.find("queueLooseLine:qrea1")->mapToScene({40, 12}).toPoint();
+        const int toY = int(e.window->height()) - 40;  // past every other repository
+        QTest::mousePress(e.window.get(), Qt::LeftButton, {}, from);
+        for (int y = from.y() + 4; y <= toY; y += 8) QTest::mouseMove(e.window.get(), QPoint(from.x(), y), 2);
+        QTest::mouseRelease(e.window.get(), Qt::LeftButton, {}, QPoint(from.x(), toY));
+        QTRY_COMPARE(e.daemon.asked.size(), 1);
+        QCOMPARE(e.daemon.asked[0]["action"].toString(), QString("queue_order"));
+        QCOMPARE(e.daemon.asked[0]["cwd"].toString(), e.web);
+        const QJsonArray ids = e.daemon.asked[0]["ids"].toArray();
+        QCOMPARE(ids.last().toString(), QString("qrea1"));
+        for (const QJsonValue& id : ids) QVERIFY(!QStringList({"qexp1", "qlim1", "qtwo1"}).contains(id.toString()));
+    }
+
+    // Two repositories whose folders have the same name are told apart.
+    void pageTellsSameNamesApart() {
+        using M = ManyRepos;
+        Everywhere e;
+        e.web = e.daemon.add("work/api", {M::item("qaaa1", "One", "ready")});
+        e.api = e.daemon.add("home/api", {M::item("qbbb1", "Two", "review", {{"task", "t"}, {"review_round", 1}})});
+        e.openPage();
+        QTRY_VERIFY(e.section(e.api));
+        QTRY_COMPARE(e.text("queueSectionName", e.section(e.web)), QString("work/api"));
+        QCOMPARE(e.text("queueSectionName", e.section(e.api)), QString("home/api"));
+        QTRY_VERIFY(e.text("queueNeedsWhere:qbbb1").startsWith("home/api · Review"));
+    }
+
+    // Pressed for a repository that isn't the one the page is for, each goes
+    // to its own, also when the page is opened for another before the answer.
+    void pageActsInTheItemsOwnRepository() {
+        using M = ManyRepos;
+        Everywhere e;
+        e.threeRepos();
+        e.daemon.addPr(e.api, "qlog1", "Request log", 12, {{"pr", M::pr(12, "build", "CANCELLED")}});
+        e.openPage(1100, 1500);
+        QTRY_VERIFY(e.find("queueStackPr:qlog1") && e.section(e.docs));
+        e.settle();
+        auto asked = [&](int i, const char* action, const QString& id = {}) {
+            const QJsonObject r = e.daemon.asked.value(i);
+            return r["action"].toString() == QLatin1String(action) && r["id"].toString() == id && r["cwd"].toString() == e.api;
+        };
+        // Its answer.
+        e.tap("queueNeedsAnswer:qexp1");
+        QTRY_VERIFY(e.drawer() && e.focusIn("queueAnswer"));
+        QTest::qWait(300);
+        e.type("commas");
         e.tap("queueSendAnswer");
         QTRY_COMPARE(e.daemon.asked.size(), 1);
         QCOMPARE(e.daemon.asked[0]["action"].toString(), QString("pane_message"));
         QCOMPARE(e.daemon.asked[0]["pane_id"].toString(), QString("p3"));
         QCOMPARE(e.daemon.asked[0]["text"].toString(), QString("commas"));
+        e.host->setProperty("root", e.docs);  // opened for another meanwhile
+        QTRY_COMPARE(e.sections().first(), e.docs);
+        QVERIFY(e.drawer());
         e.daemon.ok(0);
-        e.daemon.set(e.api, "qexp1", "state", "running");
-        QTRY_COMPARE(e.panel->property("attention").toInt(), 1);
+        QTRY_COMPARE(e.view()->property("notice").toString(), QString("Sent to the worker."));
+        QCOMPARE(e.view()->property("directory").toString(), e.api);
         e.tap("queueDrawerClose");
+        QTRY_VERIFY(!e.drawer());
         QTest::qWait(300);
 
-        e.tap("queueAllAction:" + e.api + ":qlim1");
-        QTRY_VERIFY(e.view()->property("reviewOpen").toBool());
-        focus(e.docs);
-        QTest::qWait(300);
-        e.shot(QString("review-%1").arg(width));
-        e.tap("queueReviewAccept");
+        // Accept, from its card, then Send back.
+        e.tap("queueNeedsAccept:qlim1");
         QTRY_COMPARE(e.daemon.asked.size(), 2);
-        focus(e.web);
-        QCOMPARE(e.daemon.asked[1]["action"].toString(), QString("queue_accept"));
-        QCOMPARE(e.daemon.asked[1]["id"].toString(), QString("qlim1"));
-        QCOMPARE(e.daemon.asked[1]["cwd"].toString(), e.api);
-        e.daemon.ok(1);
-        e.daemon.set(e.api, "qlim1", "state", "done");
+        QVERIFY(asked(1, "queue_accept", "qlim1"));
+        e.host->setProperty("root", e.web);
+        e.settle();
+        if (e.daemon.waiting[1]) e.daemon.waiting[1]->reply({{"ok", false}, {"error", "qlim1: its branch moved"}});
+        QTRY_COMPARE(e.text("queueNoticeText"), QString("orchard-api: qlim1: its branch moved"));
+        e.shot("page-notice");
+        e.tap("queueNoticeFloat");
+        e.tap("queueNeedsSendBack:qlim1");
+        QTRY_VERIFY(e.view()->property("reviewOpen").toBool());
+        QTest::qWait(300);
+        QTRY_VERIFY(e.focusIn("queueReviewFeedback"));
+        e.type("shorter");
+        e.shot("page-review");
+        e.tap("queueReviewSendBack");
+        QTRY_COMPARE(e.daemon.asked.size(), 3);
+        QVERIFY(asked(2, "queue_send_back", "qlim1"));
+        QCOMPARE(e.daemon.asked[2]["text"].toString(), QString("shorter"));
+        e.daemon.ok(2);
+        e.daemon.set(e.api, "qlim1", "state", "running");
         QTRY_VERIFY(!e.view()->property("reviewOpen").toBool());
-        QTRY_VERIFY(!e.find("queueAllEntry:" + e.api + ":qlim1"));
-        QCOMPARE(e.panel->property("attention").toInt(), 0);
-        // Nothing was asked of another repository's queue but its list.
-        for (const QJsonObject& r : std::as_const(e.daemon.asked))
-            if (r.contains("cwd")) QCOMPARE(r["cwd"].toString(), e.api);
+        if (e.drawer()) e.tap("queueDrawerClose");
+        QTRY_VERIFY(!e.drawer());
+        QTest::qWait(300);
+
+        // + Add, its runner, and its PR's next step.
+        e.tap("queueAdd", e.section(e.api));
+        QTRY_COMPARE(e.daemon.asked.size(), 4);
+        QVERIFY(asked(3, "queue_template"));
+        e.tap("queueRunnerButton", e.section(e.api));
+        QTRY_COMPARE(e.daemon.asked.size(), 5);
+        QVERIFY(asked(4, "queue_stop"));
+        e.tap("queueStackPr:qlog1");
+        QTRY_COMPARE(e.daemon.asked.size(), 6);
+        QVERIFY(asked(5, "queue_rerun_ci", "qlog1"));
+        QCOMPARE(e.text("queueStackPr:qlog1"), QString("Re-running CI…"));
+        e.host->setProperty("root", e.docs);
+        e.settle();
+        if (e.daemon.waiting[5]) e.daemon.waiting[5]->reply({{"ok", false}, {"error", "GitHub refused: too old to re-run"}});
+        QTRY_COMPARE(e.text("queueStackPrProblem:qlog1"), QString("GitHub refused: too old to re-run"));
     }
 
     // Accept & start next: the accept's answer comes after another
     // repository's item was opened, and the next phase is still its own's.
-    void allStartsTheNextPhaseInItsOwnRepository() {
+    void pageStartsTheNextPhaseInItsOwnRepository() {
         Everywhere e;
         e.threeRepos();
         e.daemon.set(e.docs, "qtwo1", "state", "review");
-        e.config->setBool("queue", "all_repos", true);
-        e.open();
-        e.tap("queueAllAction:" + e.docs + ":qtwo1");
+        e.openPage(1100, 1200);
+        QTRY_VERIFY(e.find("queueNeedsWhere:qtwo1"));
+        e.settle();
+        e.tap("queueNeedsWhere:qtwo1");
         QTRY_VERIFY(e.find("queueReviewAcceptNext"));
         QTest::qWait(300);
         e.tap("queueReviewAcceptNext");
         QTRY_COMPARE(e.daemon.asked.size(), 1);
-        QMetaObject::invokeMethod(e.panel, "openItem", Q_ARG(QVariant, e.api), Q_ARG(QVariant, "qexp1"), Q_ARG(QVariant, ""));
+        e.openItem(e.api, "qexp1");
         QTRY_VERIFY(e.drawer());
         e.daemon.ok(0);
         QTRY_COMPARE(e.daemon.asked.size(), 2);
@@ -3218,177 +3231,692 @@ private slots:
         QCOMPARE(e.daemon.asked[1]["id"].toString(), QString("qthr1"));
         for (const QJsonObject& r : std::as_const(e.daemon.asked)) QCOMPARE(r["cwd"].toString(), e.docs);
         QCOMPARE(e.view()->property("selected").toString(), QString("qexp1"));
+        // One drawer at a time.
+        int open = 0;
+        for (const QVariant& v : e.panel->property("views").toList())
+            if (v.value<QObject*>()->property("selected").toString().size()) ++open;
+        QCOMPARE(open, 1);
     }
 
-    // The focused pane changing moves, scrolls and closes nothing in All.
-    void allSitsStillAsTheFocusChanges() {
+    // While an answer is being typed for one repository's item, updates in
+    // another, in that one, and one that can't be had leave the draft, the
+    // drawer, the focus and the scroll position.
+    void pageKeepsADraftThroughUpdates() {
+        using M = ManyRepos;
         Everywhere e;
         e.threeRepos();
-        e.config->setBool("queue", "all_repos", true);
-        e.open(360, 260);
-        QTRY_VERIFY(e.find("queueAllList"));
-        QQuickItem* flick = e.find("queueAllList");
-        const qreal bottom = flick->property("contentHeight").toReal() - flick->height();
-        QVERIFY(bottom > 60);
-        flick->setProperty("contentY", bottom);
-        QPointer<QQuickItem> row = e.find("queueAllEntry:" + e.docs + ":qtwo1");
-        QVERIFY(row);
-        const QPointF at = row->mapToScene({0, 0});
-        const int asked = e.daemon.overviews;
-        const QStringList lists = e.daemon.lists;
-        for (const QString& root : {e.api, QStringLiteral("/tmp"), QString(), e.docs}) {
-            e.focus(root, "pane " + root);
-            e.settle();
-            QVERIFY(row);  // the very same rows
-            QCOMPARE(row->mapToScene({0, 0}), at);
-            QCOMPARE(flick->property("contentY").toReal(), bottom);
-        }
-        QCOMPARE(e.daemon.overviews, asked);
-        QCOMPARE(e.daemon.lists, lists);
-        // With a drawer open, and with a repository's whole queue.
-        e.tap("queueAllEntry:" + e.docs + ":qtwo1");
-        QTRY_VERIFY(e.drawer());
-        e.focus(e.api, "p");
+        e.openPage(1100, 420);
+        QTRY_VERIFY(e.section(e.docs) && e.find("queueNeedsCard:qexp1"));
         e.settle();
-        QVERIFY(e.drawer());
-        QCOMPARE(e.view()->property("selected").toString(), QString("qtwo1"));
-        QMetaObject::invokeMethod(e.panel, "showRepo", Q_ARG(QVariant, e.docs));
-        e.focus(e.web, "q");
-        e.settle();
-        QCOMPARE(e.view()->property("directory").toString(), e.docs);
-    }
-
-    // A repository with nothing left open drops off; the others, and the
-    // drawer open on one of them, stay.
-    void allDropsARepositoryWithNothingOpen() {
-        Everywhere e;
-        e.threeRepos();
-        e.config->setBool("queue", "all_repos", true);
-        e.open(1100);
-        e.tap("queueAllEntry:" + e.api + ":qexp1");
+        e.openItem(e.api, "qexp1");
         QTRY_VERIFY(e.drawer());
+        QTest::qWait(300);
+        e.tap("queueAnswer");
+        e.type("semi");
+        QQuickItem* flick = e.find("queuePage");
+        const qreal y = 120;
+        QVERIFY(flick->property("contentHeight").toReal() - flick->height() > y);
+        flick->setProperty("contentY", y);
+        QPointer<QQuickItem> focus = e.window->activeFocusItem(), card = e.find("queueNeedsCard:qlim1");
+        QVERIFY(focus && card);
+        auto same = [&] {
+            return e.drawer() && e.text("queueAnswer") == "semi" && flick->property("contentY").toReal() == y
+                   && e.window->activeFocusItem() == focus;
+        };
+        QVERIFY(same());
+        e.daemon.items[e.web] << M::item("qnew1", "New here", "review", {{"task", "t9"}, {"review_round", 1}});
+        e.daemon.changed(e.web);
+        QTRY_VERIFY(e.find("queueNeedsCard:qnew1"));
+        e.settle();
+        QVERIFY(same());
+        QVERIFY(card);  // the other repository's cards weren't made anew
+        e.daemon.add("aardvark", {M::item("qaar1", "First by name", "running", {{"task", "t8"}})});
+        e.daemon.changed(e.daemon.roots.last());
+        QTRY_COMPARE(e.sections().size(), 4);
+        e.daemon.set(e.api, "qlim1", "title", "Rate limits, again");
+        e.settle();
+        QVERIFY(same());
+        // Done elsewhere: that section goes, and nothing else.
         e.daemon.items[e.docs] = {};
         e.daemon.changed(e.docs);
-        QTRY_VERIFY(!e.find("queueAllRepo:" + e.docs));
-        QVERIFY(e.find("queueAllRepo:" + e.web) && e.drawer());
-        // The one whose drawer is open: its item is gone, so the drawer is too.
-        e.daemon.items[e.api] = {};
+        QTRY_VERIFY(!e.section(e.docs));
+        e.settle();
+        QVERIFY(same());
+        // Its own queue can't be read for a moment.
+        e.daemon.unreadable << e.api;
         e.daemon.changed(e.api);
-        QTRY_VERIFY(!e.find("queueAllRepo:" + e.api));
-        QTRY_VERIFY(!e.drawer());
-        QVERIFY(e.find("queueAllRepo:" + e.web));
-    }
-
-    // Each open PR is an entry with its card's headline and button, View PR
-    // beside it; one that can't be asked about says what it last did, and when.
-    void allHasEachOpenPr_data() { allListsEveryRepository_data(); }
-    void allHasEachOpenPr() {
-        QFETCH(int, width);
-        using M = ManyRepos;
-        Everywhere e;
-        e.threeRepos();
-        e.daemon.addPr(e.web, "qrel1", "Release notes", 37, {{"pr", M::pr(37, "app-tests", "FAILURE")}});
-        e.daemon.addPr(e.web, "qkey1", "Shortcuts", 38, {{"pr", M::pr(38, "app-tests", "")}});
-        e.daemon.addPr(e.api, "qlog1", "Request log", 12, {{"pr", M::pr(12, "build", "SUCCESS")}});
-        QJsonObject clash = M::pr(13, "build", "SUCCESS");
-        clash["merge_state"] = "DIRTY";
-        clash["mergeable"] = "CONFLICTING";
-        e.daemon.addPr(e.api, "qkeys", "API keys", 13, {{"pr", clash}});
-        e.daemon.addPr(e.docs, "qidx1", "New index", 5, {{"status", "unknown"}, {"next_action", "refresh"}, {"reason", "GitHub can't be asked"}});
-        e.daemon.known["qidx1"] = QJsonObject{
-            {"at", QDateTime::currentDateTimeUtc().addSecs(-2 * 3600 - 60).toString(Qt::ISODate)},
-            {"integration", QJsonObject{{"status", "published"}, {"next_action", "none"}, {"accepted", QJsonObject{{"commit", "f00dfeed"}}},
-                                        {"base", QJsonObject{{"onto", "main"}}}, {"pr", M::pr(5, "spelling", "FAILURE")}}}};
-        e.config->setBool("queue", "all_repos", true);
-        e.open(width, 1000);
-        const QString rel = e.web + ":qrel1", key = e.web + ":qkey1", log = e.api + ":qlog1", keys = e.api + ":qkeys", idx = e.docs + ":qidx1";
-        QTRY_COMPARE(e.text("queueAllTitle:" + rel), QString("PR #37 · Release notes"));
-        const QList<QStringList> want{{rel, "CI failed · app-tests", "Fix with an agent"}, {key, "CI running", "View PR"},
-                                      {log, "All checks passed · Ready to merge", "View PR"}, {keys, "Conflict with main", "Fix with an agent"},
-                                      {idx, "CI failed · spelling", "Refresh"}};
-        for (const QStringList& w : want) {
-            QCOMPARE(e.text("queueAllStatus:" + w[0]), w[1]);
-            QCOMPARE(e.text("queueAllAction:" + w[0]), w[2]);
-            // View PR is there once, whichever button it is.
-            QCOMPARE(!!e.find("queueAllViewPr:" + w[0]), w[2] != "View PR");
-            // Its buttons are inside the list.
-            for (const char* b : {"queueAllAction:", "queueAllViewPr:"})
-                if (QQuickItem* i = e.find(b + w[0])) QVERIFY(i->mapToItem(e.host, QPointF(i->width(), 0)).x() <= width);
-        }
-        QCOMPARE(e.text("queueAllChecked:" + idx), QString("Last checked 2h ago"));
-        QVERIFY(!e.find("queueAllChecked:" + rel));
-        e.settle();
-        e.shot(QString("all-prs-%1").arg(width));
-
-        e.tap("queueAllViewPr:" + rel);
-        QTRY_COMPARE(e.urls.urls, QStringList{"https://example.invalid/pull/37"});
-        e.tap("queueAllAction:" + log);
-        QTRY_COMPARE(e.urls.urls.size(), 2);
-        QCOMPARE(e.urls.urls.last(), QString("https://example.invalid/pull/12"));
-        QVERIFY(e.daemon.asked.isEmpty());
-        // A click opens what its card opens.
-        e.tap("queueAllTitle:" + keys);
+        QTRY_COMPARE(e.text("queueError", e.section(e.api)), QString("Can't read the queue there"));
+        e.daemon.unreadable.clear();
+        e.daemon.changed(e.api);
         QTRY_VERIFY(e.drawer());
-        QCOMPARE(e.view()->property("selected").toString(), QString("qkeys"));
-        QCOMPARE(e.daemon.lists.last(), e.api);
         e.settle();
-        e.shot(QString("all-pr-drawer-%1").arg(width));
-        // Merged: the entry goes.
-        e.tap("queueDrawerClose");
-        e.daemon.stacks[e.docs] = QJsonArray{e.daemon.stacks[e.docs][0]};
-        e.daemon.changed(e.docs);
-        QTRY_VERIFY(!e.find("queueAllEntry:" + idx));
+        QCOMPARE(e.text("queueAnswer"), QString("semi"));
+        QCOMPARE(e.daemon.asked.size(), 0);
     }
 
-    // Accepted work with no PR has its card's status and button: the fix is
-    // started in its own repository, then its agent is where to go.
-    void allSaysAcceptedWorkAsItsCard_data() { allListsEveryRepository_data(); }
-    void allSaysAcceptedWorkAsItsCard() {
-        QFETCH(int, width);
+    // The one it was opened for, even with nothing open, then by name; work
+    // starting in the last one, or a new one's, moves none of them.
+    void pageKeepsItsOrder() {
         using M = ManyRepos;
         Everywhere e;
         e.threeRepos();
-        e.daemon.addAccepted(e.api, "simp1", "Import from CSV", {{"candidate", M::conflict()}});
-        e.daemon.addAccepted(e.docs, "sgls1", "Glossary", {});
-        e.config->setBool("queue", "all_repos", true);
-        e.open(width, 900);
-        const QString imp = e.api + ":simp1", gls = e.docs + ":sgls1", button = "queueAllAction:" + imp;
-        QTRY_COMPARE(e.text("queueAllStatus:" + imp), QString("Conflict with main · 1 file"));
-        QCOMPARE(e.text(button), QString("Fix with an agent"));
-        QCOMPARE(e.text("queueAllStatus:" + gls), QString("Accepted, ready for a PR"));
-        QCOMPARE(e.text("queueAllAction:" + gls), QString("Open PR"));
-        QVERIFY(!e.find("queueAllViewPr:" + imp));
-        QQuickItem* b = e.find(button);
-        QVERIFY(b->mapToItem(e.host, QPointF(b->width(), 0)).x() <= width);
+        const QString last = e.daemon.add("Zebra", {M::item("qzeb1", "Stripes", "ready")});
+        e.web = e.daemon.add("nothing-here", {});
+        e.openPage(1100, 1500);
+        const QStringList want{e.web, e.daemon.roots[0], e.docs, e.api, last};
+        QTRY_COMPARE(e.sections(), want);
+        QTRY_VERIFY(e.find("queueAdd", e.section(e.web)));  // nothing's open there, and still
+        QVERIFY(!e.find("queueEmptyState"));
+        e.daemon.set(last, "qzeb1", "state", "running");
+        QTRY_VERIFY(e.text("queueTotals").startsWith("4 running"));
         e.settle();
-        e.shot(QString("all-conflict-%1").arg(width));
-
-        e.tap(button);
+        QCOMPARE(e.sections(), want);
+        e.tap("queueAdd", e.section(e.web));
         QTRY_COMPARE(e.daemon.asked.size(), 1);
-        QCOMPARE(e.daemon.asked[0]["action"].toString(), QString("queue_start_fix"));
-        QCOMPARE(e.daemon.asked[0]["id"].toString(), QString("simp1"));
-        QCOMPARE(e.daemon.asked[0]["cwd"].toString(), e.api);
-        e.daemon.ok(0, {{"existing", true}, {"pane", "p9"}});
-
-        e.daemon.say(e.api, "simp1", {{"fix_pane", "p9"}});
-        QTRY_COMPARE(e.text(button), QString("Go to agent"));
-        QCOMPARE(e.text("queueAllStatus:" + imp), QString("Conflict with main · 1 file"));
-        e.settle();
-        e.shot(QString("all-conflict-agent-%1").arg(width));
-        // The same stack's card, in its own queue.
-        e.tap("queueAllRepo:" + e.api);
-        QTRY_VERIFY(!e.find("queueAllList"));
-        e.settle();
-        e.shot(QString("card-conflict-agent-%1").arg(width));
-        e.daemon.say(e.api, "simp1", {{"fix_pane", QJsonValue()}});
-        e.settle();
-        e.shot(QString("card-conflict-%1").arg(width));
+        QCOMPARE(e.daemon.asked[0]["cwd"].toString(), e.web);
+        // A drag is among one repository's own: its reorder goes there.
+        QCOMPARE(e.find("queueStation:qzeb1", e.section(last)) != nullptr, true);
+        QVERIFY(!e.find("queueStation:qzeb1", e.section(e.api)));
+        // Nothing left open there: it goes; the one the page is for never does.
+        e.daemon.items[last] = {};
+        e.daemon.changed(last);
+        QTRY_COMPARE(e.sections(), want.mid(0, 4));
     }
 
-    // What a fix's agent is doing, under what it's fixing, in All, on the card
-    // and in the drawer. At work, nothing there asks for you; waiting, Go to
+    // One that can't be read says so in its section, one that's slow says that,
+    // and the others show and work meanwhile.
+    void pageShowsTheOthersWhenOneCantBeRead() {
+        Everywhere e;
+        e.threeRepos();
+        e.daemon.unreadable << e.docs;
+        e.daemon.silent << e.api;
+        e.openPage(1100, 1200);
+        QTRY_VERIFY(e.section(e.docs));
+        QTRY_COMPARE(e.text("queueError", e.section(e.docs)), QString("Can't read the queue there"));
+        QTRY_COMPARE(e.text("queueReading", e.section(e.api)), QString("Still reading this queue…"));
+        QCOMPARE(e.text("queueSectionName", e.section(e.docs)), QString("handbook"));
+        QVERIFY(e.find("queueStation:qtim1", e.section(e.web)));
+        e.shot("page-unreadable");
+        e.tap("queueReady:qdra1");
+        QTRY_COMPARE(e.daemon.asked.size(), 1);
+        QCOMPARE(e.daemon.asked[0]["cwd"].toString(), e.web);
+        // Each once it can be.
+        e.daemon.unreadable.clear();
+        e.daemon.changed(e.docs);
+        QTRY_VERIFY(e.find("queueStation:qtwo1", e.section(e.docs)));
+        QVERIFY(e.text("queueError", e.section(e.docs)).isEmpty());
+        // Read before, and now it can't be, and it's off the list: still there.
+        e.daemon.unreadable << e.docs;
+        e.daemon.unlisted << e.docs;
+        e.daemon.changed(e.docs);
+        QTRY_VERIFY(!e.text("queueError", e.section(e.docs)).isEmpty());
+        e.settle();
+        QVERIFY(e.section(e.docs));
+    }
+
+    // Past runs: one folded list, newest first, each with its repository's.
+    void pageHasOneListOfPastRuns() {
+        using M = ManyRepos;
+        Everywhere e;
+        e.web = e.daemon.add("cortland-linux", {M::item("qold1", "Older", "done", {{"finished", "2026-12-01T10:00:00Z"}}),
+                                                M::item("qrun1", "Now", "running", {{"task", "t"}}),
+                                                M::item("qold3", "Oldest", "dropped", {{"finished", "2026-11-01T10:00:00Z"}})});
+        e.api = e.daemon.add("orchard-api", {M::item("qold2", "Newer", "done", {{"finished", "2026-12-20T10:00:00Z"}}),
+                                             M::item("qrun2", "Too", "running", {{"task", "t"}})});
+        e.openPage(1100, 1000);
+        QTRY_COMPARE(e.text("queuePastCount"), QString("3"));
+        e.settle();
+        QVERIFY(!e.find("queuePastRun:qold1"));
+        e.tap("queuePastToggle");
+        QTRY_VERIFY(e.find("queuePastRun:qold1") && e.find("queuePastRun:qold2") && e.find("queuePastRun:qold3"));
+        QCOMPARE(e.text("queuePastRunMeta:qold2"), QString("orchard-api · qold2 · Done · Dec 20, 2026"));
+        QCOMPARE(e.text("queuePastRunMeta:qold1"), QString("cortland-linux · qold1 · Done · Dec 1, 2026"));
+        e.settle();
+        auto y = [&](const QString& id) { return e.find("queuePastRun:" + id)->mapToScene({0, 0}).y(); };
+        QVERIFY(y("qold2") < y("qold1") && y("qold1") < y("qold3"));
+        e.shot("page-past");
+        e.tap("queuePastRunMeta:qold2");
+        QTRY_VERIFY(e.drawer());
+        QCOMPARE(e.view()->property("directory").toString(), e.api);
+        QVERIFY(e.view()->property("pastSelected").toBool());
+    }
+
+    // Nothing open anywhere: the empty queue's message, for the repository the
+    // page was opened for.
+    void pageWithNothingOpen() {
+        Everywhere e;
+        e.web = e.daemon.add("cortland-linux", {});
+        e.api = e.daemon.add("orchard-api", {});
+        e.openPage();
+        QTRY_VERIFY(e.find("queueEmptyState"));
+        QCOMPARE(e.sections(), QStringList{e.web});
+        QVERIFY(!e.find("queueRunnerButton") && !e.find("queueAdd"));
+        e.settle();
+        e.shot("page-nothing-open");
+        e.tap("queueEmptyAdd");
+        QTRY_COMPARE(e.daemon.asked.size(), 1);
+        QCOMPARE(e.daemon.asked[0]["action"].toString(), QString("queue_template"));
+        QCOMPARE(e.daemon.asked[0]["cwd"].toString(), e.web);
+        e.tap("queuePlanWithAgent");
+        QTRY_COMPARE(e.asks.agents.size(), 1);
+        QCOMPARE(e.asks.agents[0][0].toString(), e.web);
+        // Work starts elsewhere: that's there, and this one keeps its + Add.
+        e.daemon.items[e.api] = {ManyRepos::item("qone1", "One", "ready")};
+        e.daemon.changed(e.api);
+        QTRY_VERIFY(e.section(e.api));
+        QTRY_VERIFY(!e.find("queueEmptyState") && e.find("queueAdd", e.section(e.web)));
+    }
+
+    // Opened from a pane that's in no repository: said only when nothing else
+    // is there to show.
+    void pageOpenedOutsideOfARepository() {
+        Everywhere e;
+        e.threeRepos();
+        const QString first = e.web;
+        e.web = e.dir.filePath("plain");
+        QVERIFY(QDir().mkpath(e.web));
+        e.openPage(1100, 1200);
+        QTRY_COMPARE(e.sections(), (QStringList{first, e.docs, e.api}));
+        QTRY_VERIFY(!e.find("queueError"));
+        e.daemon.unlisted = e.daemon.roots;
+        for (const QString& r : std::as_const(e.daemon.roots)) e.daemon.items[r] = {};
+        for (const QString& r : std::as_const(e.daemon.roots)) e.daemon.changed(r);
+        QTRY_COMPARE(e.sections(), QStringList());
+        QTRY_COMPARE(e.text("queueError"), "Not in a git repository: " + e.web);
+    }
+
+    // An item that's opened from outside (a notification, a pane's header), in
+    // a repository the page has nothing of: there, or said to be gone.
+    void pageOpensAnItemOfAnyRepository() {
+        Everywhere e;
+        e.threeRepos();
+        e.openPage(1100, 1200);
+        QTRY_VERIFY(e.section(e.docs));
+        e.openItem(e.docs, "qtwo1");
+        QTRY_VERIFY(e.drawer());
+        QCOMPARE(e.view()->property("directory").toString(), e.docs);
+        e.openItem(e.api, "qgone");
+        QTRY_COMPARE(e.text("queueNoticeText"), QString("orchard-api: That isn't open any more."));
+        QVERIFY(!e.drawer());
+        e.tap("queueNoticeFloat");
+        QTRY_VERIFY(!e.find("queueNoticeText"));
+        const QString idle = e.daemon.add("idle", {ManyRepos::item("qold1", "Older", "done", {{"finished", "2026-12-01T10:00:00Z"}})});
+        e.openItem(idle, "qold9");
+        QTRY_COMPARE(e.text("queueNoticeText"), QString("idle: That isn't open any more."));
+        QCOMPARE(e.sections().first(), e.web);
+    }
+
+    // --- folded repositories ---------------------------------------------------------------------------
+
+    // Its dots as they show: "d" done, "o" hollow, else the role it's at.
+    static QStringList dots(Everywhere& e, const QString& id) {
+        QMap<qreal, QString> at;
+        std::function<void(QQuickItem*)> look = [&](QQuickItem* in) {
+            if (in->objectName() == "queueStepDot") {
+                const QString role = in->property("role").toString(), kind = in->property("kind").toString();
+                at[in->mapToScene({0, 0}).x()] = role == "done" ? "d" : role == "waiting" && kind == "ring" ? "o" : role;
+            }
+            for (QQuickItem* c : in->childItems()) look(c);
+        };
+        if (QQuickItem* steps = e.find("queueRowSteps:" + id)) look(steps);
+        return at.values();
+    }
+    static QString spoken(QQuickItem* i) {
+        QAccessibleInterface* a = i ? QAccessible::queryAccessibleInterface(i) : nullptr;
+        return a ? a->text(QAccessible::Name) : QString();
+    }
+
+    void pageFoldsARepository_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("pane") << 1100;
+        QTest::newRow("narrow pane") << 480;
+        QTest::newRow("thin pane") << 300;
+    }
+    void pageFoldsARepository() {
+        QFETCH(int, width);
+        const bool wide = width >= 620;
+        Everywhere e;
+        e.threeRepos();
+        e.daemon.set(e.web, "qtim1", "title", "Queue drawer timeline, with a title that is much longer than any row has room for beside its steps");
+        e.daemon.items[e.web] << ManyRepos::item("qfix1", "Shorter", "running", {{"fix_of", "qsig1"}, {"task", "t7"}});
+        e.daemon.addPr(e.web, "qrel1", "Release notes", 37, {});
+        e.openPage(width, 1900);
+        QTRY_VERIFY(e.section(e.web) && e.section(e.docs) && e.section(e.api));
+        e.settle();
+        // Open is the default.
+        QVERIFY(!e.find("queueFoldedRows"));
+        QVERIFY(e.find("queueTracksSection", e.section(e.web)));
+        QCOMPARE(spoken(e.find("queueFold", e.section(e.web))), QString("Fold cortland-linux"));
+        e.tap("queueFold", e.section(e.web));
+        QTRY_VERIFY(e.find("queueFoldedRows", e.section(e.web)));
+        e.settle();
+        // Only that one, its runner and + Add away with its tracks; the cards stay.
+        QVERIFY(!e.find("queueTracksSection", e.section(e.web)));
+        QVERIFY(!e.find("queueAdd", e.section(e.web)) && !e.find("queueNarrowAdd", e.section(e.web)));
+        QVERIFY(e.find("queueTracksSection", e.section(e.api)) && e.find("queueTracksSection", e.section(e.docs)));
+        for (const char* card : {"queueNeedsCard:qexp1", "queueNeedsCard:qlim1", "queueNeedsCard:qrel1"}) QVERIFY(e.find(card));
+        QCOMPARE(e.text("queueFoldedCount"), QString("3 running"));
+        QCOMPARE(e.text("queueFoldedDrafts"), QString("1 draft"));
+        QVERIFY(!e.find("queueRow:qdra1"));
+        // Each row's words, dots and what's read out.
+        QCOMPARE(dots(e, "qtim1"), (QStringList{"running", "o", "o", "o", "o"}));
+        QCOMPARE(dots(e, "qrea1"), (QStringList{"o", "o", "o", "o", "o"}));
+        QCOMPARE(dots(e, "qrel1"), (QStringList{"d", "d", "d", "d", "d"}));
+        QCOMPARE(e.text("queueRowStatus:qrel1"), QString("PR #37 open"));
+        QVERIFY(e.text("queueRowStatus:qsig1").startsWith("Fixing what the reviewer found · round 3"));
+        QCOMPARE(e.text("queueRowFixes:qsig1:text"), QString("1 fix open"));
+        QCOMPARE(spoken(e.find("queueRow:qsig1")), "Sign-in message, " + e.text("queueRowStatus:qsig1") + ", step: Work");
+        QCOMPARE(spoken(e.find("queueRow:qrea1")), "Shorter names, " + e.text("queueRowStatus:qrea1") + ", not started");
+        // The steps are named once, over their dots, and nothing runs into them.
+        QQuickItem* names = e.find("queueStepNames", e.section(e.web));
+        QVERIFY(names);
+        QQuickItem* title = e.find("queueRowTitle:qtim1");
+        QVERIFY(title->property("truncated").toBool());
+        QVERIFY(spoken(e.find("queueRow:qtim1")).contains("any row has room for"));
+        for (const char* id : {"qtim1", "qsig1", "qrea1", "qrel1"}) {
+            QQuickItem* steps = e.find(QString("queueRowSteps:") + id);
+            QCOMPARE(steps->mapToScene({0, 0}).x(), names->mapToScene({0, 0}).x());
+            QVERIFY(steps->mapToScene({steps->width(), 0}).x() <= width);
+            QVERIFY(steps->mapToScene({0, 0}).y() > names->mapToScene({0, 0}).y());
+            for (const char* part : {"queueRowTitle:", "queueRowStatus:"}) {
+                QQuickItem* t = e.find(QLatin1String(part) + QLatin1String(id));
+                const QRectF a = t->mapRectToScene({0, 0, t->width(), t->height()}), b = steps->mapRectToScene({0, 0, steps->width(), steps->height()});
+                QVERIFY2(!a.intersects(b), part);
+            }
+        }
+        e.shot(QString("fold-one-%1").arg(width));
+        // A stack with its phase, in the same columns.
+        e.tap("queueFold", e.section(e.docs));
+        QTRY_COMPARE(e.text("queueRowPhase:sbook"), QString("2 of 5"));
+        e.settle();
+        QCOMPARE(e.text("queueRowTitle:sbook"), QString("The handbook"));
+        QCOMPARE(dots(e, "sbook"), (QStringList{"running", "o", "o", "o", "o"}));
+        QCOMPARE(e.find("queueRowSteps:sbook")->mapToScene({0, 0}).x(), names->mapToScene({0, 0}).x());
+        QVERIFY(spoken(e.find("queueRow:sbook")).startsWith("The handbook, 2 of 5, Working"));
+        QVERIFY(!e.find("queueFoldedDrafts", e.section(e.docs)));  // its later phases aren't pieces of their own
+        e.shot(QString("fold-two-of-three-%1").arg(width));
+        // And open again.
+        e.tap("queueFold", e.section(e.web));
+        QTRY_VERIFY(e.find("queueTracksSection", e.section(e.web)));
+        QVERIFY(e.find(wide ? "queueStation:qtim1" : "queueLooseLine:qtim1", e.section(e.web)));
+        QVERIFY(e.find("queueFoldedRows", e.section(e.docs)));
+        QCOMPARE(e.daemon.asked.size(), 0);
+    }
+
+    // Fold all, then Open all; and each repository as it was left, in a page
+    // made anew as after a restart.
+    void pageFoldsAllAndRemembers() {
+        Everywhere e;
+        e.threeRepos();
+        e.openPage(1100, 1100);
+        QTRY_VERIFY(e.section(e.docs) && e.section(e.api));
+        e.settle();
+        const QStringList all{e.web, e.docs, e.api};
+        auto settings = [&] {
+            QFile f(e.dir.filePath("config.toml"));
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        const QByteArray before = settings();
+        auto folded = [&] {
+            QStringList out;
+            for (const QString& r : all)
+                if (e.section(r) && e.section(r)->property("folded").toBool()) out << r;
+            return out;
+        };
+        QCOMPARE(e.text("queueFoldAllText"), QString("Fold all"));
+        e.tap("queueFold", e.section(e.docs));
+        QTRY_COMPARE(folded(), QStringList{e.docs});
+        QCOMPARE(e.text("queueFoldAllText"), QString("Fold all"));  // not all yet
+        e.tap("queueFoldAll");
+        QTRY_COMPARE(folded(), all);
+        QCOMPARE(e.text("queueFoldAllText"), QString("Open all"));
+        QVERIFY(e.find("queueNeedsCard:qexp1") && e.find("queueNeedsCard:qlim1"));
+        QCOMPARE(dots(e, "qexp1"), (QStringList{"blocked", "o", "o", "o", "o"}));
+        QCOMPARE(dots(e, "qlim1"), (QStringList{"d", "d", "d", "review", "o"}));
+        e.settle();
+        e.shot("fold-all");
+        e.tap("queueFold", e.section(e.api));
+        QTRY_COMPARE(folded(), (QStringList{e.web, e.docs}));
+
+        // Restarted: as they were, and a new one is open.
+        e.window.reset();
+        const QString fresh = e.daemon.add("brand-new", {ManyRepos::item("qnew1", "First", "ready")});
+        e.openPage(1100, 1100);
+        QTRY_VERIFY(e.section(fresh) && e.find("queueStation:qnew1"));
+        QTRY_COMPARE(folded(), (QStringList{e.web, e.docs}));
+        QVERIFY(e.find("queueStation:qlim1", e.section(e.api)));
+        e.tap("queueFoldAll");
+        QTRY_COMPARE(e.text("queueFoldAllText"), QString("Open all"));
+        e.tap("queueFoldAll");
+        QTRY_VERIFY(folded().isEmpty());
+        QCOMPARE(e.text("queueFoldAllText"), QString("Fold all"));
+        e.window.reset();
+        e.openPage(1100, 1100);
+        QTRY_VERIFY(e.section(e.docs));
+        QVERIFY(folded().isEmpty());
+        QCOMPARE(settings(), before);  // it isn't one
+
+        // With one repository there's nothing to fold all of.
+        Everywhere one;
+        one.web = one.daemon.add("only", {ManyRepos::item("qaaa1", "One", "ready")});
+        one.openPage();
+        QTRY_VERIFY(one.find("queueStation:qaaa1"));
+        QVERIFY(!one.find("queueFoldAll"));
+        one.tap("queueFold");
+        QTRY_VERIFY(one.find("queueRow:qaaa1"));
+    }
+
+    // Folded, a card's Accept and a row's drawer are still its own
+    // repository's, and accepted work opens as its card does.
+    void foldedRowsActInTheirOwnRepository() {
+        Everywhere e;
+        e.threeRepos();
+        // The same id in two repositories.
+        e.daemon.items[e.web] << ManyRepos::item("qlim1", "Another repository's", "running", {{"task", "t9"}});
+        e.daemon.addPr(e.docs, "qrel1", "Release notes", 37, {});
+        e.daemon.addAccepted(e.docs, "sgls1", "Glossary", {});
+        e.openPage(1100, 1900);
+        QTRY_VERIFY(e.section(e.docs) && e.section(e.api));
+        e.tap("queueFoldAll");
+        QTRY_VERIFY(e.find("queueRow:qlim1", e.section(e.api)));
+        e.settle();
+        e.tap("queueNeedsAccept:qlim1");
+        QTRY_COMPARE(e.daemon.asked.size(), 1);
+        QCOMPARE(e.daemon.asked[0]["action"].toString(), QString("queue_accept"));
+        QCOMPARE(e.daemon.asked[0]["id"].toString(), QString("qlim1"));
+        QCOMPARE(e.daemon.asked[0]["cwd"].toString(), e.api);
+        e.daemon.ok(0);
+        e.settle();
+        auto opens = [&](const QString& row, const QString& root, const QString& id) {
+            e.tap(row, e.section(root));
+            QTRY_VERIFY(e.drawer());
+            QCOMPARE(e.view()->property("directory").toString(), root);
+            QCOMPARE(e.view()->property("selected").toString(), id);
+            QTest::qWait(300);
+            QVERIFY(e.section(root)->property("folded").toBool());
+            e.tap("queueDrawerClose");
+            QTRY_VERIFY(!e.drawer());
+            QTest::qWait(300);
+        };
+        opens("queueRowTitle:qlim1", e.api, "qlim1");
+        opens("queueRowTitle:qlim1", e.web, "qlim1");
+        opens("queueRowStatus:sbook", e.docs, "qtwo1");  // its current phase
+        opens("queueRowTitle:qrel1", e.docs, "qrel1");
+        // An accepted stack's last phase, from its card and from its row.
+        e.tap("queueNeedsWhere:sgls1");
+        QTRY_VERIFY(e.drawer());
+        QCOMPARE(e.view()->property("selected").toString(), QString("qgls3"));
+        QTest::qWait(300);
+        e.tap("queueDrawerClose");
+        QTRY_VERIFY(!e.drawer());
+        QTest::qWait(300);
+        opens("queueRowTitle:sgls1", e.docs, "qgls3");
+        // It answers from its drawer, to its own worker.
+        e.tap("queueRowTitle:qexp1");
+        QTRY_VERIFY(e.drawer());
+        QTest::qWait(300);
+        e.tap("queueAnswer");
+        e.type("commas");
+        e.tap("queueSendAnswer");
+        QTRY_COMPARE(e.daemon.asked.size(), 2);
+        QCOMPARE(e.daemon.asked[1]["pane_id"].toString(), QString("p3"));
+        e.tap("queueDrawerClose");
+        QTRY_VERIFY(!e.drawer());
+        QTest::qWait(300);
+        // A double click on a card's button is one push, and opens nothing.
+        e.tap("queueStackPr:sgls1");
+        e.tap("queueStackPr:sgls1");
+        QTRY_COMPARE(e.daemon.asked.size(), 3);
+        QCOMPARE(e.daemon.asked[2]["cwd"].toString(), e.docs);
+        e.settle();
+        QVERIFY(!e.drawer());
+        QCOMPARE(e.daemon.asked.size(), 3);
+    }
+
+    // Its work moves on while it's folded: the same row, with its dots and
+    // status, from the first turn to its PR.
+    void foldedRowsFollowTheirItems() {
+        using M = ManyRepos;
+        Everywhere e;
+        e.threeRepos();
+        e.openPage(1100, 1900);
+        QTRY_VERIFY(e.section(e.docs));
+        e.tap("queueFoldAll");
+        QTRY_VERIFY(e.find("queueRow:qrea1"));
+        e.settle();
+        QCOMPARE(dots(e, "qrea1"), (QStringList{"o", "o", "o", "o", "o"}));
+        const QJsonObject working = M::step("Working", 3);
+        e.daemon.set(e.web, "qrea1", "step", working);
+        e.daemon.set(e.web, "qrea1", "state", "running");
+        QTRY_COMPARE(dots(e, "qrea1"), (QStringList{"running", "o", "o", "o", "o"}));
+        QPointer<QQuickItem> row = e.find("queueRow:qrea1");
+        QVERIFY(e.text("queueRowStatus:qrea1").startsWith("Working · 3m"));
+        QCOMPARE(e.text("queueFoldedCount", e.section(e.web)), QString("3 running"));
+        e.daemon.set(e.web, "qrea1", "step", M::step("Running the checks", 1));
+        e.daemon.set(e.web, "qrea1", "state", "checking");
+        QTRY_COMPARE(dots(e, "qrea1"), (QStringList{"d", "running", "o", "o", "o"}));
+        QVERIFY(e.text("queueRowStatus:qrea1").startsWith("Running the checks · 1m"));
+        e.daemon.set(e.web, "qrea1", "agent_review", "reviewing");
+        e.daemon.set(e.web, "qrea1", "checks", "pass");
+        e.daemon.set(e.web, "qrea1", "state", "review");
+        QTRY_COMPARE(dots(e, "qrea1"), (QStringList{"d", "d", "review", "o", "o"}));
+        e.daemon.set(e.web, "qrea1", "step", M::step("Fixing what the reviewer found", 2, 2));
+        e.daemon.set(e.web, "qrea1", "agent_review", "");
+        e.daemon.set(e.web, "qrea1", "state", "running");
+        QTRY_COMPARE(dots(e, "qrea1"), (QStringList{"running", "o", "o", "o", "o"}));
+        QVERIFY(e.text("queueRowStatus:qrea1").contains("round 2"));
+        e.daemon.set(e.web, "qrea1", "step", M::step("Waiting for your review", 1, 2));
+        e.daemon.set(e.web, "qrea1", "state", "review");
+        QTRY_COMPARE(dots(e, "qrea1"), (QStringList{"d", "d", "d", "review", "o"}));
+        QVERIFY(e.find("queueNeedsCard:qrea1"));
+        QVERIFY(row);  // one row all along
+        // A stack goes on to its next phase.
+        e.daemon.set(e.docs, "qtwo1", "state", "done");
+        QTRY_COMPARE(e.text("queueRowPhase:sbook"), QString("3 of 5"));
+        QCOMPARE(dots(e, "sbook"), (QStringList{"o", "o", "o", "o", "o"}));
+    }
+
+    // Folding, that repository or all of them, leaves an open drawer and the
+    // answer being typed in it.
+    void foldingKeepsADraft() {
+        Everywhere e;
+        e.threeRepos();
+        e.openPage(1100, 1900);
+        QTRY_VERIFY(e.section(e.docs) && e.section(e.api));
+        e.settle();
+        e.openItem(e.api, "qexp1");
+        QTRY_VERIFY(e.drawer());
+        QTest::qWait(300);
+        e.tap("queueAnswer");
+        e.type("semi");
+        QPointer<QQuickItem> focus = e.window->activeFocusItem();
+        auto same = [&] {
+            return e.drawer() && e.view()->property("selected").toString() == "qexp1" && e.text("queueAnswer") == "semi"
+                   && e.window->activeFocusItem() == focus;
+        };
+        QVERIFY(focus && same());
+        e.tap("queueFold", e.section(e.api));
+        QTRY_VERIFY(e.find("queueRow:qexp1"));
+        e.settle();
+        QVERIFY(same());
+        e.shot("fold-drawer");
+        e.tap("queueFoldAll");
+        QTRY_VERIFY(e.find("queueRow:qtim1"));
+        e.settle();
+        QVERIFY(same());
+        e.tap("queueFoldAll");
+        QTRY_VERIFY(e.find("queueStation:qexp1"));
+        e.settle();
+        QVERIFY(same());
+        e.type("colons");
+        e.tap("queueSendAnswer");
+        QTRY_COMPARE(e.daemon.asked.size(), 1);
+        QCOMPARE(e.daemon.asked[0]["text"].toString(), QString("semicolons"));
+        QCOMPARE(e.daemon.asked[0]["pane_id"].toString(), QString("p3"));
+    }
+
+    // The sidebar is the focused pane's queue, with one line when others need
+    // you: how many, never its own, and gone with the last. A click opens the page.
+    void sidebarSaysWhatOthersNeed_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("sidebar at its default width") << 240;
+        QTest::newRow("sidebar") << 360;
+    }
+    void sidebarSaysWhatOthersNeed() {
+        QFETCH(int, width);
+        Everywhere e;
+        e.threeRepos();
+        e.open(width);
+        QTRY_VERIFY(e.find("queueLooseLine:qtim1"));
+        QTRY_COMPARE(e.text("queueOthersText"), QString("2 need you in other repos"));
+        QCOMPARE(e.text("sidebarQueueRepo"), QString("cortland-linux"));
+        QVERIFY(!e.find("queueScope"));
+        QQuickItem* line = e.find("queueOthers");
+        QCOMPARE(line->mapToScene({0, line->height()}).y(), qreal(e.window->height()));
+        e.shot(QString("sidebar-%1").arg(width));
+        QSignalSpy opened(e.host, SIGNAL(openQueue(QString)));
+        e.tap("queueOthersText");
+        QCOMPARE(opened.count(), 1);
+        QCOMPARE(opened.takeFirst()[0].toString(), e.web);
+        e.tap("sidebarQueueExpand");
+        QCOMPARE(opened.count(), 1);
+        QCOMPARE(opened[0][0].toString(), e.web);
+
+        // The one that needs you has the focus: not counted.
+        e.focus(e.api, "p");
+        QTRY_VERIFY(e.find("queueNeedsCard:qexp1"));
+        e.settle();
+        QVERIFY(!e.find("queueOthers"));
+        // Neither when it can't be read.
+        e.daemon.unreadable << e.api;
+        e.daemon.changed(e.api);
+        QTRY_VERIFY(!e.find("queueNeedsCard:qexp1"));
+        e.settle();
+        QVERIFY(!e.find("queueOthers"));
+        e.daemon.unreadable.clear();
+        e.focus(e.docs, "q");
+        QTRY_COMPARE(e.text("queueOthersText"), QString("2 need you in other repos"));
+        e.daemon.set(e.api, "qexp1", "state", "running");
+        QTRY_COMPARE(e.text("queueOthersText"), QString("1 needs you in another repo"));
+        e.daemon.set(e.docs, "qtwo1", "state", "review");  // its own
+        QTRY_COMPARE(e.panel->property("attention").toInt(), 2);
+        QCOMPARE(e.text("queueOthersText"), QString("1 needs you in another repo"));
+        e.daemon.set(e.api, "qlim1", "state", "done");
+        QTRY_VERIFY(!e.find("queueOthers"));
+        QCOMPARE(e.panel->property("attention").toInt(), 1);
+    }
+
+    // The badge counts every repository, also with another panel showing.
+    void badgeCountsEveryRepository() {
+        Everywhere e;
+        e.threeRepos();
+        e.open();
+        QTRY_COMPARE(e.host->property("queueAttention").toInt(), 2);
+        e.host->setProperty("panel", "files");
+        e.settle();
+        QVERIFY(!e.find("queueOthers"));
+        e.daemon.set(e.docs, "qtwo1", "state", "blocked");
+        QTRY_COMPARE(e.host->property("queueAttention").toInt(), 3);
+        e.focus(e.api, "p");
+        e.settle();
+        QCOMPARE(e.host->property("queueAttention").toInt(), 3);
+        e.daemon.set(e.api, "qexp1", "state", "done");
+        QTRY_COMPARE(e.host->property("queueAttention").toInt(), 2);
+    }
+
+    // `[queue] all_repos` from before: neither value changes anything, or is
+    // complained about, and it's left as it is.
+    void oldAllReposSettingChangesNothing_data() {
+        QTest::addColumn<QByteArray>("value");
+        QTest::newRow("true") << QByteArray("true");
+        QTest::newRow("false") << QByteArray("false");
+    }
+    void oldAllReposSettingChangesNothing() {
+        QFETCH(QByteArray, value);
+        const QByteArray toml = "[queue]\nall_repos = " + value + "\n";
+        for (const bool page : {false, true}) {
+            Everywhere e;
+            QFile f(e.dir.filePath("config.toml"));
+            QVERIFY(f.open(QIODevice::WriteOnly) && f.write(toml) == toml.size());
+            f.close();
+            QStringList said;
+            static QStringList* into = nullptr;
+            into = &said;
+            const QtMessageHandler was = qInstallMessageHandler([](QtMsgType t, const QMessageLogContext&, const QString& m) {
+                if (t != QtDebugMsg && t != QtInfoMsg) *into << m;
+            });
+            e.config = std::make_unique<Config>(f.fileName());
+            qInstallMessageHandler(was);
+            QCOMPARE(said, QStringList());
+            QVERIFY(e.config->queueEnabled());
+            e.threeRepos();
+            if (page) {
+                e.openPage(1100, 1200);
+                QTRY_COMPARE(e.sections(), (QStringList{e.web, e.docs, e.api}));
+            } else {
+                e.open();
+                QTRY_VERIFY(e.find("queueLooseLine:qtim1"));
+                QTRY_COMPARE(e.text("queueOthersText"), QString("2 need you in other repos"));
+                QVERIFY(!e.find("queueNeedsCard:qexp1"));
+            }
+            QVERIFY(f.open(QIODevice::ReadOnly));
+            QCOMPARE(f.readAll(), toml);
+        }
+    }
+
+    // A remote window has this machine's other queues nowhere: the page is the
+    // one repository, as it was, and the sidebar has no line.
+    void remoteWindowShowsOneRepository() {
+        {
+            Everywhere e;
+            e.threeRepos();
+            e.remote.insert("isRemote", true);
+            e.openPage(1100, 900);
+            QTRY_VERIFY(e.find("queueStation:qtim1"));
+            e.settle();
+            QCOMPARE(e.text("queueRepoName"), QString("cortland-linux · main"));
+            QVERIFY(e.find("queueTracksSection") && e.sections().isEmpty() && !e.find("queueNeedsCard:qexp1"));
+            QCOMPARE(e.daemon.overviews, 0);
+            QCOMPARE(QSet<QString>(e.daemon.lists.cbegin(), e.daemon.lists.cend()), QSet<QString>{e.web});
+            e.openItem(e.web, "qtim1");
+            QTRY_VERIFY(e.drawer());
+        }
+        Everywhere e;
+        e.threeRepos();
+        e.remote.insert("isRemote", true);
+        e.open();
+        e.settle();
+        QVERIFY(!e.find("queueOthers"));
+        QCOMPARE(e.daemon.overviews, 0);
+    }
+
+    // A repository's queue is read only while the page shows.
+    void hiddenPageReadsNothing() {
+        Everywhere e;
+        e.threeRepos();
+        e.openPage();
+        QTRY_VERIFY(e.section(e.docs));
+        e.settle();
+        e.host->setVisible(false);
+        e.settle();
+        e.daemon.lists.clear();
+        const int overviews = e.daemon.overviews;
+        e.daemon.set(e.docs, "qtwo1", "state", "review");
+        e.settle();
+        QCOMPARE(e.daemon.lists, QStringList());
+        QCOMPARE(e.daemon.overviews, overviews);
+        e.host->setVisible(true);
+        QTRY_VERIFY(e.find("queueNeedsCard:qtwo1"));
+    }
+
+    // What a fix's agent is doing, under what it's fixing, on the card and in
+    // the drawer. At work, nothing there asks for you; waiting, Go to
     // agent is the filled button. It changes with no answer from cortlandd.
-    void aFixsAgentSaysWhatItIsDoing_data() { allListsEveryRepository_data(); }
+    void aFixsAgentSaysWhatItIsDoing_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("sidebar") << 360;
+        QTest::newRow("page") << 1100;
+    }
     void aFixsAgentSaysWhatItIsDoing() {
         QFETCH(int, width);
         using M = ManyRepos;
@@ -3406,47 +3934,34 @@ private slots:
         e.daemon.addAccepted(e.api, "simp1", "Import from CSV", {{"candidate", M::conflict()}, {"fix_pane", "p9"}, {"fix_agent", unknown}});
         e.daemon.addPr(e.web, "qrel1", "Release notes", 37,
                        {{"pr", M::pr(37, "app-tests", "FAILURE")}, {"fix_pane", "p8"}, {"fix_agent", checks}});
-        e.config->setBool("queue", "all_repos", true);
-        e.open(width, 900);
-        const QString imp = e.api + ":simp1", rel = e.web + ":qrel1";
+        e.open(width, 1200);
+        if (width < 620) e.focus(e.api, "p");
         const auto filled = [&](const QString& button) { return e.find(button)->property("primary").toBool(); };
         const auto now = [&](const QJsonObject& a) { QueueEvents::instance()->notifyFix(e.api, "simp1", a); };
-
-        QTRY_COMPARE(e.text("queueAllAgent:" + rel), QString("An agent is fixing it · Running the checks · 4m"));
-        QCOMPARE(e.text("queueAllStatus:" + rel), QString("CI failed · app-tests"));
-        QCOMPARE(e.text("queueAllAgent:" + imp), QString("An agent is open on this fix"));
-        const int asked = e.daemon.overviews;
         struct Say { QJsonObject agent; QString text, name; bool fills; };
         const QList<Say> all{{working, "An agent is fixing it · Working · 12m", "working", false},
                              {checks, "An agent is fixing it · Running the checks · 4m", "checks", false},
                              {waiting, "The fix's agent is waiting for you · 3m", "waiting", true},
                              {unknown, "An agent is open on this fix", "unknown", true}};
-        for (const Say& s : all) {
-            now(s.agent);
-            QTRY_COMPARE(e.text("queueAllAgent:" + imp), s.text);
-            QCOMPARE(e.text("queueAllStatus:" + imp), QString("Conflict with main · 1 file"));
-            QCOMPARE(e.text("queueAllAction:" + imp), QString("Go to agent"));
-            QCOMPARE(filled("queueAllAction:" + imp), s.fills);
-            QQuickItem* line = e.find("queueAllAgent:" + imp);
-            QVERIFY(line->mapToItem(e.host, QPointF(line->width(), 0)).x() <= width);
-            e.settle();
-            e.shot(QString("all-%1-%2").arg(s.name).arg(width));
-        }
-        now({});  // its pane closed
-        QTRY_VERIFY(!e.find("queueAllAgent:" + imp));
-        QCOMPARE(e.daemon.overviews, asked);
 
         // Its card, then the drawer.
-        e.tap("queueAllRepo:" + e.api);
-        QTRY_VERIFY(!e.find("queueAllList"));
+        QTRY_COMPARE(e.text("queueNextAgent:simp1"), all.last().text);
+        e.settle();
+        const qsizetype asked = e.daemon.lists.size();
         for (const Say& s : all) {
             now(s.agent);
             QTRY_COMPARE(e.text("queueNextAgent:simp1"), s.text);
             QCOMPARE(e.text("queueNextHeadline:simp1"), QString("Conflict with main · 1 file"));
+            QCOMPARE(e.text("queueStackPr:simp1"), QString("Go to agent"));
             QCOMPARE(filled("queueStackPr:simp1"), s.fills);
+            QQuickItem* line = e.find("queueNextAgent:simp1");
+            QVERIFY(line->mapToItem(e.host, QPointF(line->width(), 0)).x() <= width);
             e.settle();
             e.shot(QString("card-%1-%2").arg(s.name).arg(width));
         }
+        now({});  // its pane closed
+        QTRY_VERIFY(e.text("queueNextAgent:simp1").isEmpty());
+        QCOMPARE(e.daemon.lists.size(), asked);
         // Commits, while it's still at it, and after.
         now(checks);
         e.daemon.say(e.api, "simp1", {{"candidate", QJsonValue()}, {"status", "fix_commits"},
@@ -3459,7 +3974,11 @@ private slots:
         now(waiting);
         QTRY_VERIFY(e.text("queueNextAgent:simp1").isEmpty());
 
-        QMetaObject::invokeMethod(e.panel, "openItem", Q_ARG(QVariant, e.web), Q_ARG(QVariant, "qrel1"), Q_ARG(QVariant, ""));
+        if (width < 620) {
+            e.focus(e.web, "q");
+            QTRY_VERIFY(e.find("queueLooseLine:qtim1"));
+        }
+        e.openItem(e.web, "qrel1");
         QTRY_VERIFY(e.drawer());
         for (const Say& s : {all[1], all[2]}) {
             QueueEvents::instance()->notifyFix(e.web, "qrel1", s.agent);
@@ -3472,9 +3991,13 @@ private slots:
         }
     }
 
-    // A worker that runs tests itself says so on its row and in All, beside a
-    // fix's agent that runs the checks.
-    void rowsSayWhenAWorkerRunsTests_data() { allListsEveryRepository_data(); }
+    // A worker that runs tests itself says so on its row, beside a fix's agent
+    // that runs the checks.
+    void rowsSayWhenAWorkerRunsTests_data() {
+        QTest::addColumn<int>("width");
+        QTest::newRow("sidebar") << 360;
+        QTest::newRow("page") << 1100;
+    }
     void rowsSayWhenAWorkerRunsTests() {
         QFETCH(int, width);
         using M = ManyRepos;
@@ -3494,143 +4017,20 @@ private slots:
         QCOMPARE(e.text("queueNextAgent:sswvc"), QString("An agent is fixing it · Running the checks · 4m"));
         e.settle();
         e.shot(QString("rows-tests-%1").arg(width));
-        e.config->setBool("queue", "all_repos", true);
-        QTRY_COMPARE(e.text("queueAllStatus:" + e.web + ":qczcd"), QString("Running tests · 6m"));
-        QCOMPARE(e.text("queueAllStatus:" + e.web + ":qread"), QString("Working · 12m"));
-        e.settle();
-        e.shot(QString("all-tests-%1").arg(width));
-    }
-
-    // Its button, in a repository that isn't the focused one: that queue is
-    // read again first, the action goes there, and only when it's still the
-    // one shown. An update over someone else's push is confirmed in the drawer.
-    void allRunsAPrsNextStepInItsOwnRepository_data() { allActsInTheItemsOwnRepository_data(); }
-    void allRunsAPrsNextStepInItsOwnRepository() {
-        QFETCH(int, width);
-        using M = ManyRepos;
-        Everywhere e;
-        e.threeRepos();
-        e.daemon.addPr(e.api, "qlog1", "Request log", 12, {{"pr", M::pr(12, "build", "CANCELLED")}});
-        e.config->setBool("queue", "all_repos", true);
-        e.open(width);
-        const QString log = e.api + ":qlog1", button = "queueAllAction:" + log;
-        QTRY_COMPARE(e.text(button), QString("Re-run CI"));
-        e.daemon.lists.clear();
-        e.tap(button);
-        QTRY_COMPARE(e.daemon.asked.size(), 1);
-        QVERIFY(e.daemon.lists.contains(e.api));
-        QCOMPARE(e.daemon.asked[0]["action"].toString(), QString("queue_rerun_ci"));
-        QCOMPARE(e.daemon.asked[0]["id"].toString(), QString("qlog1"));
-        QCOMPARE(e.daemon.asked[0]["cwd"].toString(), e.api);
-        QTRY_VERIFY(e.text(button).startsWith("Re-running CI") && !e.find(button)->isEnabled());
-        e.shot(QString("all-pr-rerunning-%1").arg(width));
-        if (e.daemon.waiting[0]) e.daemon.waiting[0]->reply({{"ok", false}, {"error", "GitHub refused: too old to re-run"}});
-        QTRY_COMPARE(e.text("queueAllProblem:" + log), QString("GitHub refused: too old to re-run"));
-        QTRY_COMPARE(e.text(button), QString("Re-run CI"));
-        e.settle();
-        e.shot(QString("all-pr-refused-%1").arg(width));
-
-        // It conflicts by now, which the list hasn't heard: nothing is done.
-        e.daemon.quiet = true;
-        QJsonObject clash = M::pr(12, "build", "SUCCESS");
-        clash["mergeable"] = "CONFLICTING";
-        e.daemon.say(e.api, "qlog1", {{"pr", clash}});
-        e.settle();
-        e.tap(button);
-        QTRY_VERIFY2(e.view()->property("notice").toString().contains("Conflict with main"), qPrintable(e.view()->property("notice").toString()));
-        QCOMPARE(e.daemon.asked.size(), 1);
-        e.daemon.quiet = false;
-
-        // Someone else pushed: the preview, then Update PR in the drawer.
-        e.daemon.say(e.api, "qlog1", {{"status", "outstanding"}, {"next_action", "push_to_pr"}, {"external_push", true}, {"pr", M::pr(12)}});
-        QTRY_COMPARE(e.text(button), QString("Preview update"));
-        e.settle();
-        e.tap(button);
-        QTRY_COMPARE(e.daemon.asked.size(), 2);
-        QCOMPARE(e.daemon.asked[1]["action"].toString(), QString("queue_stack_pr"));
-        QVERIFY(e.daemon.asked[1]["preview"].toBool());
-        QCOMPARE(e.daemon.asked[1]["cwd"].toString(), e.api);
-        QTRY_VERIFY(e.drawer());
-        e.daemon.ok(1, {{"remote_head", "beefcafe"}, {"commit", "f00dfeed"}, {"pr_branch", "queue/qlog1"}});
-        QTRY_VERIFY(e.find("queueDrawerPushAnyway"));
-        e.settle();
-        e.shot(QString("all-pr-confirm-%1").arg(width));
-        QCOMPARE(e.daemon.asked.size(), 2);
-        e.tap("queueDrawerPushAnyway");
-        QTRY_COMPARE(e.daemon.asked.size(), 3);
-        QVERIFY(!e.daemon.asked[2]["preview"].toBool());
-        QCOMPARE(e.daemon.asked[2]["expect_remote"].toString(), QString("beefcafe"));
-        QCOMPARE(e.daemon.asked[2]["cwd"].toString(), e.api);
-    }
-
-    // Nothing open anywhere: a line, and the ways to add work, which go to
-    // the focused pane's repository.
-    void allWithNothingOpen_data() { allActsInTheItemsOwnRepository_data(); }
-    void allWithNothingOpen() {
-        QFETCH(int, width);
-        Everywhere e;
-        e.web = e.daemon.add("cortland-linux", {});
-        e.api = e.daemon.add("orchard-api", {});
-        e.config->setBool("queue", "all_repos", true);
-        e.open(width);
-        QTRY_COMPARE(e.text("queueAllEmptyLine"), QString("Nothing is open in any repository."));
-        QTRY_VERIFY(e.find("queueAllAdd"));
-        e.shot(QString("nothing-open-%1").arg(width));
-        QString root = e.web;
-        if (width < 620) {
-            root = e.api;
-            e.focus(root, "p");
-            QTRY_COMPARE(e.panel->property("here").value<QObject*>()->property("model").value<QueueModel*>()->root(), root);
-        }
-        e.tap("queueAllAdd");
-        QTRY_COMPARE(e.daemon.asked.size(), 1);
-        QCOMPARE(e.daemon.asked[0]["action"].toString(), QString("queue_template"));
-        QCOMPARE(e.daemon.asked[0]["cwd"].toString(), root);
-        e.tap("queueAllPlan");
-        QTRY_COMPARE(e.asks.agents.size(), 1);
-        QCOMPARE(e.asks.agents[0][0].toString(), root);
-    }
-
-    // The switch is kept: a window opened afterwards, with the config read
-    // again, has All on, and once it's switched back, This repo.
-    void allIsKeptAfterARestart() {
-        Everywhere e;
-        e.threeRepos();
-        e.open();
-        QVERIFY(!e.panel->property("all").toBool());
-        e.tap("queueScopeAll");
-        QTRY_VERIFY(e.find("queueAllRepo:" + e.api));
-        auto restart = [&] {
-            e.window.reset();
-            e.config = std::make_unique<Config>(e.dir.filePath("config.toml"));
-            e.open();
-        };
-        restart();
-        QTRY_VERIFY(e.find("queueAllRepo:" + e.api));
-        QCOMPARE(e.panel->property("attention").toInt(), 2);
-        e.tap("queueScopeHere");
-        QTRY_VERIFY(e.thisRepo());
-        restart();
-        QVERIFY(!e.panel->property("all").toBool());
-        QTRY_VERIFY(e.thisRepo());
-        QVERIFY(!e.find("queueAllList"));
     }
 
     // Add item from the palette with the panel hidden: the focused pane's
     // repository, not the one the panel last showed.
     void addItemWhileHiddenIsForTheFocusedPane() {
-        for (const bool all : {false, true}) {
-            Everywhere e;
-            e.threeRepos();
-            e.config->setBool("queue", "all_repos", all);
-            e.open();
-            e.host->setProperty("panel", "files");
-            e.focus(e.docs, "p");
-            e.settle();
-            QMetaObject::invokeMethod(e.host, "addQueueItem");
-            QTRY_COMPARE(e.daemon.asked.size(), 1);
-            QCOMPARE(e.daemon.asked[0]["cwd"].toString(), e.docs);
-        }
+        Everywhere e;
+        e.threeRepos();
+        e.open();
+        e.host->setProperty("panel", "files");
+        e.focus(e.docs, "p");
+        e.settle();
+        QMetaObject::invokeMethod(e.host, "addQueueItem");
+        QTRY_COMPARE(e.daemon.asked.size(), 1);
+        QCOMPARE(e.daemon.asked[0]["cwd"].toString(), e.docs);
     }
 };
 

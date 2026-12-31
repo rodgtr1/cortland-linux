@@ -175,6 +175,7 @@ class FakeQueueModel : public QObject {
     Q_PROPERTY(QVariantMap doing MEMBER s_doing NOTIFY doingChanged)
     Q_PROPERTY(QVariantMap advice READ advice NOTIFY adviceChanged)
     Q_PROPERTY(QString error READ error NOTIFY changed)
+    Q_PROPERTY(bool noRepository MEMBER m_noRepository NOTIFY changed)
     Q_PROPERTY(bool loading READ loading NOTIFY changed)
     Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
     Q_PROPERTY(QVariantList proposals READ proposals NOTIFY changed)
@@ -276,6 +277,7 @@ signals:
 
 private:
     bool m_held = false;
+    bool m_noRepository = false;
     QString m_directory;
     QString m_paneId;
     bool m_active = false;
@@ -527,6 +529,7 @@ struct MainWindowRig {
             qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
             qmlRegisterType<FakeQueueModel>("Cortland", 1, 0, "QueueModel");
             qmlRegisterType<QueueOverview>("Cortland", 1, 0, "QueueOverview");
+            qmlRegisterType<QueueFolds>("Cortland", 1, 0, "QueueFolds");
             qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
             qmlRegisterType<EditorDocument>("Cortland", 1, 0, "EditorDocument");
             qmlRegisterType<LineGutter>("Cortland", 1, 0, "LineGutter");
@@ -549,7 +552,7 @@ struct MainWindowRig {
               "  signal activated(string paneId); signal openFile(string path, int line, string term)\n"
               "  signal openTerminal(string directory)\n"
               "  signal showChanges(string root, string sourceKind, string defaultBranch, string path)\n"
-              "  signal openQueue(string root, string repo); signal queueOpenDiff(string worktree, string base)\n"
+              "  signal openQueue(string root); signal queueOpenDiff(string worktree, string base)\n"
               "  signal queueOpenAgent(string directory, var argv, string title)\n"
               "  signal queueOpenWorkers(string title, var paneIds, var done)\n"
               "  function focusPanel() { forceActiveFocus() } }\n");
@@ -1042,6 +1045,7 @@ struct QueueHarness {
         static const bool registered = [] {
             qmlRegisterType<FakeQueueModel>("Cortland", 1, 0, "QueueModel");
             qmlRegisterType<QueueOverview>("Cortland", 1, 0, "QueueOverview");
+            qmlRegisterType<QueueFolds>("Cortland", 1, 0, "QueueFolds");
             qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
             return true;
         }();
@@ -20771,31 +20775,38 @@ private slots:
         QVERIFY(model.advice().isEmpty());
     }
 
-    // Full width with All on: one queue pane whatever repository it's asked
-    // for, showing the list, a repository's whole queue, or an item over the
-    // list; with This repo, a pane for each repository as before.
-    void queueFullWidthWithAllOn() {
+    // Full width: one page for every repository, whichever it's opened for
+    // next, and an item of any of them (a notification's) opens on it as it is.
+    // A remote window has a pane for each repository.
+    void queueFullWidthIsOnePage() {
+        FakeQueueModel::s_view = {{"units", QVariantList()}, {"tracks", QVariantList()},
+                                  {"loose", QVariantList{QVariantMap{{"id", "q2"}, {"title", "Show results"}, {"state", "blocked"}}}}};
+        auto reset = qScopeGuard([] { FakeQueueModel::s_view.clear(); });
         MainWindowRig w;
         QVERIFY(w.window);
         const int tabs = w.tabs();
-        QVERIFY(w.config->setBool("queue", "all_repos", true));
-        w.eval("win.openQueue('')");
+        w.eval("win.openQueue('')");  // from a pane that's in no repository
         QTRY_COMPARE(w.tabs(), tabs + 1);
         QTRY_VERIFY(w.eval("!!win.currentGrid.activeView && win.currentGrid.activeView.isQueuePane === true").toBool());
-        QCOMPARE(w.eval("win.currentGrid.activeView.paneTitle").toString(), QString("Queue panel · All"));
-        w.eval("win.openQueue('/tmp/one', '/tmp/two')");
+        QCOMPARE(w.eval("win.currentGrid.activeView.paneTitle").toString(), QString("Queue panel"));
+        w.eval("win.selectTab(0)");
+        w.eval("win.openQueue('/tmp/two')");
         QCOMPARE(w.tabs(), tabs + 1);
-        QCOMPARE(w.eval("win.currentGrid.activeView.panel.repo").toString(), QString("/tmp/two"));
-        QCOMPARE(w.eval("win.currentGrid.activeView.paneTitle").toString(), QString("Queue panel · two"));
+        QVERIFY(w.eval("win.currentGrid.activeView.isQueuePane === true").toBool());
+        QTRY_COMPARE(w.eval("win.currentGrid.activeView.panel.home.directory").toString(), QString("/tmp/two"));
+        w.eval("win.selectTab(0)");
         w.eval("win.openQueueItem('/tmp/three', 'q2')");
         QCOMPARE(w.tabs(), tabs + 1);
-        QCOMPARE(w.eval("win.currentGrid.activeView.panel.repo").toString(), QString());
-        QCOMPARE(w.eval("win.currentGrid.activeView.panel.over").toString(), QString("/tmp/three"));
+        QTRY_COMPARE(w.eval("win.currentGrid.activeView.view.selected").toString(), QString("q2"));
         QCOMPARE(w.eval("win.currentGrid.activeView.view.directory").toString(), QString("/tmp/three"));
-        QVERIFY(w.config->setBool("queue", "all_repos", false));
+        QCOMPARE(w.eval("win.currentGrid.activeView.panel.home.directory").toString(), QString("/tmp/two"));
+
+        w.maps["remoteHelper"]->insert("isRemote", true);
         w.eval("win.openQueue('/tmp/one')");
         QTRY_COMPARE(w.tabs(), tabs + 2);
-        QCOMPARE(w.eval("win.currentGrid.activeView.view.directory").toString(), QString("/tmp/one"));
+        w.eval("win.openQueue('/tmp/four')");
+        QTRY_COMPARE(w.tabs(), tabs + 3);
+        QCOMPARE(w.eval("win.currentGrid.activeView.view.directory").toString(), QString("/tmp/four"));
     }
 
     // A dragged sidebar width is written once, as the drag ends, and the next
@@ -26937,7 +26948,8 @@ private slots:
 
         other->forceActiveFocus();
         QMetaObject::invokeMethod(h.view, "select", Q_ARG(QVariant, "q3"));
-        QQuickItem* drawer = h.find("queueDrawer");
+        QQuickItem* drawer = h.find("queueDrawer", h.pane);
+        QVERIFY(drawer);
         QTRY_COMPARE(drawer->property("opacity").toReal(), 1.0);
         QVERIFY(!h.pane->hasActiveFocus());
         // Low in the drawer, under its content.

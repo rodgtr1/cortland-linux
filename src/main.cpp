@@ -738,8 +738,10 @@ int main(int argc, char* argv[]) {
             if (kind == QLatin1String("queue")) {
                 QueueEvents::instance()->notify(ev.value(QStringLiteral("root")).toString(),
                                                 ev.value(QStringLiteral("renamed")).toArray().toVariantList());
-                if (ev.value(QStringLiteral("needs")).isObject())
-                    QueueEvents::instance()->notifyNeeds(ev.value(QStringLiteral("needs")).toObject().toVariantMap());
+                if (QJsonObject needs = ev.value(QStringLiteral("needs")).toObject(); !needs.isEmpty()) {
+                    needs[QStringLiteral("root")] = ev.value(QStringLiteral("root"));
+                    QueueEvents::instance()->notifyNeeds(needs.toVariantMap());
+                }
                 return;
             }
             const QString sizedSid = multiWindow.applyStateEvent(ev);
@@ -955,6 +957,7 @@ int main(int argc, char* argv[]) {
     qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
     qmlRegisterType<QueueModel>("Cortland", 1, 0, "QueueModel");
     qmlRegisterType<QueueOverview>("Cortland", 1, 0, "QueueOverview");
+    qmlRegisterType<QueueFolds>("Cortland", 1, 0, "QueueFolds");
     qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
     qmlRegisterType<OllamaModels>("Cortland", 1, 0, "OllamaModels");
     ChangesModel::setEnvironment({

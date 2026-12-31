@@ -108,7 +108,8 @@ class QueueModel : public QObject {
     Q_PROPERTY(QString root READ root NOTIFY changed)
     Q_PROPERTY(QString repoName READ repoName NOTIFY changed)
     Q_PROPERTY(QString defaultBranch READ defaultBranch NOTIFY changed)
-    // queue::panelView: needs, tracks, loose, units, counts. A ready card also
+    // queue::panelView: needs, tracks, loose, units, counts, and `folded`
+    // (queue::foldedRows). A ready card also
     // has `at_target` once its work is known to have all of its PR's target.
     Q_PROPERTY(QVariantMap view READ view NOTIFY changed)
     // queue_status: running, busy, max_running, has_checks, why, default_worker.
@@ -131,6 +132,8 @@ class QueueModel : public QObject {
     Q_PROPERTY(QString revision READ revision NOTIFY changed)
     // Why there's nothing to show (the queue is off, not a repository, …).
     Q_PROPERTY(QString error READ error NOTIFY changed)
+    // There's an error because its folder is gone, or in no repository.
+    Q_PROPERTY(bool noRepository READ noRepository NOTIFY changed)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
     Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
     // A control in the panel is pressed: what a refresh brings waits until
@@ -168,6 +171,7 @@ public:
     QVariantList proposals() const { return m_proposals; }
     QString revision() const { return m_revision; }
     QString error() const { return m_error; }
+    bool noRepository() const { return m_noRepository; }
     bool loading() const { return m_refreshes > 0; }
     bool loaded() const { return m_loaded; }
     bool held() const { return m_held; }
@@ -297,6 +301,7 @@ private:
     Offers m_nextOffers;                       // m_offers, plus what came while held
     QHash<QString, QString> m_offerQuestions;  // the question each in m_nextOffers is for
     QHash<QString, int> m_offersShown;         // the newest answer taken, by item
+    bool m_noRepository = false;
     int m_offerAsks = 0;
     QVariantList m_proposals;
     QString m_revision;
@@ -325,8 +330,9 @@ private:
     QTimer m_clock;  // a running item's elapsed time
 };
 
-// Every repository with open work (queue_overview), for the panel's All list
-// (docs/queue.md, "This repo and All") and, while All is on, the rail's badge.
+// Every repository with open work (queue_overview): which ones the full-width
+// page shows (docs/queue.md, "Every repository on one page"), what needs you
+// in them for the rail's badge, and in the others for the sidebar's line.
 // It only reads: what's done to an item goes through a QueueModel on that
 // item's own repository. As that one, it asks again when cortlandd says a
 // queue changed, and nothing polls.
@@ -334,15 +340,13 @@ class QueueOverview : public QObject {
     Q_OBJECT
     // Shown or counted: asks only while true.
     Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
-    // queue::overviewList.
+    // Each repository's {root, needsYou}, by its folder's name, then its path.
     Q_PROPERTY(QVariantList repos READ repos NOTIFY reposChanged)
-    // QueueEvents::fixes, live: the rows stay as they are.
-    Q_PROPERTY(QVariantMap fixes READ fixes NOTIFY fixesChanged)
     Q_PROPERTY(int needsYou READ needsYou NOTIFY changed)
     // Answered once; what it said stays while a later one can't be had.
     Q_PROPERTY(bool loaded READ loaded NOTIFY changed)
     Q_PROPERTY(QString error READ error NOTIFY changed)
-    // As QueueModel's: a pressed row isn't replaced under the press.
+    // As QueueModel's: nothing moves under a press.
     Q_PROPERTY(bool held READ held WRITE setHeld NOTIFY heldChanged)
 
 public:
@@ -352,18 +356,18 @@ public:
     bool active() const { return m_active; }
     void setActive(bool on);
     QVariantList repos() const { return m_repos; }
-    QVariantMap fixes() const { return QueueEvents::instance()->fixes(); }
     int needsYou() const { return m_needsYou; }
     bool loaded() const { return m_loaded; }
     QString error() const { return m_error; }
     bool held() const { return m_held; }
     void setHeld(bool on);
+    // {root: its name}, told apart where two folders have the same.
+    Q_INVOKABLE QVariantMap labels(const QStringList& roots) const;
 
 signals:
     void activeChanged();
     void changed();
-    void fixesChanged();
-    void reposChanged();  // only when what they say did: the rows are made anew
+    void reposChanged();  // only when what they say did
     void heldChanged();
 
 private:
@@ -382,5 +386,22 @@ private:
     QVariantList m_repos;
     QString m_error;
     QTimer m_debounce;
-    QTimer m_clock;  // the steps' times
+};
+
+// Which repositories are folded on the full-width page (docs/queue.md, "Every
+// repository on one page"), by root. Kept over a restart (queue::FoldStore).
+class QueueFolds : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QStringList folded READ folded NOTIFY changed)
+
+public:
+    explicit QueueFolds(QObject* parent = nullptr);
+    QStringList folded() const { return m_folded; }
+    Q_INVOKABLE void set(const QStringList& roots, bool on);
+
+signals:
+    void changed();
+
+private:
+    QStringList m_folded;
 };
