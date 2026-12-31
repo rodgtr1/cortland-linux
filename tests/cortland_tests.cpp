@@ -14296,6 +14296,52 @@ private slots:
         QCOMPARE(content(own + "/both.jsonl"), talk + "HERE\n");
     }
 
+    // What a sandboxed program can leave in a shared folder gives the next pane
+    // nothing more: "..jsonl" and "...jsonl" without their ending are the folder
+    // itself and the one with every project's. Nor is an empty file there, which
+    // any other begins like, written to.
+    void sandboxSharedFolderNamesLeadNowhereElse() {
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home";
+        const QString app = home + "/w-app", twin = home + "/w/app", other = home + "/other";
+        for (const QString& d : {app, twin, other}) QVERIFY(QDir().mkpath(d));
+        auto line = [](const QString& cwd) { return QJsonDocument(QJsonObject{{"cwd", cwd}}).toJson(QJsonDocument::Compact) + '\n'; };
+        const QStringList planted{"..jsonl", "...jsonl", "memory.jsonl"};
+        struct Agent { QString name, parent, folder, otherFolder; };
+        const QList<Agent> agents{
+            {"claude", home + "/.claude/projects/", sandboxsessions::claudeFolderName(app), sandboxsessions::claudeFolderName(other)},
+            {"pi", home + "/.pi/agent/sessions/", sandboxsessions::piFolderName(app), sandboxsessions::piFolderName(other)}};
+        for (const Agent& a : agents) {
+            const QString shared = a.parent + a.folder + '/';
+            QVERIFY(QDir().mkpath(shared + "memory") && QDir().mkpath(a.parent + a.otherFolder));
+            for (const QString& f : planted) write(shared + f, line(app));
+            write(shared + "theirs.jsonl", line(twin));
+            write(shared + "nocwd.jsonl", "{}\n");
+            write(shared + "memory/MEMORY.md", "MEMORY");
+            write(shared + "empty.jsonl", "");
+            write(a.parent + a.otherFolder + "/secret.jsonl", line(other));
+        }
+        const QString pane = sandboxsessions::preparePane(home + "/panes", "names", {home, app, app, {}});
+        QVERIFY(!pane.isEmpty());
+        for (const Agent& a : agents) {
+            const QString store = pane + '/' + a.name + '/';
+            QStringList files;
+            QDirIterator it(store, QDir::Files | QDir::Hidden | QDir::System, QDirIterator::Subdirectories);
+            while (it.hasNext()) files << it.next().mid(store.size());
+            files.sort();
+            QStringList want;
+            for (const QString& f : planted) want << a.folder + '/' + f;
+            want.sort();
+            QCOMPARE(files, want);
+            write(store + a.folder + "/empty.jsonl", line(app));
+        }
+        QVERIFY(!sandboxsessions::publish(pane, true));
+        for (const Agent& a : agents) {
+            QCOMPARE(QFileInfo(a.parent + a.folder + "/empty.jsonl").size(), 0);
+            QVERIFY(QFileInfo(pane + '/' + a.name + '/' + a.folder + "/empty.jsonl").size() > 0);  // kept
+        }
+    }
+
     // Live: a pane has its workspace's Codex conversations and no other
     // project's, one begun there is in ~/.codex too, and what a sandbox leaves
     // in its folder can't reach anything outside.

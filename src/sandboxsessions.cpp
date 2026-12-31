@@ -245,6 +245,7 @@ bool addNewPart(const Fd& held, int to, const QByteArray& name) {
         if (part.size() != size || part != into.read(size)) return false;
     }
     if (from.size() <= common) return true;
+    if (common == 0) return false;  // an empty file is no copy of this one
     into.close();
     if (!into.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::ExistingOnly | QIODevice::Unbuffered)) return false;
     while (!from.atEnd()) {
@@ -323,7 +324,10 @@ void showOwn(const QString& shared, const QString& store, const QString& name, c
         if (cwd.isEmpty() || !pathutil::isWithin(cwd, w.root)) continue;
         if (!putInto(held, here, to.get(), transcript, true)) continue;
         const QByteArray beside = transcript.chopped(int(qstrlen(".jsonl")));
-        const Fd source = beside.isEmpty() ? Fd() : privatefiles::openFolderAt(from.get(), beside);
+        // A sandboxed program can name a file "..jsonl" or "...jsonl": that's
+        // this folder, and the one with every project's. Memory is mounted.
+        if (beside.isEmpty() || beside == "." || beside == ".." || beside == "memory") continue;
+        const Fd source = privatefiles::openFolderAt(from.get(), beside);
         if (!source.ok()) continue;
         const Fd target = privatefiles::openFolderAt(to.get(), beside, true);
         if (target.ok()) linkInto(source.get(), target.get(), true);
