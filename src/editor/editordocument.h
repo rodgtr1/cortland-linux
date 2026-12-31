@@ -2,9 +2,11 @@
 
 #include "../imagepreview.h"
 #include "editortext.h"
+#include "recovery.h"
 #include "../reviewcomments.h"
 
 #include <QColor>
+#include <QDateTime>
 #include <QFileSystemWatcher>
 #include <QObject>
 #include <QPointer>
@@ -40,6 +42,11 @@ class EditorDocument : public QObject {
     Q_PROPERTY(bool saving READ saving NOTIFY busyChanged)
     Q_PROPERTY(bool formatting READ formatting NOTIFY formattingChanged)
     Q_PROPERTY(bool externalChange READ externalChange NOTIFY externalChangeChanged)
+    // Edits to this file that an earlier editor never saved (Cortland crashed
+    // or was killed), for the person to recover or discard. Local files that
+    // can be written only.
+    Q_PROPERTY(bool recoveryAvailable READ recoveryAvailable NOTIFY recoveryChanged)
+    Q_PROPERTY(QDateTime recoverySavedAt READ recoverySavedAt NOTIFY recoveryChanged)
     Q_PROPERTY(bool liveReload READ liveReload WRITE setLiveReload NOTIFY liveReloadChanged)
     Q_PROPERTY(QString searchTerm READ searchTerm WRITE setSearchTerm NOTIFY searchTermChanged)
     // Find, replace and the highlighting of searchTerm match case.
@@ -83,6 +90,8 @@ public:
     bool saving() const { return m_saving; }
     bool formatting() const { return m_formatting; }
     bool externalChange() const { return m_externalChange; }
+    bool recoveryAvailable() const { return m_offered.has_value(); }
+    QDateTime recoverySavedAt() const { return m_offered ? m_offered->savedAt : QDateTime(); }
     bool liveReload() const { return m_liveReload; }
     void setLiveReload(bool on);
     QString searchTerm() const;
@@ -115,6 +124,15 @@ public:
     Q_INVOKABLE bool reload();
     // Keep Mine: the bar goes until the file changes again.
     Q_INVOKABLE void keepMine();
+    // Puts the edits found (recoveryAvailable) in the buffer, unsaved, as one
+    // undo step. When the file has changed since they were made, that counts as
+    // an external change: saving asks first.
+    Q_INVOKABLE bool recover();
+    // Deletes the edits found; the buffer stays as it is.
+    Q_INVOKABLE void discardRecovery();
+    // The person is closing the editor without saving: its unsaved edits
+    // aren't kept for recovery, unless more are made.
+    Q_INVOKABLE void discardUnsaved();
     Q_INVOKABLE QString text() const;
 
     // Line editing on the selection [start, end); each returns the new
@@ -169,6 +187,8 @@ public:
     // Syntax colors: {text, comment, keyword, string, number, function, type, search}.
     Q_INVOKABLE void setColors(const QVariantMap& colors);
 
+    // How long after an edit the unsaved text is written for recovery.
+    void setRecoveryDelay(int ms) { m_recoveryTimer.setInterval(ms); }
     // Test hook.
     SyntaxHighlighter* highlighter() const { return m_highlighter; }
     void setBackend(WorkspaceBackend* backend);
@@ -183,6 +203,7 @@ signals:
     void saveFinished(const QString& result);
     void formattingChanged();
     void externalChangeChanged();
+    void recoveryChanged();
     void liveReloadChanged();
     void searchTermChanged();
     void searchCaseSensitiveChanged();
@@ -210,6 +231,12 @@ private:
     void setExternalChange(bool on);
     void replaceAll(const QString& text);
     bool openImage(const QString& path);
+    void saveRecovery();
+    void removeRecovery();
+    void releaseRecovery();
+    void findRecovery();
+    void setOffered(std::optional<editorrecovery::Snapshot> offered);
+    editorrecovery::Snapshot currentSnapshot();
 
     QPointer<QQuickTextDocument> m_quickDocument;
     SyntaxHighlighter* m_highlighter = nullptr;
@@ -237,6 +264,11 @@ private:
     QString m_pendingPath;
     QFileSystemWatcher m_watcher;
     QTimer m_watchDebounce;
+    QTimer m_recoveryTimer;
+    QString m_recoveryPath;      // the open file's canonical path; empty when its edits aren't kept
+    QString m_recoveryFile;      // this editor's own snapshot, once it has written one
+    int m_recoveryRevision = -1; // of the document, when that was written (or discarded)
+    std::optional<editorrecovery::Snapshot> m_offered;
     WorkspaceBackend* m_backend = nullptr;
     quint64 m_remoteWatchId = 0;
 };

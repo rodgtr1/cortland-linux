@@ -256,6 +256,7 @@ ApplicationWindow {
         const focused = shown.length > 0 ? win.activeFocusItem : null
         if (closing && win.recordsCosts && tabs.count > 1) automation.recordTabCosts(closing.tabId)
         if (closing) {
+            if (userInitiated) closing.discardUnsaved()
             closing.closeAllSessions()
             daemonControl.forgetTabLayout(closing.tabId)
         }
@@ -775,6 +776,8 @@ ApplicationWindow {
 
     function quitWith(choice) {
         quitChoice = choice
+        // Asked about by now: saved, or not to be kept.
+        for (const e of quitGuard.unsavedEditors()) e.document.discardUnsaved()
         closingConfirmed = true
         close()
     }

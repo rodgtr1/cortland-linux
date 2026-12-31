@@ -279,7 +279,8 @@ and building from source.
   `$EDITOR` in a new tab. With `[editor] file_open_mode = "builtin"` they open
   in a pane with tree-sitter highlighting, live reload while an agent edits
   them, Format Document, Send Selection to Agent (`Ctrl+Shift+L`), and a
-  Markdown reader.
+  Markdown reader. Unsaved edits to local files survive a crash: open the file
+  again to recover or discard them.
 - **Session Recall** (`Ctrl+Shift+S`): search past Claude, Codex, Pi, and
   Antigravity sessions, most recently used first. Each shows the last thing
   you asked; arrow through them to read their last few exchanges beside the

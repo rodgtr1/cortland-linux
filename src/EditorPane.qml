@@ -446,10 +446,50 @@ FocusScope {
         }
     }
 
+    // Edits an earlier editor never saved: Cortland crashed or was killed.
+    Rectangle {
+        id: recoveryBar
+        objectName: "editorRecoveryBar"
+        anchors.top: changeBar.bottom
+        width: parent.width
+        height: doc.recoveryAvailable ? 34 : 0
+        visible: height > 0
+        color: appTheme.surface0
+        Text {
+            x: 12
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - recoveryButtons.width - 36
+            text: qsTr("Recover unsaved edits from %1?")
+                    .arg(doc.recoverySavedAt.toLocaleString(Qt.locale(), Locale.ShortFormat))
+            color: appTheme.foreground
+            font.pixelSize: 12
+            elide: Text.ElideRight
+        }
+        Row {
+            id: recoveryButtons
+            anchors.right: parent.right
+            anchors.rightMargin: 12
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 6
+            BarButton {
+                objectName: "editorRecover"
+                label: qsTr("Recover")
+                tip: qsTr("Put them in the editor, unsaved")
+                onClicked: doc.recover()
+            }
+            BarButton {
+                objectName: "editorDiscardRecovery"
+                label: qsTr("Discard")
+                tip: qsTr("Delete them and keep the file as it is")
+                onClicked: doc.discardRecovery()
+            }
+        }
+    }
+
     // --- the editor ---------------------------------------------------------------------------
     Item {
         id: body
-        anchors.top: changeBar.bottom
+        anchors.top: recoveryBar.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
@@ -542,7 +582,7 @@ FocusScope {
     // when the pane is shorter than picture and caption.
     Flickable {
         id: imageView
-        anchors.top: changeBar.bottom
+        anchors.top: recoveryBar.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
@@ -622,7 +662,7 @@ FocusScope {
         id: findBar
         objectName: "editorFindBar"
         visible: false
-        anchors.top: changeBar.bottom
+        anchors.top: recoveryBar.bottom
         anchors.right: parent.right
         anchors.margins: 8
         width: contentWidth + 16
@@ -897,7 +937,7 @@ FocusScope {
     // --- Markdown read mode ----------------------------------------------------------------
     Flickable {
         id: readerFlick
-        anchors.top: changeBar.bottom
+        anchors.top: recoveryBar.bottom
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom

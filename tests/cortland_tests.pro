@@ -74,6 +74,7 @@ HEADERS += \
     ../src/markdowntext.h \
     ../src/editor/markdownreader.h \
     ../src/editor/editordocument.h \
+    ../src/editor/recovery.h \
     ../src/editor/formatter.h \
     ../src/editor/linegutter.h \
     ../src/editor/syntaxhighlighter.h \
@@ -197,6 +198,7 @@ SOURCES += \
     ../src/sessioncosts.cpp \
     ../src/editor/editortext.cpp \
     ../src/editor/editordocument.cpp \
+    ../src/editor/recovery.cpp \
     ../src/editor/formatter.cpp \
     ../src/editor/linegutter.cpp \
     ../src/editor/syntaxhighlighter.cpp \

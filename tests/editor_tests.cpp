@@ -8,6 +8,8 @@
 #include <QDir>
 #include <QFile>
 #include <QImage>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QProcess>
 #include <QQmlComponent>
 #include <QQmlContext>
@@ -24,6 +26,7 @@
 #include "editor/editortext.h"
 #include "editor/formatter.h"
 #include "editor/markdownreader.h"
+#include "editor/recovery.h"
 #include "editor/syntaxhighlighter.h"
 #include "editor/treesitter.h"
 #include "workspacebackend.h"
@@ -71,6 +74,27 @@ class EditorTests : public QObject {
     Q_OBJECT
 
     QQmlEngine m_engine;
+    QTemporaryDir m_state;  // XDG_STATE_HOME: never the person's own
+
+    // The recovery snapshots on disk, once those under way are written.
+    static QStringList snapshots() {
+        editorrecovery::flush();
+        return QDir(editorrecovery::folder()).entryList(QDir::Files);
+    }
+    static void clearSnapshots() {
+        for (const QString& name : snapshots()) QFile::remove(editorrecovery::folder() + "/" + name);
+    }
+    // The one snapshot, as if the process that wrote it had been killed: under
+    // a pid that is now another program's.
+    static void orphanSnapshot(const char* n = "1") {
+        const QStringList names = snapshots();
+        QCOMPARE(names.size(), 1);
+        const QString dir = editorrecovery::folder() + "/";
+        QVERIFY(QFile::rename(dir + names[0], dir + names[0].section('-', 0, 0) + "-1.0123456789ab-" + n + ".json"));
+    }
+    static void type(QQuickItem* edit, const QString& text) {
+        QTextCursor(textDocumentOf(edit)->textDocument()).insertText(text);
+    }
 
     // A TextEdit for an EditorDocument to own the text of.
     QQuickItem* makeTextEdit() {
@@ -85,6 +109,11 @@ class EditorTests : public QObject {
     }
 
 private slots:
+    void initTestCase() {
+        QVERIFY(m_state.isValid());
+        qputenv("XDG_STATE_HOME", QFile::encodeName(m_state.path()));
+    }
+
     // --- tree-sitter ---------------------------------------------------------------------
     void everyGrammarAndQueryLoads() {
         for (const char* ext : {"swift", "go", "py", "pyi", "rs", "js", "jsx", "mjs", "ts", "tsx", "md", "markdown"})
@@ -1221,7 +1250,9 @@ private slots:
 
         MockRemoteBackend remote;
         remote.delayMs = 120;
+        clearSnapshots();
         EditorDocument doc;
+        doc.setRecoveryDelay(20);
         doc.setBackend(&remote);
         doc.setTextDocument(textDocumentOf(edit.get()));
 
@@ -1242,6 +1273,8 @@ private slots:
         // Edit the buffer.
         textDocumentOf(edit.get())->textDocument()->setPlainText(QStringLiteral("line1\nedited\n"));
         QVERIFY(doc.modified());
+        QTest::qWait(100);
+        QCOMPARE(snapshots(), QStringList());  // a remote file's edits aren't kept here
 
         // Write conflict returns "pending" immediately, then delivers "external" asynchronously and keeps buffer dirty.
         remote.simulateConflict = true;
@@ -1274,6 +1307,248 @@ private slots:
         QCOMPARE(saveSpy.first().first().toString(), QString());
         QVERIFY(!doc.modified());
         QCOMPARE(remote.content, QByteArray("line1\nedited\n"));
+    }
+
+    // --- crash recovery ------------------------------------------------------------------
+    void recoveryFolder() {
+        QCOMPARE(editorrecovery::folder(), m_state.path() + "/cortland/recovery");
+        const auto restore = qScopeGuard([&] { qputenv("XDG_STATE_HOME", QFile::encodeName(m_state.path())); });
+        for (const char* v : {"", "relative"}) {
+            qputenv("XDG_STATE_HOME", v);
+            QCOMPARE(editorrecovery::folder(), QDir::homePath() + "/.local/state/cortland/recovery");
+        }
+    }
+
+    void unsavedEditsAreWrittenForRecovery() {
+        clearSnapshots();
+        QTemporaryDir dir;
+        const QString path = dir.filePath("a.txt");
+        writeFile(path, "old\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        EditorDocument doc;
+        doc.setRecoveryDelay(50);
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        QTest::qWait(150);
+        QCOMPARE(snapshots(), QStringList());  // nothing unsaved
+
+        type(edit.get(), QString::fromUtf8("né\"w "));
+        QTRY_COMPARE(snapshots().size(), 1);
+        const QString file = editorrecovery::folder() + "/" + snapshots().first();
+        QCOMPARE(QFile::permissions(file) & 0x0077, QFile::Permissions());
+        QCOMPARE(QFile::permissions(editorrecovery::folder()) & 0x0077, QFile::Permissions());
+        const QJsonObject o = QJsonDocument::fromJson(readFile(file)).object();
+        QCOMPARE(o["path"].toString(), QFileInfo(path).canonicalFilePath());
+        QCOMPARE(o["text"].toString(), QString::fromUtf8("né\"w old\n"));
+        QCOMPARE(o["baseSize"].toString(), QString("4"));
+        QCOMPARE(o["baseMtimeMs"].toString(), QString::number(QFileInfo(path).lastModified().toMSecsSinceEpoch()));
+        QVERIFY(o["savedAtMs"].toString().toLongLong() > 0);
+
+        // Written as typing goes on, not only once it pauses; the same file.
+        QElapsedTimer typing;
+        typing.start();
+        bool written = false;
+        while (!written && typing.elapsed() < 5000) {
+            type(edit.get(), "x");
+            QTest::qWait(10);
+            written = readFile(file).contains("xxx");
+        }
+        QVERIFY(written);
+        QCOMPARE(snapshots().size(), 1);
+        QCOMPARE(readFile(path), QByteArray("old\n"));
+    }
+
+    void savingReloadingAndDiscardingClearRecovery() {
+        clearSnapshots();
+        QTemporaryDir dir;
+        const QString path = dir.filePath("a.txt");
+        writeFile(path, "old\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        {
+            EditorDocument doc;
+            doc.setRecoveryDelay(20);
+            doc.setTextDocument(textDocumentOf(edit.get()));
+            QVERIFY(doc.open(path));
+            const auto dirty = [&] {
+                type(edit.get(), "x");
+                QTRY_COMPARE(snapshots().size(), 1);
+            };
+            dirty();
+            QCOMPARE(doc.save(), QString());
+            QCOMPARE(snapshots(), QStringList());
+            dirty();
+            QVERIFY(doc.reload());
+            QCOMPARE(snapshots(), QStringList());
+            dirty();
+            textDocumentOf(edit.get())->textDocument()->undo();
+            QVERIFY(!doc.modified());
+            QCOMPARE(snapshots(), QStringList());
+            // Closing without saving; later edits (the close was cancelled) are kept again.
+            dirty();
+            doc.discardUnsaved();
+            QVERIFY(doc.modified());
+            QTest::qWait(100);
+            QCOMPARE(snapshots(), QStringList());
+            dirty();
+            doc.discardUnsaved();
+        }
+        QCOMPARE(snapshots(), QStringList());  // nor does the editor going write it
+        EditorDocument again;
+        again.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(again.open(path));
+        QVERIFY(!again.recoveryAvailable());
+    }
+
+    void reopeningOffersRecovery() {
+        clearSnapshots();
+        QTemporaryDir dir;
+        const QString path = dir.filePath("a.txt");
+        writeFile(path, "old\n");
+        QVERIFY(QFile::link(path, dir.filePath("link.txt")));
+        std::unique_ptr<QQuickItem> edit(makeTextEdit()), edit2(makeTextEdit());
+        {
+            EditorDocument doc;
+            doc.setRecoveryDelay(20);
+            doc.setTextDocument(textDocumentOf(edit.get()));
+            QVERIFY(doc.open(path));
+            type(edit.get(), "new ");
+            QTRY_COMPARE(snapshots().size(), 1);
+            // Still open there: not for another editor to take.
+            EditorDocument other;
+            other.setTextDocument(textDocumentOf(edit2.get()));
+            QVERIFY(other.open(path));
+            QVERIFY(!other.recoveryAvailable());
+            orphanSnapshot();
+            doc.discardUnsaved();
+        }
+        // Found through a link to the file too; the file itself is untouched.
+        EditorDocument doc;
+        doc.setRecoveryDelay(20);
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(dir.filePath("link.txt")));
+        QVERIFY(doc.recoveryAvailable());
+        QVERIFY(doc.recoverySavedAt().secsTo(QDateTime::currentDateTime()) < 60);
+        QCOMPARE(doc.text(), QString("old\n"));
+        QVERIFY(!doc.modified());
+
+        // Typing, saving and reloading before the answer don't lose it.
+        type(edit.get(), "typed ");
+        QTRY_COMPARE(snapshots().size(), 2);
+        QCOMPARE(doc.save(), QString());
+        QVERIFY(doc.reload());
+        QCOMPARE(snapshots().size(), 1);
+        QVERIFY(doc.recoveryAvailable());
+
+        QVERIFY(doc.recover());
+        QVERIFY(doc.modified() && !doc.recoveryAvailable());
+        QCOMPARE(doc.text(), QString("new old\n"));
+        QCOMPARE(readFile(path), QByteArray("typed old\n"));
+        // This editor's own now: a crash here loses nothing either.
+        QCOMPARE(snapshots().size(), 1);
+        QVERIFY(readFile(editorrecovery::folder() + "/" + snapshots().first()).contains("new old"));
+        QVERIFY(!snapshots().first().contains("0123456789ab"));
+        // One undo step.
+        textDocumentOf(edit.get())->textDocument()->undo();
+        QCOMPARE(doc.text(), QString("typed old\n"));
+    }
+
+    // The file changed after the crash: saving what's recovered asks first.
+    void recoveringOverAChangedFileAsks() {
+        clearSnapshots();
+        QTemporaryDir dir;
+        const QString path = dir.filePath("a.txt");
+        writeFile(path, "old\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        const auto leave = [&] {
+            EditorDocument doc;
+            doc.setTextDocument(textDocumentOf(edit.get()));
+            QVERIFY(doc.open(path));
+            type(edit.get(), "mine ");
+        };
+        leave();  // gone before the delay: its last edits are written as it goes
+        QCOMPARE(snapshots().size(), 1);
+        writeFile(path, "someone else's\n");
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        QCOMPARE(doc.text(), QString("someone else's\n"));
+        QVERIFY(doc.recover());
+        QVERIFY(doc.externalChange());
+        QCOMPARE(doc.save(), QString("external"));
+        QCOMPARE(readFile(path), QByteArray("someone else's\n"));
+        QCOMPARE(doc.save(true), QString());
+        QCOMPARE(readFile(path), QByteArray("mine old\n"));
+        QCOMPARE(snapshots(), QStringList());
+    }
+
+    void discardingFoundEditsKeepsTheFile() {
+        clearSnapshots();
+        QTemporaryDir dir;
+        const QString path = dir.filePath("a.txt");
+        writeFile(path, "old\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        for (const char* text : {"first ", "second "}) {
+            EditorDocument doc;
+            doc.setTextDocument(textDocumentOf(edit.get()));
+            QVERIFY(doc.open(path));
+            type(edit.get(), text);
+            QTest::qWait(5);  // a later time
+        }
+        QCOMPARE(snapshots().size(), 2);
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        QVERIFY(doc.recoveryAvailable());
+        // The newest first, then the other.
+        doc.discardRecovery();
+        QCOMPARE(snapshots().size(), 1);
+        QVERIFY(readFile(editorrecovery::folder() + "/" + snapshots().first()).contains("first old"));
+        QVERIFY(doc.recoveryAvailable());
+        doc.discardRecovery();
+        QCOMPARE(snapshots(), QStringList());
+        QVERIFY(!doc.recoveryAvailable());
+        QVERIFY(!doc.modified());
+        QCOMPARE(doc.text(), QString("old\n"));
+        QCOMPARE(readFile(path), QByteArray("old\n"));
+        QVERIFY(!doc.recover());
+
+        // Edits the file has by now aren't offered, and go.
+        {
+            EditorDocument last;
+            last.setTextDocument(textDocumentOf(edit.get()));
+            QVERIFY(last.open(path));
+            type(edit.get(), "saved ");
+        }
+        QCOMPARE(snapshots().size(), 1);
+        writeFile(path, "saved old\n");
+        QVERIFY(doc.open(path));
+        QVERIFY(!doc.recoveryAvailable());
+        QCOMPARE(snapshots(), QStringList());
+    }
+
+    // A file that can't be written isn't offered its edits, but keeps them.
+    void readOnlyFilesKeepButDontOfferRecovery() {
+        if (::geteuid() == 0) QSKIP("root can write any file");
+        clearSnapshots();
+        QTemporaryDir dir;
+        const QString path = dir.filePath("a.txt");
+        writeFile(path, "old\n");
+        std::unique_ptr<QQuickItem> edit(makeTextEdit());
+        {
+            EditorDocument doc;
+            doc.setTextDocument(textDocumentOf(edit.get()));
+            QVERIFY(doc.open(path));
+            type(edit.get(), "new ");
+        }
+        QVERIFY(QFile::setPermissions(path, QFile::ReadOwner));
+        EditorDocument doc;
+        doc.setTextDocument(textDocumentOf(edit.get()));
+        QVERIFY(doc.open(path));
+        QVERIFY(doc.readOnly() && !doc.recoveryAvailable());
+        QCOMPARE(snapshots().size(), 1);
+        QVERIFY(QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner));
+        QVERIFY(doc.reload());
+        QVERIFY(doc.recoveryAvailable());
     }
 
     void readOnlyFilesLocalAndRemote() {

@@ -87,6 +87,7 @@
 #include "ipcserver.h"
 #include "editor/editordocument.h"
 #include "editor/linegutter.h"
+#include "editor/recovery.h"
 #include "workspacebackend.h"
 #include "daemonpty.h"
 #include "diagnostics.h"
@@ -558,7 +559,7 @@ struct MainWindowRig {
               "  function focusPanel() { forceActiveFocus() } }\n");
         if (!realEditor) write("qml/EditorPane.qml",
               "import QtQuick\nItem { property bool dimmed; property string paneId; property string filePath\n"
-              "  property var document: ({}); readonly property bool isEditorPane: true; property bool modified\n"
+              "  property var document: ({ discardUnsaved: () => {} }); readonly property bool isEditorPane: true; property bool modified\n"
               "  readonly property bool isTerminal: false; property string paneTitle\n"
               "  signal closeRequested(); signal confirmLink(string url)\n"
               "  function openPath(path, line, column) { filePath = path } }\n");
@@ -8516,6 +8517,74 @@ private slots:
         rig.eval("keepButton.clicked()");
         QTRY_VERIFY(!rig.window->isVisible());
         QCOMPARE(rig.eval("win.quitChoice").toString(), QStringLiteral("keep"));
+    }
+
+    // Unsaved edits left behind when an editor goes without a question are
+    // offered when the file is opened again; those the person chose to close
+    // without saving aren't kept.
+    void unsavedEditsAreOfferedAgain() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        const QDir recovery(editorrecovery::folder());
+        const auto left = [&] { return recovery.entryList(QDir::Files); };
+        const QStringList before = left();
+        const auto reopen = [&](const QString& name) {
+            return rig.eval(QString("grids.itemAt(0).splitWithEditor(grids.itemAt(0).activePane, 'row', '%1', '%2', 0, 0, false)")
+                                .arg(name, rig.path(name))).toBool();
+        };
+        // Goes at once, before the delay: its last edits are written as it does.
+        const auto leave = [&](const QString& name) {
+            const QPointer<EditorDocument> gone = rig.doc(0, name);
+            rig.eval(QString("grids.itemAt(0).removePane('%1', false)").arg(name));
+            QTRY_VERIFY(!gone);
+        };
+        rig.edit(0, "a.txt");
+        leave("a.txt");
+        QVERIFY(reopen("a.txt"));
+        EditorDocument* a = rig.doc(0, "a.txt");
+        QVERIFY(a && a->recoveryAvailable());
+        QCOMPARE(a->text(), QStringLiteral("old"));
+        QTRY_VERIFY(rig.find("editorRecoveryBar") && rig.find("editorRecoveryBar")->isVisible());
+        rig.shot("recovery-bar");
+        rig.press("editorRecover");
+        QTRY_COMPARE(a->text(), QStringLiteral("new old"));
+        QVERIFY(a->modified() && !a->recoveryAvailable());
+        QCOMPARE(rig.onDisk("a.txt"), QByteArray("old"));
+        rig.shot("recovery-recovered");
+
+        // Closed by hand without saving: gone.
+        rig.eval("win.closePaneIn(grids.itemAt(0), 'a.txt')");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        rig.press("unsavedOk");
+        QTRY_VERIFY(!rig.has(0, "a.txt"));
+        QTRY_VERIFY(rig.gone("unsavedDialog"));
+        QTRY_COMPARE(left(), before);
+
+        // Its tab too.
+        rig.newTab();
+        rig.edit(1, "b.txt");
+        rig.eval("win.closeTab(1)");
+        QTRY_VERIFY(rig.open("unsavedDialog"));
+        rig.press("unsavedOk");
+        QTRY_COMPARE(rig.tabs(), 1);
+        QTRY_VERIFY(rig.gone("unsavedDialog"));
+        QTest::qWait(50);
+        QCOMPARE(left(), before);
+
+        // Discard keeps the file as it is; quitting without saving keeps nothing.
+        rig.edit(0, "c.txt");
+        leave("c.txt");
+        QVERIFY(reopen("c.txt"));
+        QVERIFY(rig.doc(0, "c.txt")->recoveryAvailable());
+        rig.press("editorDiscardRecovery");
+        QTRY_VERIFY(!rig.doc(0, "c.txt")->recoveryAvailable());
+        QCOMPARE(left(), before);
+        QCOMPARE(rig.doc(0, "c.txt")->text(), QStringLiteral("old"));
+        rig.type(rig.doc(0, "c.txt"), "x");
+        QTRY_COMPARE_WITH_TIMEOUT(left().size(), before.size() + 1, 10000);
+        rig.eval("win.quitWith('')");
+        QTRY_VERIFY(!rig.window->isVisible());
+        QCOMPARE(left(), before);
     }
 
     // An unsent Send it back note is kept with its own card.

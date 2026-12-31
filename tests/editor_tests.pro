@@ -15,6 +15,8 @@ HEADERS += \
     ../src/editor/formatter.h \
     ../src/editor/markdownreader.h \
     ../src/editor/editordocument.h \
+    ../src/editor/recovery.h \
+    ../src/pathutil.h ../src/privatefiles.h \
     ../src/gitbranch.h \
     ../src/gitdiff.h \
     ../src/imagepreview.h \
@@ -32,6 +34,8 @@ SOURCES += \
     ../src/editor/formatter.cpp \
     ../src/editor/markdownreader.cpp \
     ../src/editor/editordocument.cpp \
+    ../src/editor/recovery.cpp \
+    ../src/privatefiles.cpp \
     ../src/gitbranch.cpp \
     ../src/gitdiff.cpp \
     ../src/imagepreview.cpp \
