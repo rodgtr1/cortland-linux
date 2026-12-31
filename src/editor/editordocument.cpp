@@ -104,6 +104,14 @@ void EditorDocument::setSearchTerm(const QString& term) {
     emit searchTermChanged();
 }
 
+bool EditorDocument::searchCaseSensitive() const { return m_highlighter->searchCaseSensitive(); }
+
+void EditorDocument::setSearchCaseSensitive(bool on) {
+    if (on == searchCaseSensitive()) return;
+    m_highlighter->setSearchCaseSensitive(on);
+    emit searchCaseSensitiveChanged();
+}
+
 void EditorDocument::setLiveReload(bool on) {
     if (on == m_liveReload) return;
     m_liveReload = on;
@@ -601,17 +609,17 @@ QVariantMap EditorDocument::lineColumn(int position) const {
     return {{"line", block.blockNumber() + 1}, {"column", position - block.position() + 1}};
 }
 
-// Where `term` starts in `text`: any case, not overlapping, from the start.
-static QList<int> matchesOf(const QString& term, const QString& text) {
+// Where `term` starts in `text`: not overlapping, from the start.
+static QList<int> matchesOf(const QString& term, const QString& text, bool caseSensitive) {
     QList<int> out;
     if (term.isEmpty()) return out;
-    const QStringMatcher matcher(term, Qt::CaseInsensitive);
+    const QStringMatcher matcher(term, caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive);
     for (qsizetype at = matcher.indexIn(text); at >= 0; at = matcher.indexIn(text, at + term.size())) out << int(at);
     return out;
 }
 
 QVariantMap EditorDocument::find(const QString& term, int from, bool backward) const {
-    const QList<int> matches = matchesOf(term, text());
+    const QList<int> matches = matchesOf(term, text(), searchCaseSensitive());
     if (matches.isEmpty()) return {};
     const auto next = std::lower_bound(matches.cbegin(), matches.cend(), from);
     int at = 0;
@@ -620,11 +628,11 @@ QVariantMap EditorDocument::find(const QString& term, int from, bool backward) c
     return {{"start", at}, {"end", at + int(term.size())}};
 }
 
-int EditorDocument::countOf(const QString& term) const { return int(matchesOf(term, text()).size()); }
+int EditorDocument::countOf(const QString& term) const { return int(matchesOf(term, text(), searchCaseSensitive()).size()); }
 
 QVariantMap EditorDocument::replaceMatch(const QString& term, const QString& with, int start, int end) {
     if (m_readOnly || !document()) return {};
-    if (end - start == term.size() && matchesOf(term, text()).contains(start)) {
+    if (end - start == term.size() && matchesOf(term, text(), searchCaseSensitive()).contains(start)) {
         applyEdit({start, end, with});
         start += int(with.size());
     }
@@ -634,7 +642,7 @@ QVariantMap EditorDocument::replaceMatch(const QString& term, const QString& wit
 int EditorDocument::replaceAllMatches(const QString& term, const QString& with) {
     if (m_readOnly || !document()) return 0;
     const QString t = text();
-    const QList<int> matches = matchesOf(term, t);
+    const QList<int> matches = matchesOf(term, t, searchCaseSensitive());
     if (matches.isEmpty()) return 0;
     const int size = int(term.size());
     // Each match is an edit of its own, so cursors between them stay put. But

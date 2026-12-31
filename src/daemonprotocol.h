@@ -537,6 +537,19 @@ public:
         return out;
     }
 
+    // The newest `len` bytes (all of them if it holds fewer), copying no more.
+    QByteArray tail(qsizetype len) const {
+        len = std::clamp<qsizetype>(len, 0, m_size);
+        if (len == 0) return {};
+        const qsizetype start = m_head + (m_size - len);
+        if (m_buf.size() < m_capacity) return m_buf.mid(start, len);
+        const qsizetype from = start % m_capacity;
+        const qsizetype first = std::min(len, m_capacity - from);
+        QByteArray out = m_buf.mid(from, first);
+        if (len > first) out.append(m_buf.constData(), len - first);
+        return out;
+    }
+
 private:
     QByteArray m_buf;
     qsizetype m_capacity = kDefaultReplayCapacity;

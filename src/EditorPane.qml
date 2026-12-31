@@ -10,7 +10,8 @@ import Cortland
 //
 // Keys: Ctrl+S save, Ctrl+/ comment, Ctrl+] and Ctrl+[ indent and outdent,
 // Tab and Shift+Tab, Ctrl+Shift+L send the selection to an agent,
-// Ctrl+Shift+M read mode, Ctrl+Shift+Alt+I format, Ctrl+Shift+F find.
+// Ctrl+Shift+M read mode, Ctrl+Shift+Alt+I format, Ctrl+Shift+F find, Ctrl+H
+// find and replace.
 FocusScope {
     id: pane
 
@@ -33,6 +34,19 @@ FocusScope {
     function openFind() {
         if (readMode) setReadMode(false)
         findBar.open()
+    }
+    // Find with the replace row showing, where the file can be written.
+    function openReplace() {
+        if (doc.isImage || doc.loadError.length > 0) return
+        openFind()
+        if (!findBar.canReplace) return
+        findBar.replaceShown = true
+        if (findField.text.length > 0) replaceField.forceActiveFocus()
+    }
+    Shortcut {
+        sequence: "Ctrl+H"
+        enabled: pane.activeFocus
+        onActivated: pane.openReplace()
     }
 
     // The header's close button: the window asks first about unsaved edits.
@@ -162,7 +176,11 @@ FocusScope {
         const next = on && doc.isMarkdown
         if (next) renderReader()
         readMode = next
-        Qt.callLater(() => { if (pane.readMode) reader.forceActiveFocus(); else edit.forceActiveFocus() })
+        Qt.callLater(() => {
+            if (pane.readMode) reader.forceActiveFocus()
+            // Not from the find bar, which may have just opened on leaving read mode.
+            else if (!findField.activeFocus && !replaceField.activeFocus) edit.forceActiveFocus()
+        })
     }
     function toggleReadMode() { if (doc.isMarkdown) setReadMode(!readMode) }
     // Send Selection to Agent, after whatever had focus (the palette) lets go.
@@ -617,6 +635,8 @@ FocusScope {
         // How many Replace all replaced, until either field changes; else -1.
         property int replaced: -1
         property bool replaceShown: false
+        // Aa: kept while the pane is, and applied while the bar is open.
+        property bool matchCase: false
         readonly property bool canReplace: !doc.readOnly && !pane.readMode
         readonly property bool hasMatch: findField.text.length > 0 && total > 0
 
@@ -624,7 +644,7 @@ FocusScope {
         // line to themselves and the controls go under them.
         readonly property real room: Math.max(0, pane.width - 32)
         readonly property real beside: Math.max(
-            (countLabel.visible ? countLabel.width + 4 : 0) + (replaceToggle.visible ? replaceToggle.width + 4 : 0)
+            caseControl.width + 4 + (countLabel.visible ? countLabel.width + 4 : 0) + (replaceToggle.visible ? replaceToggle.width + 4 : 0)
                 + nextControl.width + previousControl.width + closeControl.width + 12,
             replaceShown ? replaceButton.width + replaceAllButton.width + 8 : 0)
         readonly property bool stacked: room < beside + 80
@@ -639,6 +659,7 @@ FocusScope {
                 replaced = -1
             }
             visible = true
+            doc.searchCaseSensitive = matchCase
             if (edit.selectedText.length > 0 && edit.selectedText.indexOf(" ") < 0) findField.text = edit.selectedText
             findField.forceActiveFocus()
             findField.selectAll()
@@ -646,11 +667,21 @@ FocusScope {
         }
         function close() {
             visible = false
+            highlightTimer.stop()
             doc.searchTerm = ""
+            // Search results opened later match any case.
+            doc.searchCaseSensitive = false
             edit.forceActiveFocus()
         }
+        // The highlighting waits for a pause in typing; the count doesn't.
         function update() {
-            doc.searchTerm = findField.text
+            highlightTimer.restart()
+            count()
+        }
+        function toggleCase() {
+            matchCase = !matchCase
+            replaced = -1
+            doc.searchCaseSensitive = matchCase
             count()
         }
         function count() { total = doc.countOf(findField.text) }
@@ -716,6 +747,8 @@ FocusScope {
         // Clicks stay here: in the text behind they'd move the selection.
         MouseArea { anchors.fill: parent }
 
+        Timer { id: highlightTimer; interval: 70; onTriggered: doc.searchTerm = findField.text }
+
         // The text changed under the bar: typing, undo, a reload.
         Timer { id: recount; interval: 100; onTriggered: if (findBar.visible) findBar.count() }
 
@@ -748,6 +781,25 @@ FocusScope {
                             findBar.handleKey(event, replaceField)
                         }
                     }
+                }
+                FindControl {
+                    id: caseControl
+                    objectName: "findCase"
+                    text: "Aa"
+                    font.pixelSize: 12
+                    color: findBar.matchCase ? appTheme.accent : appTheme.foreground
+                    opacity: findBar.matchCase ? 1 : 0.65
+                    background: Rectangle {
+                        visible: findBar.matchCase
+                        anchors.fill: parent
+                        anchors.topMargin: 4
+                        anchors.bottomMargin: 4
+                        radius: Math.min(4, appTheme.radius)
+                        color: Qt.alpha(Qt.color(appTheme.accent), 0.18)
+                        border.color: appTheme.accent
+                    }
+                    tip: qsTr("Match case")
+                    onClicked: findBar.toggleCase()
                 }
                 Label {
                     id: countLabel

@@ -1674,6 +1674,12 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   | resuming a worker that's gone | a report's checks, and a failure sent back to its worker |
   | the checks of a worker whose program has ended | a reviewer already at work, its verdict and what follows from it |
   | starting an item's reviewer, or replacing one that's gone | what you decide with `cortland-ctl queue` (accept, decide, drop, retry, or send back to a worker still open) |
+
+  A window that closes while a pane it was asked for is opening (a worker's,
+  started or resumed, a new lead's, or an agent's asked to draft an answer)
+  fails that start, as when the pane can't open. If the pane opened all the
+  same, its agent is stopped before its worktree or files are removed, and one
+  that opens later is stopped as it opens.
 - **Worker:** the item's `worker:` command, else `[queue] worker` (default
   `claude`), started with `task_spawn` and Cortland's brief. The task's
   request is the spec verbatim plus a handoff note per dependency (its id,

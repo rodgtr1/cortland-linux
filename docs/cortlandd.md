@@ -711,7 +711,11 @@ and task visibility) are enforced identically in `cortlandd`.
   and focus). On `ForwardResponse`, `cortlandd` records `worker.paneId`, sets
   `worker.status = "working"`, sets `m_parentOf[paneId] = leadPane`, saves the
   task file, and pushes a `tasks` `StateEvent`. On split error, the worker entry
-  is rolled back and the task file re-saved.
+  is rolled back and the task file re-saved. A `pane_split` for the queue also
+  carries a `spawn_token`, which the window puts in the new session's metadata
+  (`spawnToken`): when the request fails, as when the window goes before it
+  answers, `cortlandd` stops the session with that token before the rollback,
+  and closes one that opens with it later.
 - **With no window attached:** `task_spawn` (and `pane_split`) spawns a
   `DaemonSession` directly inside `cortlandd` with `tabId` empty:
   - Allocates a unique `paneId` via `panenames::newPaneId`.

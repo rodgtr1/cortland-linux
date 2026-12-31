@@ -82,6 +82,8 @@ public:
     // (#eq?, #match?, #any-of? and their negations) fail are skipped. Spans
     // are clipped to the range and sorted by start.
     QList<Span> spans(int start, int end) const;
+    // Test hook: how many times spans() has queried the tree.
+    int queries() const { return m_queries; }
 
     // The leading components of every capture with a role in the text, for
     // tests ("keyword", "string", ...).
@@ -97,6 +99,7 @@ private:
     TSParser* m_parser = nullptr;
     TSTree* m_tree = nullptr;
     QString m_text;
+    mutable int m_queries = 0;
     // The offset each line starts at; [0] is 0.
     std::vector<int> m_lineStarts{0};
 };

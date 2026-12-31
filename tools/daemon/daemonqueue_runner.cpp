@@ -950,6 +950,25 @@ void DaemonServer::queueClosePane(const QString& paneId) {
                     win);
 }
 
+void DaemonServer::queueSpawnFailed(const QString& token) {
+    if (token.isEmpty()) return;
+    m_failedSpawns.insert(token);
+    QStringList strays;
+    for (const DaemonSession* s : std::as_const(m_sessions))
+        if (!s->exited && queueSpawnHasFailed(*s)) strays << s->id;
+    for (const QString& sid : std::as_const(strays)) {
+        qInfo("cortlandd: queue: stopping session %s: its start failed as its pane opened", qPrintable(sid));
+        // Not through a window (queueClosePane), which would answer only once
+        // what it runs on is gone.
+        destroySession(sid, true);
+    }
+}
+
+bool DaemonServer::queueSpawnHasFailed(const DaemonSession& s) const {
+    const QString token = s.meta.value(QStringLiteral("spawnToken")).toString();
+    return !token.isEmpty() && m_failedSpawns.contains(token);
+}
+
 void DaemonServer::queueEndRun(const QString& root, const queue::Item& run, bool removeWorktree, bool force) {
     // Its checks, if they wait for a permit, aren't wanted; if they run, what
     // they find is dropped.

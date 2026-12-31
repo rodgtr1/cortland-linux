@@ -17,10 +17,13 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QProcessEnvironment>
+#include <QSet>
 #include <QStandardPaths>
 #include <QUuid>
 
+#include <algorithm>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace panelaunch {
 namespace {
@@ -91,17 +94,35 @@ Spec buildSpec(const ConfigFields& cfg, const Request& req) {
 
 bool isGitConfigProtected(const QString& workspaceRoot, const QString& gitCommonDir, const QStringList& sandboxArgs) {
     if (workspaceRoot.isEmpty()) return false;
-    const QString config = QFileInfo(workspaceRoot + QStringLiteral("/.git")).isDir()
-                               ? workspaceRoot + QStringLiteral("/.git/config")
-                               : !gitCommonDir.isEmpty() ? gitCommonDir + QStringLiteral("/config") : QString();
-    if (config.isEmpty()) return false;
+    const QString gitDir = QFileInfo(workspaceRoot + QStringLiteral("/.git")).isDir()
+                               ? workspaceRoot + QStringLiteral("/.git")
+                               : gitCommonDir;
+    if (gitDir.isEmpty()) return false;
+    QSet<QString> fixed, writable;
     for (int i = 0; i + 2 < sandboxArgs.size() && sandboxArgs[i] != QLatin1String("--"); ++i) {
-        if (sandboxArgs[i] == QLatin1String("--ro-bind") && sandboxArgs[i + 1] == config &&
-            sandboxArgs[i + 2] == config) {
-            return true;
-        }
+        if (sandboxArgs[i + 1] != sandboxArgs[i + 2]) continue;
+        if (sandboxArgs[i] == QLatin1String("--ro-bind")) fixed.insert(sandboxArgs[i + 1]);
+        else if (sandboxArgs[i] == QLatin1String("--bind")) writable.insert(sandboxArgs[i + 1]);
     }
-    return false;
+    // A link could be replaced with a file, whatever is mounted there.
+    auto worktreeConfigFixed = [&fixed](const QString& dir) {
+        const QString file = dir + QStringLiteral("/config.worktree");
+        return fixed.contains(file) && !QFileInfo(file).isSymLink();
+    };
+    if (!fixed.contains(gitDir + QStringLiteral("/config")) || !worktreeConfigFixed(gitDir)) return false;
+    // A linked worktree's git directory, mounted read-write but for its pointers.
+    return std::all_of(writable.cbegin(), writable.cend(), [&](const QString& dir) {
+        return !fixed.contains(dir + QStringLiteral("/commondir")) || worktreeConfigFixed(dir);
+    });
+}
+
+QString claudeStateFolder() {
+    const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    // The shared temp folder: someone else may have made this name first.
+    const QString folder = runtime.isEmpty()
+                               ? QDir::tempPath() + QStringLiteral("/cortland-sandbox-%1").arg(::getuid())
+                               : runtime + QStringLiteral("/cortland-sandbox");
+    return droppaths::ensurePrivateDirectory(folder) ? folder : QString();
 }
 
 namespace {
@@ -234,13 +255,11 @@ Result prepare(const Spec& spec) {
         QString claudeStateProblem;
         const QString state = home + QStringLiteral("/.claude.json");
         if (spec.sandboxClaudeState && QFileInfo(state).isFile()) {
-            const QString runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
-            const QString folder =
-                (runtime.isEmpty() ? QDir::tempPath() : runtime) + QStringLiteral("/cortland-sandbox");
-            QDir().mkpath(folder);
-            QFile::setPermissions(folder, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            const QString folder = claudeStateFolder();
             const QString copy = folder + QLatin1Char('/') + owner + QStringLiteral(".claude.json");
-            if (Sandbox::writeClaudeStateCopy(state, copy, placement, home, &claudeStateProblem)) {
+            if (folder.isEmpty()) {
+                claudeStateProblem = QStringLiteral("Cortland couldn't make a private folder for a copy of it");
+            } else if (Sandbox::writeClaudeStateCopy(state, copy, placement, home, &claudeStateProblem)) {
                 opts.claudeStateCopy = copy;
                 out.claudeStateCopy = copy;
                 // Only in this copy: the real file is never changed.
@@ -327,7 +346,7 @@ Result prepare(const Spec& spec) {
         }
         if (!claudeStateProblem.isEmpty()) {
             notices << QStringLiteral(
-                "Claude Code starts here without your settings from ~/.claude.json, which couldn't be read (%1).")
+                "Claude Code starts here without your settings from ~/.claude.json, which couldn't be used (%1).")
                            .arg(claudeStateProblem);
         }
         if (opts.allowNetwork && !opts.listed && !(out.scopedToSelf && Pty::canScopeToSelf())) {

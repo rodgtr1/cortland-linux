@@ -28,10 +28,12 @@ public:
     void setExtension(const QString& extension);
     QString extension() const { return m_extension; }
     void setColors(const Colors& colors);
-    // Occurrences of `term` (case-insensitive) get a background, as search
-    // results opened in the editor do on the Mac.
+    // Occurrences of `term` get a background, as search results opened in the
+    // editor do on the Mac; any case unless setSearchCaseSensitive(true).
     void setSearchTerm(const QString& term);
     QString searchTerm() const { return m_searchTerm; }
+    void setSearchCaseSensitive(bool on);
+    bool searchCaseSensitive() const { return m_searchCase == Qt::CaseSensitive; }
 
     // Documents longer than this (UTF-16 units) are not colored, as on the Mac.
     static constexpr int kMaxLength = 1'000'000;
@@ -54,6 +56,7 @@ protected:
 private:
     void onContentsChange(int position, int removed, int added);
     void resync();
+    void recolor();
     void flushChanged();
     void queueRehighlight();
     QColor colorFor(syntax::Role role) const;
@@ -62,14 +65,16 @@ private:
     QString m_extension;
     Colors m_colors;
     QString m_searchTerm;
+    Qt::CaseSensitivity m_searchCase = Qt::CaseInsensitive;
     std::unique_ptr<syntax::TreeSitterDocument> m_tree;
     QList<syntax::Range> m_pendingChanged;
     bool m_flushQueued = false;
     bool m_rehighlightQueued = false;
     bool m_tooLarge = false;
-    // After a big change (a file opening), the whole document's spans from
-    // one query, which the recoloring that follows reads line by line rather
-    // than querying each of thousands of lines. Dropped once it has run.
+    // For a big change (a file opening, the search term changing), the whole
+    // document's spans from one query, which the recoloring that follows reads
+    // line by line rather than querying each of thousands of lines. Dropped
+    // once it has run.
     QList<syntax::Span> m_bulkSpans;
     bool m_bulkValid = false;
 };

@@ -86,7 +86,7 @@ Item {
     ListModel { id: queuePanesModel }
 
     // `sandbox`: {sandbox, sandboxNetwork, confine, trustWorkspace, env,
-    // extraRo, extraRw}; what's missing follows
+    // extraRo, extraRw, spawnToken}; what's missing follows
     // [sandbox]. `confine` is another sandboxed pane's sandboxScope: the new
     // pane gets exactly that workspace (TerminalView.sandboxConfine).
     // `hostsAtMost`: the hosts of the sandboxed pane whose program asked for
@@ -103,6 +103,7 @@ Item {
                                                                                  : config.sandboxAllowNetwork,
                        startSessionId: sessionId || "",
                        startTrust: !!sandbox.trustWorkspace,
+                       startSpawnToken: sandbox.spawnToken || "",
                        startEnv: JSON.stringify(sandbox.env || []),
                        startExtraRo: JSON.stringify(sandbox.extraRo || []),
                        startExtraRw: JSON.stringify(sandbox.extraRw || []) })
@@ -413,6 +414,7 @@ Item {
             // A queue worker's: trusted workspace, environment, read-only paths
             // (Automation::sandboxOptions).
             required property bool startTrust
+            required property string startSpawnToken
             required property string startEnv
             required property string startExtraRo
             required property string startExtraRw
@@ -443,6 +445,7 @@ Item {
             sandboxExtraRw: config.sandboxExtraRw.concat(JSON.parse(startExtraRw))
             sandboxExtraRo: config.sandboxExtraRo.concat(JSON.parse(startExtraRo))
             sandboxTrustWorkspace: startTrust
+            spawnToken: startSpawnToken
             environment: JSON.parse(startEnv)
             sandboxEnv: config.sandboxEnv
             sandboxProfiles: config.sandboxProfiles

@@ -1,5 +1,6 @@
 #include "headlessvt.h"
 
+#include "daemonprotocol.h"
 #include "streamscanner.h"
 
 #include <QStringList>
@@ -34,9 +35,14 @@ struct RenderedTerm {
             term = nullptr;
             return;
         }
-        if (!replay.isEmpty()) {
-            ghostty_terminal_vt_write(term, reinterpret_cast<const uint8_t*>(replay.constData()), size_t(replay.size()));
-        }
+        feed(replay);
+    }
+    RenderedTerm(const RenderedTerm&) = delete;
+    RenderedTerm& operator=(const RenderedTerm&) = delete;
+
+    void feed(const QByteArray& data) {
+        if (!term || data.isEmpty()) return;
+        ghostty_terminal_vt_write(term, reinterpret_cast<const uint8_t*>(data.constData()), size_t(data.size()));
     }
 
     ~RenderedTerm() {
@@ -171,15 +177,48 @@ struct RenderedTerm {
     }
 };
 
-} // namespace
-
-QString readVisible(const QByteArray& replay, int cols, int rows, int lines) {
-    RenderedTerm term(replay, cols, rows);
+QString visibleText(const RenderedTerm& term, int lines) {
     QStringList out = term.visibleLines();
     while (!out.isEmpty() && out.last().trimmed().isEmpty()) out.removeLast();
     if (out.size() > 12) out = out.mid(out.size() - 12);
     if (lines > 0 && out.size() > lines) out = out.mid(out.size() - lines);
     return out.join(QLatin1Char('\n'));
+}
+
+} // namespace
+
+QString readVisible(const QByteArray& replay, int cols, int rows, int lines) {
+    return visibleText(RenderedTerm(replay, cols, rows), lines);
+}
+
+struct ScreenTracker::Term {
+    RenderedTerm screen;
+};
+
+ScreenTracker::ScreenTracker() = default;
+ScreenTracker::~ScreenTracker() = default;
+
+void ScreenTracker::reset() { m_term.reset(); }
+
+QString ScreenTracker::readVisible(const ReplayBuffer& replay, quint64 totalBytes, int cols, int rows) {
+    const bool follows = m_term && cols == m_cols && rows == m_rows && totalBytes >= m_at &&
+                         totalBytes - m_at <= quint64(replay.size());
+    if (follows) {
+        const QByteArray news = replay.tail(qsizetype(totalBytes - m_at));
+        m_term->screen.feed(news);
+        m_bytesFed += quint64(news.size());
+    } else {
+        const QByteArray all = replay.snapshot();
+        m_term.reset();
+        m_term.reset(new Term{{all, cols, rows}});
+        m_cols = cols;
+        m_rows = rows;
+        m_bytesFed += quint64(all.size());
+    }
+    m_at = totalBytes;
+    const QString text = visibleText(m_term->screen, 0);
+    if (!m_term->screen.term) reset();  // couldn't be made: try again next time
+    return text;
 }
 
 RecentRead readRecent(const QByteArray& replay, quint64 totalBytes, const QString& generation, int cols, int rows,

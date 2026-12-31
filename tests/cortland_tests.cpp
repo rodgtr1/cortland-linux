@@ -7290,6 +7290,47 @@ private slots:
         QVERIFY(shown != first && shown != second);
     }
 
+    // A tab in the background copies no frames however much it prints, and
+    // the first frame drawn once it's shown has it all.
+    void aHiddenPaneDrawsOnceShown() {
+        MainWindowRig rig;
+        QVERIFY(rig.window);
+        rig.window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(rig.window));
+        QTRY_COMPARE(rig.tabs(), 1);
+        auto* view = rig.eval("grids.itemAt(0).activeView").value<TerminalView*>();
+        QVERIFY(view);
+        QTRY_VERIFY_WITH_TIMEOUT(view->running(), 15000);
+        // Shown, output is drawn.
+        quint64 before = view->frameSerial();
+        view->sendText("shown\n");
+        QTRY_VERIFY_WITH_TIMEOUT(view->visibleText().contains("shown"), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(view->frameSerial() > before, 5000);
+
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], '')");
+        QTRY_COMPARE(rig.tabs(), 2);
+        QTRY_VERIFY(!view->isVisible());
+        QTest::qWait(100);
+        before = view->frameSerial();
+        for (int i = 0; i < 10; ++i) {
+            const QString word = QString("hidden%1x").arg(i);
+            view->sendText(word + "\n");
+            QTRY_VERIFY_WITH_TIMEOUT(view->visibleText().contains(word), 15000);
+            QTest::qWait(20);  // past an output frame's wait
+        }
+        QCOMPARE(view->frameSerial(), before);
+
+        // Shown: the very next frame, with no wait for a timer.
+        rig.eval("win.selectTab(0)");
+        QVERIFY(view->isVisible());
+        QCOMPARE(view->frameSerial(), before);
+        rig.window->grabWindow();
+        QCOMPARE(view->frameSerial(), before + 1);
+        // And drawn as it comes again.
+        view->sendText("again\n");
+        QTRY_VERIFY_WITH_TIMEOUT(view->frameSerial() > before + 1, 15000);
+    }
+
     // Back at the prompt of a shell with no integration, nothing says the
     // agent ended; the pane doesn't count all the same.
     void recallSkipsAPaneAtItsPrompt() {
@@ -7832,7 +7873,7 @@ private slots:
             const QRectF all = bar->mapRectToItem(pane, QRectF(0, 0, bar->width(), bar->height()));
             if (!QRectF(0, 0, pane->width(), pane->height()).contains(all)) return false;
             QList<QRectF> seen;
-            for (const char* name : {"findField", "replaceToggle", "findClose", "replaceField", "replaceButton", "replaceAllButton"}) {
+            for (const char* name : {"findField", "findCase", "replaceToggle", "findClose", "replaceField", "replaceButton", "replaceAllButton"}) {
                 QQuickItem* item = rig.find(name);
                 if (!item) return false;
                 const QRectF r = item->mapRectToItem(bar, QRectF(0, 0, item->width(), item->height()));
@@ -7926,6 +7967,44 @@ private slots:
         rig.key(Qt::Key_Tab);
         rig.key(Qt::Key_Return);
         QCOMPARE(d->text(), QString::fromUtf8(text));
+
+        // Aa: the count, the highlighting and stepping match case, until it's
+        // off; closed, the bar leaves later highlighting matching any case.
+        rig.key(Qt::Key_Tab);
+        clear();
+        rig.EndSessionsRig::type("Foo");
+        QCOMPARE(status(), QString("12 matches"));
+        QTRY_COMPARE(d->searchTerm(), QString("Foo"));
+        press("findCase");
+        QVERIFY(d->searchCaseSensitive());
+        QCOMPARE(status(), QString("10 matches"));
+        rig.shot("find-bar-match-case");
+        rig.key(Qt::Key_Escape);
+        QVERIFY(!d->searchCaseSensitive());
+        QCOMPARE(d->searchTerm(), QString());
+
+        // Ctrl+H: find with the replace row, from the text; Aa is as it was left.
+        in("edit.cursorPosition = 0");
+        QTRY_VERIFY(in("edit.activeFocus").toBool());
+        QTest::keyClick(rig.window, Qt::Key_H, Qt::ControlModifier);
+        QTRY_VERIFY(focused("replaceField"));
+        QVERIFY(d->searchCaseSensitive());
+        QCOMPARE(status(), QString("10 matches"));
+        QCOMPARE(d->text(), QString::fromUtf8(text));
+        press("findCase");
+        QCOMPARE(status(), QString("12 matches"));
+        rig.key(Qt::Key_Escape);
+        // From read mode too, and the field keeps the cursor.
+        in("pane.setReadMode(true)");
+        QTest::qWait(50);
+        QTest::keyClick(rig.window, Qt::Key_H, Qt::ControlModifier);
+        QTest::qWait(50);
+        QVERIFY(focused("replaceField"));
+        rig.key(Qt::Key_Tab);
+        QVERIFY(focused("findField"));
+        clear();
+        rig.key(Qt::Key_Tab);
+        QVERIFY(focused("replaceField"));
 
         // Narrow: a tab's thinnest pane, and some between.
         rig.key(Qt::Key_Tab);
@@ -15038,6 +15117,164 @@ private slots:
         QVERIFY(Sandbox::ensureProtectedPlaceholders(o).isEmpty());
     }
 
+    // ~/.gemini and ~/.pi alone: the folders in them that hold settings are
+    // made too, each a mount of its own, so it can't be moved away either.
+    void sandboxPlaceholdersMakeAgentConfigFolders() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath(), home = base + "/home", ws = base + "/proj";
+        for (const QString& d : {home + "/.gemini", home + "/.pi", ws}) QVERIFY(QDir().mkpath(d));
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        const QStringList created = Sandbox::ensureProtectedPlaceholders(o);
+        const QString joined = Sandbox::buildArgs("/bin/sh", {}, o).join(' ');
+        for (const char* p : {"/.gemini/config", "/.pi/agent"}) {
+            QVERIFY2(created.contains(home + p), p);
+            QVERIFY2(joined.contains("--bind " + home + p + " " + home + p + " "), p);
+        }
+        for (const char* p : {"/.gemini/config/hooks.json", "/.gemini/config/mcp_config.json", "/.gemini/config/skills",
+                              "/.pi/agent/settings.json", "/.pi/agent/extensions", "/.pi/agent/AGENTS.md"}) {
+            QVERIFY2(created.contains(home + p), p);
+            QVERIFY2(joined.contains("--ro-bind " + home + p + " " + home + p + " "), p);
+        }
+        QVERIFY(!QFileInfo::exists(home + "/.pi/agent/SYSTEM.md"));
+        QVERIFY(Sandbox::ensureProtectedPlaceholders(o).isEmpty());
+
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        auto run = [&](const QString& script) {
+            QProcess p;
+            p.start(Sandbox::bwrapPath(), Sandbox::buildArgs("/bin/sh", {"-c", script}, o));
+            return p.waitForFinished(20000) && p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        QCOMPARE(run("echo x > " + home + "/.pi/agent/auth.json"), 0);  // still the agent's to use
+        for (const QString& d : {home + "/.gemini/config", home + "/.pi/agent"}) QVERIFY(run("mv " + d + " " + d + ".old") != 0);
+        QVERIFY(run("echo x > " + home + "/.gemini/config/hooks.json") != 0);
+        QVERIFY(run("echo x > " + home + "/.pi/agent/settings.json") != 0);
+    }
+
+    // Git reads config.worktree like config once extensions.worktreeConfig is
+    // on, so it's made, and mounted read-only, wherever git would look.
+    void sandboxProtectsWorktreeConfig() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        GitTrustRig rig;
+        QVERIFY(rig.ready);
+        const QString wt = rig.base + "/elsewhere/feat", common = rig.repo + "/.git", own = common + "/worktrees/feat";
+        QVERIFY(rig.git(rig.repo, {"worktree", "add", "-q", "-b", "feat", wt}));
+        QVERIFY(rig.git(rig.repo, {"config", "extensions.worktreeConfig", "true"}));
+        const QString nested = rig.repo + "/vendor/lib", module = common + "/modules/sub";
+        QVERIFY(rig.init(nested));
+        QVERIFY(QDir().mkpath(module));
+        write(module + "/HEAD", "ref: refs/heads/main\n");
+        auto options = [&](const QString& workspace) {
+            Sandbox::Options o;
+            o.homeDir = rig.home;
+            o.workspaceRoot = workspace;
+            if (workspace == wt) o.gitCommonDir = Sandbox::resolveGitCommonDir(wt);
+            return o;
+        };
+        auto isProtected = [](const Sandbox::Options& o, const QStringList& args) {
+            return panelaunch::isGitConfigProtected(o.workspaceRoot, o.gitCommonDir, args);
+        };
+        const Sandbox::Options linked = options(wt), main = options(rig.repo);
+        QCOMPARE(linked.gitCommonDir, common);
+        // Without the file there's nothing to mount.
+        QVERIFY(!isProtected(linked, Sandbox::buildArgs("/bin/sh", {}, linked)));
+        QVERIFY(!isProtected(main, Sandbox::buildArgs("/bin/sh", {}, main)));
+
+        QStringList created = Sandbox::ensureProtectedPlaceholders(linked);
+        for (const QString& d : {common, own, module}) QVERIFY2(created.contains(d + "/config.worktree"), qPrintable(d));
+        created = Sandbox::ensureProtectedPlaceholders(main);
+        QVERIFY(created.contains(nested + "/.git/config.worktree"));
+        for (const Sandbox::Options& o : {linked, main}) {
+            const QStringList args = Sandbox::buildArgs("/bin/sh", {}, o);
+            QStringList dirs{common, own, module};
+            if (o.workspaceRoot == rig.repo) dirs << nested + "/.git";
+            for (const QString& d : std::as_const(dirs)) {
+                const QString file = d + "/config.worktree";
+                QCOMPARE(QFileInfo(file).size(), 0);
+                QVERIFY2(args.join(' ').contains("--ro-bind " + file + " " + file + " "), qPrintable(file));
+            }
+            QVERIFY(isProtected(o, args));
+        }
+        // Each one git reads there counts: the repository's and the worktree's own.
+        for (const QString& d : {common, own}) {
+            QStringList args = Sandbox::buildArgs("/bin/sh", {}, linked);
+            const qsizetype at = args.indexOf(d + "/config.worktree");
+            QVERIFY(at > 0);
+            args.remove(at - 1, 3);
+            QVERIFY2(!isProtected(linked, args), qPrintable(d));
+        }
+        // Git still works with the empty file there.
+        QVERIFY(rig.git(wt, {"status"}));
+        QVERIFY(rig.git(rig.repo, {"worktree", "add", "-q", "-b", "more", rig.base + "/elsewhere/more"}));
+
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        for (const QString& d : {common, own}) {
+            QProcess p;
+            p.start(Sandbox::bwrapPath(), Sandbox::buildArgs("/bin/sh", {"-c", "echo x > " + d + "/config.worktree"}, linked));
+            QVERIFY(p.waitForFinished(20000));
+            QVERIFY2(p.exitCode() != 0, qPrintable(d));
+            QCOMPARE(QFileInfo(d + "/config.worktree").size(), 0);
+        }
+    }
+
+    // The copies of ~/.claude.json go only in a folder that's this user's
+    // alone, also without a runtime folder, in the shared temp folder.
+    void claudeStateFolderIsPrivate() {
+        QTemporaryDir dir;
+        const QByteArray runtime = qgetenv("XDG_RUNTIME_DIR"), temp = qgetenv("TMPDIR");
+        const bool hadRuntime = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR"), hadTemp = qEnvironmentVariableIsSet("TMPDIR");
+        const auto restore = qScopeGuard([&] {
+            hadRuntime ? qputenv("XDG_RUNTIME_DIR", runtime) : qunsetenv("XDG_RUNTIME_DIR");
+            hadTemp ? qputenv("TMPDIR", temp) : qunsetenv("TMPDIR");
+        });
+        const auto ownerOnly = [](const QString& path) {
+            return !(QFile::permissions(path) & (QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup |
+                                                 QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther));
+        };
+        const QString run = dir.path() + "/run", tmp = dir.path() + "/tmp";
+        QVERIFY(QDir().mkpath(run) && QDir().mkpath(tmp));
+        QVERIFY(QFile::setPermissions(run, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        qputenv("TMPDIR", QFile::encodeName(tmp));
+        qputenv("XDG_RUNTIME_DIR", QFile::encodeName(run));
+        QCOMPARE(panelaunch::claudeStateFolder(), run + "/cortland-sandbox");
+        QVERIFY(ownerOnly(run + "/cortland-sandbox"));
+
+        // Without one, Qt makes its own in the temp folder, and has none when
+        // something else is at that name.
+        qunsetenv("XDG_RUNTIME_DIR");
+        const QString made = QFileInfo(panelaunch::claudeStateFolder()).path();
+        QCOMPARE(QFileInfo(made).path(), tmp);
+        QVERIFY(QDir(made).removeRecursively());
+        write(made, "");
+        const QString folder = tmp + QString("/cortland-sandbox-%1").arg(::getuid());
+        // Someone's link, or file, at that name.
+        QVERIFY(QDir().mkpath(dir.path() + "/theirs"));
+        QVERIFY(QFile::link(dir.path() + "/theirs", folder));
+        QCOMPARE(panelaunch::claudeStateFolder(), QString());
+        QVERIFY(QFile::remove(folder));
+        write(folder, "");
+        QCOMPARE(panelaunch::claudeStateFolder(), QString());
+        // A pane then starts without a copy, and says so.
+        if (!QStandardPaths::findExecutable("git").isEmpty()) {
+            GitTrustRig rig;
+            QVERIFY(rig.ready);
+            write(rig.home + "/.claude.json", "{}\n");
+            const panelaunch::Result r = rig.launch(rig.repo);
+            QVERIFY2(r.ok, qPrintable(r.error));
+            QCOMPARE(r.claudeStateCopy, QString());
+            QVERIFY2(r.notice.contains("couldn't make a private folder"), qPrintable(r.notice));
+        }
+        QVERIFY(QFile::remove(folder));
+        // Open to others: closed first.
+        QVERIFY(QDir().mkpath(folder));
+        QVERIFY(QFile::setPermissions(folder, QFile::permissions(folder) | QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther));
+        QCOMPARE(panelaunch::claudeStateFolder(), folder);
+        QVERIFY(ownerOnly(folder));
+    }
+
     // Every protected agent path either gets a stand-in or is one whose mere
     // presence would change the agent; ~/.npm stays out; ~/.antigravity's
     // configuration is protected; the workspace gets no stand-in files.
@@ -19938,6 +20175,50 @@ private slots:
         QVERIFY(row && row->property("nested").toBool());
         QVERIFY(!files);
         QVERIFY2(!texts.join('|').contains("search-repo") && !texts.join('|').contains("7t"), qPrintable(texts.join('|')));
+    }
+
+    // The token cortlandd asks for a pane with (pane_split's spawn_token) is in
+    // that pane's session, beside another pane or in a tab of its own, so
+    // cortlandd can tell it when the window goes before it answers. No other
+    // pane has one.
+    void spawnTokenIsInThePanesSession() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        MainWindowRig w;
+        QVERIFY(w.window);
+        w.window->resize(1100, 700);
+        QVERIFY(QTest::qWaitForWindowExposed(w.window));
+        QTRY_COMPARE(w.tabs(), 1);
+        QVERIFY(w.typingReachesVisiblePane());
+        QHash<QString, QString> panes;  // by token
+        auto open = [&](const QString& token, const QJsonObject& where) {
+            QJsonObject got, r{{"action", "pane_split"}, {"direction", "right"}, {"cwd", "/tmp"}, {"focus", false},
+                               {"command", QJsonArray{"/bin/cat"}}};
+            if (!token.isEmpty()) r["spawn_token"] = token;
+            for (auto it = where.begin(); it != where.end(); ++it) r[it.key()] = it.value();
+            auto* c = new IpcConnection([&](const QJsonObject& reply) { got = reply; }, &w.automation);
+            w.automation.handle(c, QJsonDocument(r).toJson(QJsonDocument::Compact));
+            const bool answered = QTest::qWaitFor([&] { return !got.isEmpty(); }, 5000);
+            panes[token] = got.value("result").toObject().value("pane").toObject().value("pane_id").toString();
+            return answered && !panes[token].isEmpty();
+        };
+        QVERIFY(open("split-token", {{"pane_id", w.pane(0)}}));
+        QVERIFY(open({}, {{"pane_id", w.pane(0)}}));
+        QVERIFY(open("tab-token", {{"new_tab_title", "Queue"}}));
+        QCOMPARE(w.tabs(), 2);
+        for (auto it = panes.cbegin(); it != panes.cend(); ++it) {
+            QJsonObject meta;
+            QTRY_VERIFY_WITH_TIMEOUT(([&] {
+                QJsonArray sessions;
+                DaemonPty::listSessions(sessions, daemon.sock);
+                for (const QJsonValue& v : std::as_const(sessions))
+                    if (v["meta"]["paneId"].toString() == it.value()) meta = v["meta"].toObject();
+                return !meta.isEmpty();
+            }()), 10000);
+            QCOMPARE(meta.value("spawnToken").toString(), it.key());
+            QCOMPARE(meta.contains("spawnToken"), !it.key().isEmpty());
+        }
     }
 
     // Two windows on one cortlandd: "led by" and the menu go to a pane only the

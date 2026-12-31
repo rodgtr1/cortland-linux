@@ -47,19 +47,38 @@ void SyntaxHighlighter::setExtension(const QString& extension) {
     if (ext == m_extension) return;
     m_extension = ext;
     resync();
-    rehighlight();
+    recolor();
 }
 
 void SyntaxHighlighter::setColors(const Colors& colors) {
     m_colors = colors;
-    if (document()) rehighlight();
+    recolor();
 }
 
 void SyntaxHighlighter::setSearchTerm(const QString& term) {
     const QString t = term.trimmed();
     if (t == m_searchTerm) return;
     m_searchTerm = t;
-    if (document()) rehighlight();
+    recolor();
+}
+
+void SyntaxHighlighter::setSearchCaseSensitive(bool on) {
+    const Qt::CaseSensitivity cs = on ? Qt::CaseSensitive : Qt::CaseInsensitive;
+    if (cs == m_searchCase) return;
+    m_searchCase = cs;
+    if (!m_searchTerm.isEmpty()) recolor();
+}
+
+// Recolors every line, from one query over the document.
+void SyntaxHighlighter::recolor() {
+    if (!document()) return;
+    if (m_tree && m_tree->parsed()) {
+        m_bulkSpans = m_tree->spans(0, int(m_tree->text().size()));
+        m_bulkValid = true;
+    }
+    rehighlight();
+    m_bulkValid = false;
+    m_bulkSpans.clear();
 }
 
 // Rebuilds the parse from the document as it is.
@@ -135,7 +154,7 @@ void SyntaxHighlighter::queueRehighlight() {
     m_rehighlightQueued = true;
     QTimer::singleShot(0, this, [this] {
         m_rehighlightQueued = false;
-        if (document()) rehighlight();
+        recolor();
     });
 }
 
@@ -189,7 +208,7 @@ void SyntaxHighlighter::highlightBlock(const QString& text) {
 
     if (!m_searchTerm.isEmpty() && m_colors.search.isValid()) {
         int from = 0;
-        while ((from = int(text.indexOf(m_searchTerm, from, Qt::CaseInsensitive))) >= 0) {
+        while ((from = int(text.indexOf(m_searchTerm, from, m_searchCase))) >= 0) {
             for (int i = from; i < from + m_searchTerm.size(); ++i) {
                 QTextCharFormat f = format(i);
                 f.setBackground(m_colors.search);

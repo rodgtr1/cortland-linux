@@ -154,6 +154,8 @@ struct DaemonSession {
     // Whether the program asked for bracketed paste, for pane_run.
     headlessvt::BracketedPasteTracker pasteMode;
     ReplayBuffer replay;
+    // The screen promptOnScreen reads, kept while an agent runs here.
+    mutable headlessvt::ScreenTracker promptScreen;
     QList<PtyAttachment> attachments;
     QString sizeOwnerWindowToken;
     QString handoffSizeOwnerToken;
@@ -346,6 +348,12 @@ public:
     bool paneLiveForTest(const QString& paneId) const {
         const DaemonSession* s = findSessionByPaneId(paneId);
         return s && !s->exited;
+    }
+    // A pane's kept screen (DaemonSession::promptScreen): whether there is
+    // one, and the bytes fed to it so far.
+    QPair<bool, quint64> promptScreenForTest(const QString& paneId) const {
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        return s ? qMakePair(s->promptScreen.active(), s->promptScreen.bytesFed()) : qMakePair(false, quint64(0));
     }
     // Writes every task file with unsaved log entries now (done, eviction,
     // handoff, shutdown).
@@ -1188,8 +1196,17 @@ private:
     // The reviews that wait for a window: one just attached. As
     // queueRunHeldChecks, up to `tries` times while it puts its panes back.
     void queueRunHeldReviews(int tries);
+    // A pane the queue asked a window for (a worker, reviewer, drafter or new
+    // lead) carries that request's token: spawn_token in the pane_split,
+    // spawnToken in its session's metadata. queueSpawnFailed: the request
+    // failed, as when the window went before answering. A pane that opened all
+    // the same is stopped here and now, so call it before undoing what it runs
+    // on; one that opens later is closed as it opens (handleSpawn).
+    void queueSpawnFailed(const QString& token);
+    bool queueSpawnHasFailed(const DaemonSession& session) const;
     // A reviewer whose pane opened but whose window went before saying so:
-    // its queue task doesn't have it as a worker, so it's no review's.
+    // its queue task doesn't have it as a worker, so it's no review's. Told by
+    // its brief, for a window from before spawn tokens, and across a restart.
     bool queueStrayReviewer(const DaemonSession& session) const;
     // Closes their panes: when a reviewer's start fails, when one opens
     // later still (handleSpawn), and before another starts.
@@ -1814,6 +1831,7 @@ private:
     QHash<QString, QJsonObject> m_windowTurns;
     QHash<QString, QJsonObject> m_checks;  // VerifyModel::paneStatus as last told to windows, by pane
     QHash<int, PendingForward> m_pendingForwards;
+    QSet<QString> m_failedSpawns;  // queueSpawnFailed's tokens
     int m_nextForwardReqId = 1;
     QTimer m_idleTimer;
     QTimer m_exitedPruneTimer;

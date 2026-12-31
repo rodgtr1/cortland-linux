@@ -838,6 +838,7 @@ void TerminalView::start() {
         if (!m_title.isEmpty()) meta[QStringLiteral("title")] = m_title;
         if (!m_command.isEmpty()) meta[QStringLiteral("command")] = m_command;
         if (!m_argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(m_argv);
+        if (!m_spawnToken.isEmpty()) meta[QStringLiteral("spawnToken")] = m_spawnToken;
         meta[QStringLiteral("sandbox")] = m_sandboxed;
         daemon->setSpawnMetadata(meta);
         attachBackend(daemon);
@@ -921,6 +922,7 @@ void TerminalView::start() {
     if (!m_title.isEmpty()) meta[QStringLiteral("title")] = m_title;
     if (!m_command.isEmpty()) meta[QStringLiteral("command")] = m_command;
     if (!m_argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(m_argv);
+    if (!m_spawnToken.isEmpty()) meta[QStringLiteral("spawnToken")] = m_spawnToken;
     if (!m_proofDir.isEmpty()) meta[QStringLiteral("proofDir")] = m_proofDir;
     meta[QStringLiteral("sandbox")] = m_sandboxed;
     if (m_sandboxed) {
@@ -987,6 +989,11 @@ void TerminalView::itemChange(ItemChange change, const ItemChangeData& value) {
     if (change == ItemSceneChange || change == ItemDevicePixelRatioHasChanged) {
         updateMetrics();
         relayout();
+    } else if (change == ItemVisibleHasChanged) {
+        // Output while hidden was only noted (requestOutputFrame): draw it
+        // now, not up to a frame's wait later.
+        m_outputFrameTimer.stop();
+        if (value.boolValue && m_frameDirty) polish();
     }
 }
 
@@ -1002,7 +1009,12 @@ void TerminalView::requestOutputFrame() {
     // draw a whole new screen for every chunk read, and drawing, not parsing,
     // is what limits throughput. Output frames come at most every
     // kOutputFrameMs; the first after a pause, like echoed typing, at once.
+    // A hidden pane draws none: it catches up when it's shown (itemChange).
     m_frameDirty = true;
+    if (!isVisible()) {
+        m_outputFrameTimer.stop();
+        return;
+    }
     if (m_outputFrameTimer.isActive()) return;
     const qint64 since = m_lastFrame.isValid() ? m_lastFrame.elapsed() : kOutputFrameMs;
     if (since >= kOutputFrameMs) {
@@ -1021,6 +1033,12 @@ void TerminalView::refreshScroll() {
 }
 
 void TerminalView::updatePolish() {
+    if (!isVisible()) {
+        // m_frameDirty stays. The scroll position is still followed, as output
+        // goes by it (feed's scroll to the bottom).
+        refreshScroll();
+        return;
+    }
     // Copying the engine's state happens on the GUI thread, once per frame
     // however much output arrived since the last one.
     // While another window owns the size, the engine's grid is larger or

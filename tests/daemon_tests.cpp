@@ -490,6 +490,8 @@ struct QueueWindow {
             QJsonObject meta{{QStringLiteral("paneId"), paneId}, {QStringLiteral("cwd"), cwd}};
             if (commandPanes && runCommands && !argv.isEmpty())
                 meta[QStringLiteral("argv")] = QJsonArray::fromStringList(argv);
+            if (const QString token = req.value(QStringLiteral("spawn_token")).toString(); !token.isEmpty())
+                meta[QStringLiteral("spawnToken")] = token;
             if (paneMeta) paneMeta(argv, meta);
             if (launchPane) {
                 const panelaunch::Result l = launchPane(req, paneId, cwd);
@@ -2092,6 +2094,95 @@ private slots:
         QCOMPARE(buf.snapshot(), QByteArray("4567890abc"));
         buf.append("0123456789xyz");
         QCOMPARE(buf.snapshot(), QByteArray("3456789xyz"));
+    }
+
+    void replayBufferTail() {
+        cortlandd::ReplayBuffer buf(10);
+        QCOMPARE(buf.tail(3), QByteArray());
+        // Partly filled, full, and wrapped at every offset.
+        for (const char* piece : {"1234", "567890", "abc", "defg", "hijklm", "0123456789xyz", "Q"}) {
+            buf.append(piece);
+            const QByteArray all = buf.snapshot();
+            for (qsizetype n = 0; n <= all.size() + 2; ++n) QCOMPARE(buf.tail(n), all.right(n));
+        }
+    }
+
+    // The screen kept for promptOnScreen reads as one drawn from the whole
+    // replay each time does, wherever the output is cut and whenever the size
+    // changes, and is fed only what's new.
+    void screenTrackerMatchesAFullReplay() {
+        using namespace cortlandd;
+        QByteArray stream;
+        for (int i = 0; i < 60; ++i) {
+            const QByteArray n = QByteArray::number(i);
+            stream += "line " + n + " \x1b[1;32mgr\u00fcn\x1b[0m \u65e5\u672c\u8a9e \U0001F600 " + QByteArray(i * 3, 'w') + "\r\n";
+            if (i % 9 == 0) stream += "\x1b]0;title " + n + "\x07\x1b[2J\x1b[H";
+            if (i % 11 == 0) stream += "\x1b[?1049h\x1b[3;5Hfull screen\x1b[?1049l";
+            if (i % 7 == 0) stream += "Do you want to proceed?\r\n \u276f 1. Yes\r\n   2. No\r\n";
+            if (i % 7 == 3) stream += "\x1b[4A\x1b[J> \x1b[2msuggested\x1b[0m\x1b[9D";
+        }
+        for (const int step : {1, 2, 3, 7, 64, 1000}) {
+            ReplayBuffer replay;
+            headlessvt::ScreenTracker tracker;
+            quint64 total = 0, replayed = 0;
+            int cols = 80, rows = 24, chunk = 0, prompts = 0;
+            for (qsizetype at = 0; at < stream.size(); at += step, ++chunk) {
+                const QByteArray data = stream.mid(at, step);
+                replay.append(data);
+                total += quint64(data.size());
+                if (chunk % std::max(1, 97 / step)) continue;  // read only now and then
+                const bool resized = chunk > 0 && chunk % (std::max(1, 97 / step) * 20) == 0;
+                if (resized) {
+                    cols = cols == 80 ? 37 : 80;
+                    rows = rows == 24 ? 11 : 24;
+                }
+                if (resized || chunk == 0) replayed += total;
+                const QString kept = tracker.readVisible(replay, total, cols, rows);
+                const QString whole = headlessvt::readVisible(replay.snapshot(), cols, rows);
+                if (kept != whole) qWarning() << "step" << step << "at" << at;
+                QCOMPARE(kept, whole);
+                const auto markers = AgentStateDetector::promptMarkers(kept.toLower(), true);
+                QCOMPARE(markers, AgentStateDetector::promptMarkers(whole.toLower(), true));
+                prompts += !markers.isEmpty();
+            }
+            QVERIFY(prompts > 0);
+            // What came after the last look.
+            QCOMPARE(tracker.readVisible(replay, total, cols, rows), headlessvt::readVisible(replay.snapshot(), cols, rows));
+            // The whole replay only at first and on a new size; else each byte once.
+            QVERIFY2(tracker.bytesFed() <= replayed + total, qPrintable(QString::number(tracker.bytesFed())));
+            const quint64 before = tracker.bytesFed();
+            tracker.readVisible(replay, total, cols, rows);
+            QCOMPARE(tracker.bytesFed(), before);
+            tracker.reset();
+            QVERIFY(!tracker.active());
+            QCOMPARE(tracker.readVisible(replay, total, cols, rows), headlessvt::readVisible(replay.snapshot(), cols, rows));
+            QCOMPARE(tracker.bytesFed(), before + total);
+        }
+    }
+
+    // Past the replay's capacity the kept screen goes on from all it has seen;
+    // when more was printed than the replay holds, it starts over from that.
+    void screenTrackerOutlivesTheReplay() {
+        using namespace cortlandd;
+        ReplayBuffer replay(256);
+        headlessvt::ScreenTracker tracker;
+        QByteArray all;
+        const auto print = [&](const QByteArray& d) {
+            replay.append(d);
+            all += d;
+        };
+        print("\x1b[?1049h\x1b[2J\x1b[HDo you want to proceed?\r\n 1. Yes\r\n");
+        for (int i = 0; i < 60; ++i) {
+            print("\x1b[10;1H\x1b[Kkey " + QByteArray::number(i));
+            QCOMPARE(tracker.readVisible(replay, quint64(all.size()), 80, 24), headlessvt::readVisible(all, 80, 24));
+        }
+        QVERIFY(all.size() > 2 * replay.capacity());
+        QCOMPARE(tracker.bytesFed(), quint64(all.size()));
+        QVERIFY(tracker.readVisible(replay, quint64(all.size()), 80, 24).contains("Do you want to proceed?"));
+
+        print(QByteArray(1000, 'x'));
+        QCOMPARE(tracker.readVisible(replay, quint64(all.size()), 80, 24),
+                 headlessvt::readVisible(replay.snapshot(), 80, 24));
     }
 
     // A replay that lost its oldest bytes starts with CAN and without the
@@ -14408,6 +14499,243 @@ private slots:
         QCOMPARE(r.item(id)->verdict, QStringLiteral("accept"));
     }
 
+    // The panes whose program runs, in any window or none.
+    static QStringList livePanes(const HeadlessChecksRig& rig) {
+        QStringList out;
+        for (const QJsonValue& v : rig.ipc({{QStringLiteral("action"), QStringLiteral("pane_list")}})
+                                       .value(QStringLiteral("result")).toObject().value(QStringLiteral("panes")).toArray())
+            if (!v.toObject().value(QStringLiteral("exited")).toBool()) out << v.toObject().value(QStringLiteral("pane_id")).toString();
+        return out;
+    }
+    // A program that runs while `file` (bash, may use $d) is there, and leaves
+    // `gone` if it goes first: what it works on was removed under it.
+    static QByteArray watching(const QByteArray& file) {
+        return "#!/bin/bash\nd=$(dirname \"$0\")\nf=" + file +
+               "\nwhile sleep 0.02; do [ -e \"$f\" ] || { touch \"$d/gone\"; sleep 60; }; done\n";
+    }
+    // The window goes, and leaves its panes' programs running in cortlandd.
+    static void windowGoes(QueueTabRig& q) {
+        q.win.detach();
+        q.window->byPane.clear();
+        q.window->ptys.clear();
+    }
+    static void paneOpens_data() {
+        QTest::addColumn<bool>("late");
+        QTest::newRow("before the window went, unheard") << false;
+        QTest::newRow("after the window went") << true;
+    }
+
+    // The window goes as a worker's pane opens (docs/queue.md, "The runner"):
+    // the item is a draft again, and its worker is stopped before its
+    // worktree and branch go. One that opens later still is stopped too.
+    void queueWorkerWindowClosesAsItStarts_data() { paneOpens_data(); }
+    void queueWorkerWindowClosesAsItStarts() {
+        QFETCH(bool, late);
+        QueueTabRig q;
+        wire(q.rig);
+        q.worker = "bash " + q.rig.dir.filePath(QStringLiteral("worker.sh")).toUtf8();
+        QVERIFY(q.ready(""));
+        q.rig.write(QStringLiteral("worker.sh"), watching("$PWD"));
+        q.window->runCommands = q.window->commandPanes = true;
+        QString worktree;
+        q.window->paneCwd = [&](const QJsonObject& req) {
+            if (late) return QString();  // its branch is gone by then
+            const QString branch = req.value(QStringLiteral("worktree")).toString();
+            worktree = worktree::pathForBranch(branch, q.root);
+            q.rig.git({QStringLiteral("worktree"), QStringLiteral("add"), QStringLiteral("-q"), worktree, branch});
+            return worktree;
+        };
+        if (late) q.window->splitDelay = [](const QJsonObject&) { return 3000; };
+        else q.window->unanswered = [](const QJsonObject&) { return true; };
+        const QString id = QStringLiteral("qorpa");
+        q.add(id);
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(q.splits().size(), 1, 15000);
+        QString stray;
+        if (!late) {
+            QTRY_COMPARE_WITH_TIMEOUT(q.window->byPane.size(), 1, 5000);
+            stray = q.window->byPane.keys().first();
+            QVERIFY(QFileInfo(worktree).isDir());
+            QCOMPARE(livePanes(q.rig), QStringList{stray});
+        }
+        windowGoes(q);
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->state, queue::State::Draft, 5000);
+        QVERIFY(queue::loadItem(q.qdir, id)->reason.startsWith(QStringLiteral("couldn't start")));
+        QTRY_VERIFY_WITH_TIMEOUT(queueBranches(q).isEmpty(), 5000);
+        if (late) {
+            QVERIFY(q.window->byPane.isEmpty());  // not open yet
+            QTRY_COMPARE_WITH_TIMEOUT(q.window->byPane.size(), 1, 10000);
+            QVERIFY(!q.window->ptys.back()->sessionId().isEmpty());
+        } else {
+            QVERIFY(!QFileInfo::exists(worktree));
+            QTest::qWait(300);
+            QVERIFY(!QFileInfo::exists(q.rig.dir.filePath(QStringLiteral("gone"))));
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(livePanes(q.rig), QStringList(), 5000);
+
+        // Ready again, with a window: one worker.
+        windowGoes(q);
+        q.window->splitDelay = {};
+        q.window->unanswered = {};
+        late = false;
+        QVERIFY(q.win.attach(q.rig.sock, q.rig.ctrl, false, 3000));
+        queue::Item again = *queue::loadItem(q.qdir, id);
+        again.state = queue::State::Ready;
+        QVERIFY(queue::saveItem(q.qdir, again));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->state, queue::State::Running, 15000);
+        QTest::qWait(500);
+        QCOMPARE(livePanes(q.rig), q.window->byPane.keys());
+    }
+
+    // The window goes as a resumed worker's pane opens: that worker is
+    // stopped, so resuming again leaves one, not two in the same worktree.
+    void queueResumeWindowClosesAsItStarts_data() { paneOpens_data(); }
+    void queueResumeWindowClosesAsItStarts() {
+        QFETCH(bool, late);
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("auto_resume = 0\n"));
+        const QString bin = fakeAgentCli(q, QStringLiteral("agy"));
+        const QString conv = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString id = QStringLiteral("qorpb");
+        QVERIFY(startResumable(q, id, bin + QStringLiteral(" --conversation ") + conv));
+        const QString pane = q.window->byPane.keys().first();
+        QTRY_VERIFY_WITH_TIMEOUT(!queue::loadItem(q.qdir, id)->workerConversation.isEmpty(), 10000);
+        const QString worktree = makeWorktree(q, id);
+        QVERIFY(workerGone(q, id, pane));
+        QTRY_COMPARE_WITH_TIMEOUT(livePanes(q.rig), QStringList(), 5000);
+        q.window->byPane.clear();
+
+        if (late) q.window->splitDelay = [](const QJsonObject&) { return 3000; };
+        else q.window->unanswered = [](const QJsonObject&) { return true; };
+        const QJsonObject resume{{QStringLiteral("action"), QStringLiteral("queue_resume")}, {QStringLiteral("id"), id},
+                                 {QStringLiteral("cwd"), q.root}};
+        const qsizetype splits = q.splits().size();
+        QFuture<QJsonObject> asked = QtConcurrent::run([sock = q.rig.ctrl, resume] { return sendIpcSync(sock, resume, 15000); });
+        QTRY_COMPARE_WITH_TIMEOUT(q.splits().size(), splits + 1, 10000);
+        if (!late) {
+            QTRY_COMPARE_WITH_TIMEOUT(q.window->byPane.size(), 1, 5000);
+            QCOMPARE(livePanes(q.rig), q.window->byPane.keys());
+        }
+        windowGoes(q);
+        QTRY_VERIFY_WITH_TIMEOUT(asked.isFinished(), 10000);
+        QVERIFY(!asked.result().value(QStringLiteral("ok")).toBool());
+        QVERIFY2(asked.result().value(QStringLiteral("error")).toString().contains(QStringLiteral("couldn't be resumed")),
+                 qPrintable(asked.result().value(QStringLiteral("error")).toString()));
+        if (late) {
+            QVERIFY(q.window->byPane.isEmpty());
+            QTRY_COMPARE_WITH_TIMEOUT(q.window->byPane.size(), 1, 10000);
+            QVERIFY(!q.window->ptys.back()->sessionId().isEmpty());
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(livePanes(q.rig), QStringList(), 5000);
+        QCOMPARE(queue::loadItem(q.qdir, id)->state, queue::State::Review);
+        QVERIFY(QFileInfo(worktree).isDir());  // its work stays
+
+        windowGoes(q);
+        q.window->splitDelay = {};
+        q.window->unanswered = {};
+        QVERIFY(q.win.attach(q.rig.sock, q.rig.ctrl, false, 3000));
+        const QJsonObject resumed = ipcWhileWindowWorks(q, resume);
+        QVERIFY2(resumed.value(QStringLiteral("ok")).toBool(), qPrintable(resumed.value(QStringLiteral("error")).toString()));
+        QCOMPARE(queue::loadItem(q.qdir, id)->state, queue::State::Running);
+        QCOMPARE(livePanes(q.rig), q.window->byPane.keys());
+    }
+
+    // The window goes as the new lead's pane opens: that agent is stopped
+    // before its brief and discussion are removed, and New lead works again.
+    void queueNewLeadWindowClosesAsItStarts_data() { paneOpens_data(); }
+    void queueNewLeadWindowClosesAsItStarts() {
+        QFETCH(bool, late);
+        NewLeadRig n;
+        QueueTabRig& q = n.r.q;
+        if (!QFileInfo(n.r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(q.rig);
+        QVERIFY(n.ready());
+        const QByteArray claude = q.rig.read(QStringLiteral("claude"));
+        q.rig.write(QStringLiteral("claude"), watching("$(grep -o '/[^ ]*/brief.md' <<<\"${!#}\" | head -1)"));
+        const QString id = QStringLiteral("qorpc");
+        n.add(id, QStringLiteral("gone-pane"), {});
+
+        if (late) q.window->splitDelay = [](const QJsonObject&) { return 3000; };
+        else q.window->unanswered = [](const QJsonObject&) { return true; };
+        const QJsonObject click{{QStringLiteral("action"), QStringLiteral("queue_new_lead")}, {QStringLiteral("id"), id},
+                                {QStringLiteral("cwd"), q.root}};
+        QFuture<QJsonObject> asked = QtConcurrent::run([sock = q.rig.ctrl, click] { return sendIpcSync(sock, click, 15000); });
+        QTRY_COMPARE_WITH_TIMEOUT(q.splits().size(), 1, 10000);
+        const QString folder = n.folder();
+        QVERIFY(QFileInfo::exists(folder + QStringLiteral("/brief.md")));
+        if (!late) {
+            QTRY_COMPARE_WITH_TIMEOUT(q.window->byPane.size(), 1, 5000);
+            QCOMPARE(livePanes(q.rig), q.window->byPane.keys());
+        }
+        windowGoes(q);
+        QTRY_VERIFY_WITH_TIMEOUT(asked.isFinished(), 10000);
+        QVERIFY(!asked.result().value(QStringLiteral("ok")).toBool());
+        QVERIFY2(asked.result().value(QStringLiteral("error")).toString().startsWith(QStringLiteral("Couldn't open an agent's pane")),
+                 qPrintable(asked.result().value(QStringLiteral("error")).toString()));
+        QVERIFY(!QFileInfo::exists(folder));
+        if (late) {
+            QVERIFY(q.window->byPane.isEmpty());
+            QTRY_COMPARE_WITH_TIMEOUT(q.window->byPane.size(), 1, 10000);
+            QVERIFY(!q.window->ptys.back()->sessionId().isEmpty());
+        } else {
+            QTest::qWait(300);
+            QVERIFY(!QFileInfo::exists(q.rig.dir.filePath(QStringLiteral("gone"))));
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(livePanes(q.rig), QStringList(), 5000);
+
+        windowGoes(q);
+        q.window->splitDelay = {};
+        q.window->unanswered = {};
+        q.rig.write(QStringLiteral("claude"), claude);
+        QVERIFY(q.win.attach(q.rig.sock, q.rig.ctrl, false, 3000));
+        const QJsonObject clicked = n.click(id);
+        QVERIFY2(clicked.value(QStringLiteral("ok")).toBool(), qPrintable(clicked.value(QStringLiteral("error")).toString()));
+        QCOMPARE(livePanes(q.rig), q.window->byPane.keys());
+        QVERIFY(QFileInfo::exists(n.folder() + QStringLiteral("/brief.md")));
+    }
+
+    // The window goes as the pane of an agent asked to draft an answer opens:
+    // that agent is stopped, and the question is as it was.
+    void queueAskAgentWindowClosesAsItStarts_data() { paneOpens_data(); }
+    void queueAskAgentWindowClosesAsItStarts() {
+        QFETCH(bool, late);
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        r.q.rig.write(QStringLiteral("lead-reply"), "escalate\nA product choice.");
+        const QString id = r.startLead();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 20000);
+        const QStringList before = livePanes(r.q.rig);
+        const qsizetype splits = r.q.splits().size(), opened = r.q.window->byPane.size();
+
+        if (late) r.q.window->splitDelay = [](const QJsonObject&) { return 3000; };
+        else r.q.window->unanswered = [](const QJsonObject&) { return true; };
+        const QJsonObject ask{{QStringLiteral("action"), QStringLiteral("queue_ask_agent")}, {QStringLiteral("id"), id},
+                              {QStringLiteral("cwd"), r.q.root}, {QStringLiteral("another"), true}};
+        QFuture<QJsonObject> asked = QtConcurrent::run([sock = r.q.rig.ctrl, ask] { return sendIpcSync(sock, ask, 15000); });
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.splits().size(), splits + 1, 10000);
+        if (!late) {
+            QTRY_COMPARE_WITH_TIMEOUT(r.q.window->byPane.size(), opened + 1, 5000);
+            QCOMPARE(livePanes(r.q.rig).size(), before.size() + 1);
+        }
+        windowGoes(r.q);
+        QTRY_VERIFY_WITH_TIMEOUT(asked.isFinished(), 10000);
+        QVERIFY(!asked.result().value(QStringLiteral("ok")).toBool());
+        QVERIFY(r.show(id).value(QStringLiteral("draft")).isUndefined());
+        if (late) {
+            QVERIFY(r.q.window->byPane.isEmpty());
+            QTRY_COMPARE_WITH_TIMEOUT(r.q.window->byPane.size(), 1, 10000);
+            QVERIFY(!r.q.window->ptys.back()->sessionId().isEmpty());
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(livePanes(r.q.rig), before, 5000);
+        QCOMPARE(r.item(id)->state, queue::State::Blocked);
+    }
+
     // The window closes as the reviewer's pane opens: the review waits, as
     // with no window, not a failed one. A pane that opened all the same, before
     // the window went or after, isn't the review's: its reviewer is stopped,
@@ -18879,6 +19207,35 @@ private slots:
         QVERIFY(m.send(pane, QStringLiteral("held?")));
         QTRY_COMPARE_WITH_TIMEOUT(m.submitted(QStringLiteral("a")).size(), 1, 6000);
         QVERIFY(m.submitted(QStringLiteral("a"))[0].endsWith(QStringLiteral("held?</cortland>")));
+    }
+
+    // Keys at an agent's prompt don't draw its whole replay again, and its
+    // screen is let go once no agent runs there.
+    void keysAtAPromptFeedOnlyNewOutput() {
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString pane = m.agent(QStringLiteral("a"), QStringLiteral("head -c 300000 /dev/zero | tr '\\0' x;"));
+        QVERIFY(!pane.isEmpty());
+        const auto screen = [&] {
+            QPair<bool, quint64> out;
+            auto* server = m.r.q.rig.daemon->server;
+            QMetaObject::invokeMethod(server, [&] { out = server->promptScreenForTest(pane); }, Qt::BlockingQueuedConnection);
+            return out;
+        };
+        m.mode(QStringLiteral("a"), "menu");
+        QTest::qWait(700);
+        m.type(pane, "z");  // the menu ignores it
+        QTRY_VERIFY_WITH_TIMEOUT(screen().first, 5000);
+        const quint64 first = screen().second;
+        QVERIFY(first >= 300000);
+        for (int i = 1; i <= 20; ++i) {
+            m.type(pane, "z");
+            QTRY_COMPARE_WITH_TIMEOUT(m.raw(QStringLiteral("a")).size(), i + 1, 5000);
+        }
+        QVERIFY2(screen().second - first < 2000, qPrintable(QString::number(screen().second - first)));
+        QVERIFY(m.status(pane, QStringLiteral("idle")));
+        QTRY_VERIFY_WITH_TIMEOUT(!screen().first, 5000);
     }
 
     // Text still in the box after keys that look like they send or clear it:

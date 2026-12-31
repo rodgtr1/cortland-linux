@@ -74,6 +74,7 @@ Popup {
             ["Ctrl+Shift+M", qsTr("Markdown: switch between reader and editor")],
             ["Ctrl+Shift+L", qsTr("Send the selected lines to the agent working in the file's repository")],
             ["Ctrl+Shift+F", qsTr("Find in the file")],
+            ["Ctrl+H", qsTr("Find and replace in the file")],
             ["Ctrl+/", qsTr("Comment or uncomment the selected lines")],
             ["Ctrl+]  ·  Ctrl+[", qsTr("Indent / outdent the selected lines")],
             ["Tab  ·  Shift+Tab", qsTr("Indent, or outdent the selected lines")]]],

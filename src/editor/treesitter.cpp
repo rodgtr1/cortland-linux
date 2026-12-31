@@ -326,6 +326,7 @@ QList<Span> TreeSitterDocument::spans(int start, int end) const {
         Role role;
     };
     std::vector<Hit> hits;
+    ++m_queries;
     TSQueryCursor* cursor = ts_query_cursor_new();
     ts_query_cursor_set_byte_range(cursor, uint32_t(start) * 2, uint32_t(end) * 2);
     ts_query_cursor_exec(cursor, m_grammar->query, ts_tree_root_node(m_tree));

@@ -64,7 +64,7 @@ bool typesValid(const QJsonObject& r) {
                                         "key", "source", "since", "status", "match", "format", "worktree",
                                         "type", "telemetry", "url", "name", "task", "role", "part",
                                         "done_when", "exec", "log_path", "agent", "remember", "new_tab_title",
-                                        "replaces"};
+                                        "replaces", "spawn_token"};
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
                                       "raise", "accepted", "wait", "sandbox_trust", "close_tab",
                                       "inherit_sandbox"};
@@ -2560,6 +2560,9 @@ QVariantMap Automation::sandboxOptions(IpcConnection* c, const QJsonObject& r) c
     // what you allowed it after a sandbox denial read-write.
     // Never from a sandboxed caller, which could otherwise widen a sandbox.
     if (r.value("sandbox_trust").toBool()) options["trustWorkspace"] = true;
+    // Kept in its session's metadata, so cortlandd can tell the pane if this
+    // window goes before it says which one it opened.
+    if (const QString token = r.value("spawn_token").toString(); !token.isEmpty()) options["spawnToken"] = token;
     // inherit_sandbox false: a split doesn't take on the source pane's
     // sandbox (a queue worker beside another, each in its own worktree).
     if (r.contains("inherit_sandbox") && !r.value("inherit_sandbox").toBool()) options["inheritSandbox"] = false;
