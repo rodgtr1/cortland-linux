@@ -22924,6 +22924,12 @@ private slots:
                                        .toArray().first().toObject().value(QStringLiteral("pane_id")).toString();
         QCOMPARE(review.value(QStringLiteral("pane_id")).toString(), workerPane);
         QTRY_VERIFY_WITH_TIMEOUT(!r.item(it.id)->verdict.isEmpty(), 15000);
+        // Its reviewer left it to you: not a held approval, and what you're
+        // asked has its words.
+        QCOMPARE(r.item(it.id)->verdictGiven, QStringLiteral("needs_you"));
+        QVERIFY(r.item(it.id)->verdictHeld.isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(r.show(it.id).value(QStringLiteral("ask")).toObject().value(QStringLiteral("said")).toString(),
+                                  QStringLiteral("Look at it yourself."), 5000);
     }
 
     // Recorded as Cortland's only once settings.json is written: a write
