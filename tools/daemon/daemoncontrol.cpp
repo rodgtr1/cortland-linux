@@ -362,7 +362,11 @@ void DaemonServer::connectSessionAgent(DaemonSession* session) {
     if (!session || !session->agent) return;
     const QString sid = session->id;
     connect(session->agent, &AgentStateDetector::stateChanged, this, [this, sid](AgentStateDetector::State) {
-        if (DaemonSession* changed = m_sessions.value(sid, nullptr)) changed->waitsAtPrompt = false;
+        if (DaemonSession* changed = m_sessions.value(sid, nullptr)) {
+            changed->waitsAtPrompt = false;
+            // No agent any more: nothing asks for its screen.
+            if (changed->agent && changed->agent->state() == AgentStateDetector::Idle) changed->promptScreen.reset();
+        }
         onSessionAgentStateChanged(sid);
         // What it was doing goes with its turn, or once it needs the person.
         DaemonSession* s = m_sessions.value(sid, nullptr);

@@ -621,9 +621,17 @@ constexpr int kMailQuietMs = 120;     // and the pane go quiet after it
 // Added to an unconfirmed message's note while a later one waits for it.
 constexpr QLatin1StringView kHeldBehind = queue::kUnsentHeldBehind;
 
-// A question (permission, menu) shows on the pane's screen.
+// A question (permission, menu) shows on the pane's screen. Asked on each key
+// at an agent's prompt, so only what's new since the last time is drawn.
 bool promptOnScreen(const DaemonSession* s) {
-    const QString screen = headlessvt::readVisible(s->replay.snapshot(), s->lastCols, s->lastRows).toLower();
+    // The agent has gone, though its last state may stay. Not runsAgent():
+    // keys at the folder-trust prompt, before the hooks, are a menu's too.
+    if (!s->acceptsMessages()) {
+        s->promptScreen.reset();
+        return false;
+    }
+    const QString screen =
+        s->promptScreen.readVisible(s->replay, s->totalOutputBytes, s->lastCols, s->lastRows).toLower();
     return !AgentStateDetector::promptMarkers(screen, true).isEmpty();
 }
 }  // namespace

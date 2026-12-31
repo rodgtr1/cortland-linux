@@ -7290,6 +7290,47 @@ private slots:
         QVERIFY(shown != first && shown != second);
     }
 
+    // A tab in the background copies no frames however much it prints, and
+    // the first frame drawn once it's shown has it all.
+    void aHiddenPaneDrawsOnceShown() {
+        MainWindowRig rig;
+        QVERIFY(rig.window);
+        rig.window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(rig.window));
+        QTRY_COMPARE(rig.tabs(), 1);
+        auto* view = rig.eval("grids.itemAt(0).activeView").value<TerminalView*>();
+        QVERIFY(view);
+        QTRY_VERIFY_WITH_TIMEOUT(view->running(), 15000);
+        // Shown, output is drawn.
+        quint64 before = view->frameSerial();
+        view->sendText("shown\n");
+        QTRY_VERIFY_WITH_TIMEOUT(view->visibleText().contains("shown"), 15000);
+        QTRY_VERIFY_WITH_TIMEOUT(view->frameSerial() > before, 5000);
+
+        rig.eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], '')");
+        QTRY_COMPARE(rig.tabs(), 2);
+        QTRY_VERIFY(!view->isVisible());
+        QTest::qWait(100);
+        before = view->frameSerial();
+        for (int i = 0; i < 10; ++i) {
+            const QString word = QString("hidden%1x").arg(i);
+            view->sendText(word + "\n");
+            QTRY_VERIFY_WITH_TIMEOUT(view->visibleText().contains(word), 15000);
+            QTest::qWait(20);  // past an output frame's wait
+        }
+        QCOMPARE(view->frameSerial(), before);
+
+        // Shown: the very next frame, with no wait for a timer.
+        rig.eval("win.selectTab(0)");
+        QVERIFY(view->isVisible());
+        QCOMPARE(view->frameSerial(), before);
+        rig.window->grabWindow();
+        QCOMPARE(view->frameSerial(), before + 1);
+        // And drawn as it comes again.
+        view->sendText("again\n");
+        QTRY_VERIFY_WITH_TIMEOUT(view->frameSerial() > before + 1, 15000);
+    }
+
     // Back at the prompt of a shell with no integration, nothing says the
     // agent ended; the pane doesn't count all the same.
     void recallSkipsAPaneAtItsPrompt() {

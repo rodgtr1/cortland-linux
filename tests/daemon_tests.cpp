@@ -2096,6 +2096,95 @@ private slots:
         QCOMPARE(buf.snapshot(), QByteArray("3456789xyz"));
     }
 
+    void replayBufferTail() {
+        cortlandd::ReplayBuffer buf(10);
+        QCOMPARE(buf.tail(3), QByteArray());
+        // Partly filled, full, and wrapped at every offset.
+        for (const char* piece : {"1234", "567890", "abc", "defg", "hijklm", "0123456789xyz", "Q"}) {
+            buf.append(piece);
+            const QByteArray all = buf.snapshot();
+            for (qsizetype n = 0; n <= all.size() + 2; ++n) QCOMPARE(buf.tail(n), all.right(n));
+        }
+    }
+
+    // The screen kept for promptOnScreen reads as one drawn from the whole
+    // replay each time does, wherever the output is cut and whenever the size
+    // changes, and is fed only what's new.
+    void screenTrackerMatchesAFullReplay() {
+        using namespace cortlandd;
+        QByteArray stream;
+        for (int i = 0; i < 60; ++i) {
+            const QByteArray n = QByteArray::number(i);
+            stream += "line " + n + " \x1b[1;32mgr\u00fcn\x1b[0m \u65e5\u672c\u8a9e \U0001F600 " + QByteArray(i * 3, 'w') + "\r\n";
+            if (i % 9 == 0) stream += "\x1b]0;title " + n + "\x07\x1b[2J\x1b[H";
+            if (i % 11 == 0) stream += "\x1b[?1049h\x1b[3;5Hfull screen\x1b[?1049l";
+            if (i % 7 == 0) stream += "Do you want to proceed?\r\n \u276f 1. Yes\r\n   2. No\r\n";
+            if (i % 7 == 3) stream += "\x1b[4A\x1b[J> \x1b[2msuggested\x1b[0m\x1b[9D";
+        }
+        for (const int step : {1, 2, 3, 7, 64, 1000}) {
+            ReplayBuffer replay;
+            headlessvt::ScreenTracker tracker;
+            quint64 total = 0, replayed = 0;
+            int cols = 80, rows = 24, chunk = 0, prompts = 0;
+            for (qsizetype at = 0; at < stream.size(); at += step, ++chunk) {
+                const QByteArray data = stream.mid(at, step);
+                replay.append(data);
+                total += quint64(data.size());
+                if (chunk % std::max(1, 97 / step)) continue;  // read only now and then
+                const bool resized = chunk > 0 && chunk % (std::max(1, 97 / step) * 20) == 0;
+                if (resized) {
+                    cols = cols == 80 ? 37 : 80;
+                    rows = rows == 24 ? 11 : 24;
+                }
+                if (resized || chunk == 0) replayed += total;
+                const QString kept = tracker.readVisible(replay, total, cols, rows);
+                const QString whole = headlessvt::readVisible(replay.snapshot(), cols, rows);
+                if (kept != whole) qWarning() << "step" << step << "at" << at;
+                QCOMPARE(kept, whole);
+                const auto markers = AgentStateDetector::promptMarkers(kept.toLower(), true);
+                QCOMPARE(markers, AgentStateDetector::promptMarkers(whole.toLower(), true));
+                prompts += !markers.isEmpty();
+            }
+            QVERIFY(prompts > 0);
+            // What came after the last look.
+            QCOMPARE(tracker.readVisible(replay, total, cols, rows), headlessvt::readVisible(replay.snapshot(), cols, rows));
+            // The whole replay only at first and on a new size; else each byte once.
+            QVERIFY2(tracker.bytesFed() <= replayed + total, qPrintable(QString::number(tracker.bytesFed())));
+            const quint64 before = tracker.bytesFed();
+            tracker.readVisible(replay, total, cols, rows);
+            QCOMPARE(tracker.bytesFed(), before);
+            tracker.reset();
+            QVERIFY(!tracker.active());
+            QCOMPARE(tracker.readVisible(replay, total, cols, rows), headlessvt::readVisible(replay.snapshot(), cols, rows));
+            QCOMPARE(tracker.bytesFed(), before + total);
+        }
+    }
+
+    // Past the replay's capacity the kept screen goes on from all it has seen;
+    // when more was printed than the replay holds, it starts over from that.
+    void screenTrackerOutlivesTheReplay() {
+        using namespace cortlandd;
+        ReplayBuffer replay(256);
+        headlessvt::ScreenTracker tracker;
+        QByteArray all;
+        const auto print = [&](const QByteArray& d) {
+            replay.append(d);
+            all += d;
+        };
+        print("\x1b[?1049h\x1b[2J\x1b[HDo you want to proceed?\r\n 1. Yes\r\n");
+        for (int i = 0; i < 60; ++i) {
+            print("\x1b[10;1H\x1b[Kkey " + QByteArray::number(i));
+            QCOMPARE(tracker.readVisible(replay, quint64(all.size()), 80, 24), headlessvt::readVisible(all, 80, 24));
+        }
+        QVERIFY(all.size() > 2 * replay.capacity());
+        QCOMPARE(tracker.bytesFed(), quint64(all.size()));
+        QVERIFY(tracker.readVisible(replay, quint64(all.size()), 80, 24).contains("Do you want to proceed?"));
+
+        print(QByteArray(1000, 'x'));
+        QCOMPARE(tracker.readVisible(replay, quint64(all.size()), 80, 24),
+                 headlessvt::readVisible(replay.snapshot(), 80, 24));
+    }
+
     // A replay that lost its oldest bytes starts with CAN and without the
     // orphaned UTF-8 continuation bytes; an unwrapped replay is unchanged.
     void replayStartsCleanAfterRingWraps() {
@@ -19118,6 +19207,35 @@ private slots:
         QVERIFY(m.send(pane, QStringLiteral("held?")));
         QTRY_COMPARE_WITH_TIMEOUT(m.submitted(QStringLiteral("a")).size(), 1, 6000);
         QVERIFY(m.submitted(QStringLiteral("a"))[0].endsWith(QStringLiteral("held?</cortland>")));
+    }
+
+    // Keys at an agent's prompt don't draw its whole replay again, and its
+    // screen is let go once no agent runs there.
+    void keysAtAPromptFeedOnlyNewOutput() {
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString pane = m.agent(QStringLiteral("a"), QStringLiteral("head -c 300000 /dev/zero | tr '\\0' x;"));
+        QVERIFY(!pane.isEmpty());
+        const auto screen = [&] {
+            QPair<bool, quint64> out;
+            auto* server = m.r.q.rig.daemon->server;
+            QMetaObject::invokeMethod(server, [&] { out = server->promptScreenForTest(pane); }, Qt::BlockingQueuedConnection);
+            return out;
+        };
+        m.mode(QStringLiteral("a"), "menu");
+        QTest::qWait(700);
+        m.type(pane, "z");  // the menu ignores it
+        QTRY_VERIFY_WITH_TIMEOUT(screen().first, 5000);
+        const quint64 first = screen().second;
+        QVERIFY(first >= 300000);
+        for (int i = 1; i <= 20; ++i) {
+            m.type(pane, "z");
+            QTRY_COMPARE_WITH_TIMEOUT(m.raw(QStringLiteral("a")).size(), i + 1, 5000);
+        }
+        QVERIFY2(screen().second - first < 2000, qPrintable(QString::number(screen().second - first)));
+        QVERIFY(m.status(pane, QStringLiteral("idle")));
+        QTRY_VERIFY_WITH_TIMEOUT(!screen().first, 5000);
     }
 
     // Text still in the box after keys that look like they send or clear it:

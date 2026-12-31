@@ -186,6 +186,8 @@ public:
     void setSizeOverride(int cols, int rows, const QString& badge);
     void clearSizeOverride() { setSizeOverride(0, 0, QString()); }
     QString sizeBadge() const { return m_sizeBadge; }
+    // How many frames have been copied from the engine, for tests.
+    quint64 frameSerial() const { return m_frameSerial; }
     int shownRows() const;
     qreal cellWidth() const { return m_cellW; }
     qreal cellHeight() const { return m_cellH; }

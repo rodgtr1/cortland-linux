@@ -1958,6 +1958,7 @@ void DaemonServer::onSessionExited(const QString& sessionId, int exitCode) {
         return;
     }
     s->exited = true;
+    s->promptScreen.reset();
     s->exitCode = exitCode;
     s->exitedAtMs = QDateTime::currentMSecsSinceEpoch();
     if (s->pty) {

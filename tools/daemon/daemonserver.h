@@ -154,6 +154,8 @@ struct DaemonSession {
     // Whether the program asked for bracketed paste, for pane_run.
     headlessvt::BracketedPasteTracker pasteMode;
     ReplayBuffer replay;
+    // The screen promptOnScreen reads, kept while an agent runs here.
+    mutable headlessvt::ScreenTracker promptScreen;
     QList<PtyAttachment> attachments;
     QString sizeOwnerWindowToken;
     QString handoffSizeOwnerToken;
@@ -346,6 +348,12 @@ public:
     bool paneLiveForTest(const QString& paneId) const {
         const DaemonSession* s = findSessionByPaneId(paneId);
         return s && !s->exited;
+    }
+    // A pane's kept screen (DaemonSession::promptScreen): whether there is
+    // one, and the bytes fed to it so far.
+    QPair<bool, quint64> promptScreenForTest(const QString& paneId) const {
+        const DaemonSession* s = findSessionByPaneId(paneId);
+        return s ? qMakePair(s->promptScreen.active(), s->promptScreen.bytesFed()) : qMakePair(false, quint64(0));
     }
     // Writes every task file with unsaved log entries now (done, eviction,
     // handoff, shutdown).
