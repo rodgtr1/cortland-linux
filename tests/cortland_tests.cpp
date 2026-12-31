@@ -7063,6 +7063,53 @@ private slots:
         QCOMPARE(alerted.count(), 0);
     }
 
+    // New rows (a scan done, a title changed) leave the selection on the session
+    // the arrow keys moved to, not back at the top.
+    void recallKeepsTheSelectionAsRowsArrive() {
+        RecallRig r;
+        QVERIFY(r.w.ready());
+        QTest::keyClick(r.w.window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(r.w.eval("sessions.opened").toBool() && !r.recall.loading());
+        QTRY_COMPARE(r.recall.rows().size(), 3);
+        QQuickItem* list = r.w.find("sessionList");
+        QVERIFY(list);
+        const auto at = [&] { return list->property("currentIndex").toInt(); };
+        const auto title = [&](int i) { return r.recall.rows().value(i).toMap().value("title").toString(); };
+        QCOMPARE(at(), 0);
+
+        QTest::keyClick(r.w.window, Qt::Key_Down);
+        QCOMPARE(at(), 1);
+        const QString chosen = title(1);
+        for (int i = 0; i < 3; ++i) {
+            QSignalSpy fresh(&r.recall, &SessionRecallModel::rowsChanged);
+            r.recall.reload();
+            QTRY_VERIFY(!fresh.isEmpty());
+            QCOMPARE(at(), 1);
+        }
+        QTest::keyClick(r.w.window, Qt::Key_Down);
+        QCOMPARE(at(), 2);
+        QTest::keyClick(r.w.window, Qt::Key_Up);
+
+        // It's followed when a newer session pushes it down.
+        QFile log(r.home.dir.filePath("logs/2026/07/rollout-alpha.jsonl"));
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        r.home.write("logs/2026/07/rollout-delta.jsonl",
+                     log.readAll().replace("alpha", "delta").replace("2026-07-05", "2026-07-09"));
+        QFile delta(r.home.dir.filePath("logs/2026/07/rollout-delta.jsonl"));
+        QVERIFY(delta.open(QIODevice::ReadWrite));
+        QVERIFY(delta.setFileTime(QDateTime::currentDateTimeUtc().addSecs(3600), QFileDevice::FileModificationTime));
+        delta.close();
+        r.recall.reload();
+        QTRY_COMPARE(r.recall.rows().size(), 4);
+        QCOMPARE(title(0), QStringLiteral("delta work"));
+        QCOMPARE(at(), 2);
+        QCOMPARE(title(at()), chosen);
+
+        // Another search starts at its top.
+        r.w.type("work");
+        QCOMPARE(at(), 0);
+    }
+
     // An agy conversation that sandboxed panes still have can't be resumed in an
     // ordinary one: Session Recall says which to close, and opens nothing.
     void recallSaysWhatHoldsAnAgyConversation() {

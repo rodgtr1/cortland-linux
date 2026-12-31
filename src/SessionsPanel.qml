@@ -34,6 +34,7 @@ Popup {
     onOpened: {
         recall.reload()
         list.currentIndex = 0
+        list.positionViewAtBeginning()
         field.forceActiveFocus()
         field.selectAll()
         selectCurrent()
@@ -42,13 +43,37 @@ Popup {
 
     // Has the preview beside the list follow the selection.
     function selectCurrent() {
-        if (opened && wide) recall.select(list.count > 0 ? list.currentIndex : -1)
+        if (opened && wide && !refreshing) recall.select(list.count > 0 ? list.currentIndex : -1)
+    }
+    // New rows come while someone moves through the old ones: the scan's, a
+    // deep search's, a changed title. A ListView given another model starts at
+    // its top, so the session they moved to is found again, and the same
+    // search stays scrolled where it was. The top row stays the top one,
+    // whichever session that is.
+    property bool refreshing: false
+    property string shownSearch
+    function showRows() {
+        const path = list.currentIndex > 0 ? list.model[list.currentIndex].path : ""
+        const offset = list.contentY - list.originY
+        const search = JSON.stringify([recall.query, recall.agentFilter, recall.deep])
+        refreshing = true
+        list.model = recall.rows
+        const at = path.length > 0 ? recall.rows.findIndex(r => r.path === path) : -1
+        if (at > 0) list.currentIndex = at
+        if (at > 0 || search === shownSearch) {
+            list.forceLayout()
+            list.contentY = list.originY + Math.max(0, Math.min(offset, list.contentHeight - list.height))
+        }
+        if (at > 0) list.positionViewAtIndex(at, ListView.Contain)
+        shownSearch = search
+        refreshing = false
+        selectCurrent()
     }
     Connections {
         target: recall
-        // After the list has taken the new rows in.
-        function onRowsChanged() { Qt.callLater(panel.selectCurrent) }
+        function onRowsChanged() { panel.showRows() }
     }
+    Component.onCompleted: showRows()
 
     function resumeCurrent() {
         if (list.currentIndex < 0 || list.count === 0) return
@@ -155,7 +180,8 @@ Popup {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true
-                model: recall.rows
+                objectName: "sessionList"
+                model: []  // showRows
                 currentIndex: 0
                 onCurrentIndexChanged: panel.selectCurrent()
                 highlightMoveDuration: 0

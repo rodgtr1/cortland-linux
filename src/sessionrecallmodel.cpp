@@ -92,7 +92,8 @@ void SessionRecallModel::apply(const SessionIndex::Filtered& f) {
         if (!r.repo.isEmpty()) parts << r.repo;
         if (const QString age = relativeAge(r.activity(), now); !age.isEmpty()) parts << age;
         // A deep hit shows the matching line in place of agent, repo, and age.
-        rows << QVariantMap{{"title", r.displayTitle()},
+        rows << QVariantMap{{"path", r.logPath},
+                            {"title", r.displayTitle()},
                             {"lastMessage", r.lastMessage()},
                             {"subtitle", row.snippet.isEmpty() ? parts.join(QStringLiteral(" \u00b7 ")) : row.snippet},
                             {"agent", agentName(r.agent)}};
