@@ -2963,7 +2963,9 @@ private slots:
         const QString runtime = QStringLiteral("/run/user/1000");
 
         // 1. Default control socket + unset CORTLAND_DAEMON_SOCKET -> default daemon socket.
-        QCOMPARE(cortlandd::resolveSocketPath(defCtrl, {}, defCtrl, runtime),
+        // The suite's own HOME is a scratch one, so the account's is given.
+        const QString home = QStringLiteral("/home/u");
+        QCOMPARE(cortlandd::resolveSocketPath(defCtrl, {}, defCtrl, runtime, home, home),
                  QStringLiteral("/run/user/1000/cortland/cortlandd.sock"));
 
         // 2. Explicit CORTLAND_DAEMON_SOCKET always wins.
@@ -2986,6 +2988,35 @@ private slots:
         const QString derived = cortlandd::resolveSocketPath(longPath, {}, defCtrl, runtime);
         QVERIFY2(QFile::encodeName(derived).size() <= cortlandd::kMaxUnixSocketPathBytes, qPrintable(derived));
         QVERIFY(derived != QStringLiteral("/run/user/1000/cortland/cortlandd.sock"));
+    }
+
+    // A dev build with only a HOME of its own must not find the real cortlandd.
+    void daemonSocketOfAnotherHomeIsItsOwn() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString account = dir.filePath(QStringLiteral("account"));
+        const QString scratch = dir.filePath(QStringLiteral("scratch"));
+        const QString link = dir.filePath(QStringLiteral("link"));
+        QVERIFY(QDir().mkpath(account) && QDir().mkpath(scratch) && QFile::link(account, link));
+
+        const QString tmp = QStringLiteral("/tmp/cortland-%1").arg(quint64(::getuid()));
+        const QString runtime = QStringLiteral("/run/user/%1").arg(quint64(::getuid()));
+        for (const auto& [xdg, folder] : {std::pair{runtime, runtime + QStringLiteral("/cortland")}, {QString(), tmp}}) {
+            const QString real = folder + QStringLiteral("/cortlandd.sock");
+            QCOMPARE(cortlandd::defaultSocketPath({}, xdg, account, account), real);
+            QCOMPARE(cortlandd::defaultSocketPath({}, xdg, link, account), real);
+            QCOMPARE(cortlandd::defaultSocketPath({}, xdg, scratch, QString()), real);
+
+            const QString own = cortlandd::defaultSocketPath({}, xdg, scratch, account);
+            QVERIFY2(own.startsWith(folder + QStringLiteral("/home-")), qPrintable(own));
+            QCOMPARE(cortlandd::defaultSocketPath({}, xdg, scratch + '/', account), own);
+            QVERIFY(cortlandd::defaultSocketPath({}, xdg, dir.path(), account) != own);
+        }
+        // A runtime folder of its own is private already, and the variable wins.
+        QCOMPARE(cortlandd::defaultSocketPath({}, dir.path(), scratch, account),
+                 dir.path() + QStringLiteral("/cortland/cortlandd.sock"));
+        QCOMPARE(cortlandd::defaultSocketPath(QStringLiteral("/x/d.sock"), runtime, scratch, account),
+                 QStringLiteral("/x/d.sock"));
     }
 
     void protocolVersion2AndMetadataRoundTrip() {

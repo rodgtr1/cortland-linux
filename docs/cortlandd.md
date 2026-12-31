@@ -30,6 +30,10 @@ Out of scope for milestone 1:
 
 - Default socket path: `$XDG_RUNTIME_DIR/cortland/cortlandd.sock` (fallback:
   `/tmp/cortland-<uid>/cortlandd.sock`).
+- When `HOME` isn't the account's own home folder and that path would be in
+  `/run/user/<uid>` or the `/tmp` fallback, the socket is `home-<hash>.sock`
+  in the same folder, so a dev build with a scratch `HOME` can't take over the
+  real `cortlandd`.
 - When `CORTLAND_DAEMON_SOCKET` is unset and Cortland is started with a
   non-default `CORTLAND_SOCKET_PATH` (such as a dev build or `--script`), the
   daemon socket is derived as a sibling in the same directory

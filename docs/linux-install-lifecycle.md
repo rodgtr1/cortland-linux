@@ -231,8 +231,9 @@ Both build a sealed world in one temporary folder (`lib.sh`):
   inside it too. This matters: `cortlandd --stop`, which uninstall runs, finds
   the daemon through `CORTLAND_DAEMON_SOCKET`, then
   `$XDG_RUNTIME_DIR/cortland/cortlandd.sock`, then `/tmp/cortland-$UID/`,
-  never through `HOME`. A test with only a throwaway `HOME` would stop the
-  host's real daemon and close every pane in it. The same applies to Arch
+  whose file name depends on `HOME` only in builds after 1.1.1. An older
+  release run with only a throwaway `HOME` would stop the host's real daemon
+  and close every pane in it. The same applies to Arch
   uninstall's `/usr/bin/cortlandd --stop` on a host that has the package.
 - `PATH` holds links to a few system tools and fakes for `curl` (serving the
   world's files at the GitHub URLs, refusing everything else), `sudo`,

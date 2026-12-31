@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <poll.h>
+#include <pwd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -409,11 +410,37 @@ inline QString sandboxControlSocketPath(const QString& controlSocketPath) {
                            QStringLiteral("-sandbox/") + main.fileName());
 }
 
+// This account's home folder, whatever HOME says.
+inline QString accountHomePath() {
+    const passwd* pw = ::getpwuid(::getuid());
+    return pw && pw->pw_dir ? QFile::decodeName(pw->pw_dir) : QString();
+}
+
+// $XDG_RUNTIME_DIR/cortland/cortlandd.sock, else /tmp/cortland-<uid>/cortlandd.sock.
+// Every Cortland of the account finds that one, so a dev build given only a HOME
+// of its own would take over the real cortlandd and its sessions. In the
+// account's shared folders, such a HOME gets a socket named after it instead.
+// An XDG_RUNTIME_DIR elsewhere is private already.
 inline QString defaultSocketPath(const QString& daemonSocketEnv = qEnvironmentVariable("CORTLAND_DAEMON_SOCKET"),
-                                 const QString& xdgRuntimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR")) {
+                                 const QString& xdgRuntimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR"),
+                                 const QString& home = QDir::homePath(),
+                                 const QString& accountHome = accountHomePath()) {
     if (!daemonSocketEnv.isEmpty()) return daemonSocketEnv;
-    if (!xdgRuntimeDir.isEmpty()) return QDir::cleanPath(xdgRuntimeDir + QStringLiteral("/cortland/cortlandd.sock"));
-    return QStringLiteral("/tmp/cortland-%1/cortlandd.sock").arg(quint64(::getuid()));
+    // Links resolved: /home may be one to /var/home.
+    const auto real = [](const QString& p) {
+        const QString canonical = QFileInfo(p).canonicalFilePath();
+        return canonical.isEmpty() ? QDir::cleanPath(p) : canonical;
+    };
+    const quint64 uid = ::getuid();
+    const QString folder = xdgRuntimeDir.isEmpty() ? QStringLiteral("/tmp/cortland-%1").arg(uid)
+                                                   : QDir::cleanPath(xdgRuntimeDir + QStringLiteral("/cortland"));
+    const bool shared = xdgRuntimeDir.isEmpty() || real(xdgRuntimeDir) == QStringLiteral("/run/user/%1").arg(uid);
+    if (shared && !home.isEmpty() && !accountHome.isEmpty() && real(home) != real(accountHome)) {
+        const QByteArray hash =
+            QCryptographicHash::hash(QFile::encodeName(real(home)), QCryptographicHash::Sha256).toHex().left(12);
+        return folder + QStringLiteral("/home-%1.sock").arg(QString::fromLatin1(hash));
+    }
+    return folder + QStringLiteral("/cortlandd.sock");
 }
 
 // Resolves the cortlandd socket path for a Cortland instance whose control
@@ -429,7 +456,9 @@ inline QString resolveSocketPath(const QString& controlSocketPath = {},
                                  const QString& daemonSocketEnv = qEnvironmentVariable("CORTLAND_DAEMON_SOCKET"),
                                  const QString& defaultControlSocket = QDir::homePath() +
                                                                        QStringLiteral("/.config/cortland/cortland.sock"),
-                                 const QString& xdgRuntimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR")) {
+                                 const QString& xdgRuntimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR"),
+                                 const QString& home = QDir::homePath(),
+                                 const QString& accountHome = accountHomePath()) {
     if (!daemonSocketEnv.isEmpty()) return daemonSocketEnv;
     const auto normalize = [](const QString& p) { return QDir::cleanPath(QFileInfo(p).absoluteFilePath()); };
     if (!controlSocketPath.isEmpty() && normalize(controlSocketPath) != normalize(defaultControlSocket)) {
@@ -450,7 +479,7 @@ inline QString resolveSocketPath(const QString& controlSocketPath = {},
             .arg(quint64(::getuid()))
             .arg(QString::fromLatin1(hash));
     }
-    return defaultSocketPath(daemonSocketEnv, xdgRuntimeDir);
+    return defaultSocketPath(daemonSocketEnv, xdgRuntimeDir, home, accountHome);
 }
 
 // Bounded FIFO ring buffer of raw PTY output bytes kept per daemon session.
