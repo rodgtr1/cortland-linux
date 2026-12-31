@@ -2134,7 +2134,7 @@ QVariantMap Automation::closingLeads(const QStringList& panes, bool tab) const {
 }
 
 void Automation::addQueueLead(QVariantMap& tag, const QString& paneId) const {
-    int waiting = 0, inProgress = 0, busy = 0, toStart = 0, loose = 0;
+    int waiting = 0, inProgress = 0, toStart = 0, loose = 0;
     QSet<QString> stacks;
     QString title;  // of the one stack or item
     QVariantList leads;
@@ -2157,7 +2157,6 @@ void Automation::addQueueLead(QVariantMap& tag, const QString& paneId) const {
         }
         ++inProgress;
         if (asks) ++waiting;
-        if (state == "running") ++busy;
         leads << QVariantMap{{"title", o.value("title").toString()}, {"state", word}, {"pane", o.value("pane").toString()},
                              {"root", o.value("root").toString()}, {"item", o.value("id").toString()}};
     }
@@ -2177,7 +2176,6 @@ void Automation::addQueueLead(QVariantMap& tag, const QString& paneId) const {
     // Drafts alone: nothing to count.
     tag["status"] = waiting || open ? leadStatus(waiting, open) : toStart ? tr("%1 to start").arg(toStart) : QString();
     tag["tone"] = waiting ? "waiting" : "quiet";
-    tag["busyWorkers"] = tag.value("busyWorkers").toInt() + busy;
     tag["leads"] = tag.value("leads").toList() + leads;
 }
 
@@ -2210,7 +2208,7 @@ QVariantMap Automation::paneTags() const {
                 tag["title"] = w->id;
                 tag["role"] = w->role;
             } else if (t.leadPane == id && !t.done) {
-                int waiting = 0, open = 0, busy = 0;
+                int waiting = 0, open = 0;
                 QVariantList leads;
                 for (const taskboard::Worker& w : t.workers) {
                     const bool isOpen = workerOpen(w);
@@ -2219,8 +2217,6 @@ QVariantMap Automation::paneTags() const {
                                              {"state", workerBadge(w).value("status")},
                                              {"pane", w.paneId}};
                     if (w.status == "waiting on lead" || w.status == "reported") ++waiting;
-                    // Busy = still working; a worker waiting on the lead isn't.
-                    if (w.status == "starting" || w.status == "working") ++busy;
                     if (isOpen) ++open;
                 }
                 tag = {{"title", t.id},
@@ -2230,7 +2226,6 @@ QVariantMap Automation::paneTags() const {
                        {"lead", true},
                        {"waitingWorkers", waiting},
                        {"openWorkers", open},
-                       {"busyWorkers", busy},
                        {"leads", leads}};
             }
         }
@@ -2248,8 +2243,6 @@ QVariantMap Automation::paneTags() const {
             tag = {{"title", v->paneName()}, {"role", ""}, {"status", ""}, {"tone", "quiet"}};
         if (!tag.isEmpty()) {
             tag["shortId"] = shortIdOf(id);
-            // An unacknowledged failed command, for the header's avatar.
-            tag["failed"] = m_failedAt.contains(id);
             out.insert(id, tag);
         }
     }

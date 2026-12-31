@@ -9817,19 +9817,6 @@ private slots:
         QCOMPARE(config.uiScale(), 0.75);
     }
 
-    void configAgentAvatarsDefaultOffAndToggles() {
-        QTemporaryDir dir;
-        const QString path = dir.path() + "/config.toml";
-        write(path, "[window]\npadding = 14\n");
-        Config config(path);
-        QVERIFY(!config.agentAvatars());
-        QVERIFY(config.setBool("window", "agent_avatars", true));
-        QVERIFY(config.agentAvatars());
-        QVERIFY(config.setBool("window", "agent_avatars", false));
-        QVERIFY(!config.agentAvatars());
-        QVERIFY(Config::defaultText().contains("agent_avatars = false"));
-    }
-
     void sessionAutoApproveRaisesOnlyAsk() {
         QCOMPARE(ApprovalDesk::effectiveMode("ask", true), QString("auto"));
         QCOMPARE(ApprovalDesk::effectiveMode("ask", false), QString("ask"));
@@ -20073,7 +20060,6 @@ private slots:
         // In progress, whatever its state; then one that waits on the lead.
         leads({ledItem("q1", "running", me, {{"pane", "w1"}}), ledItem("q2", "ready", me)});
         QCOMPARE(tag()["status"].toString(), QString("1 worker"));
-        QCOMPARE(tag()["busyWorkers"].toInt(), 1);
         QCOMPARE(lines(), QStringList{"Item q1 · working"});
         QCOMPARE(tag()["leads"].toList()[0].toMap()["pane"].toString(), QString("w1"));
         QCOMPARE(tag()["leads"].toList()[0].toMap()["item"].toString(), QString("q1"));
@@ -20114,7 +20100,6 @@ private slots:
         QCOMPARE(tag()["title"].toString(), QString("tboth"));
         QCOMPARE(tag()["role"].toString(), QString("lead · Fix it"));
         QCOMPARE(tag()["status"].toString(), QString("2 workers"));
-        QCOMPARE(tag()["busyWorkers"].toInt(), 2);
         QCOMPARE(lines(), (QStringList{"tboth.1 impl · working", "Item q1 · working"}));
         task.workers[0].status = "reported";
         setTask();

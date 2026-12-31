@@ -64,12 +64,10 @@ class Automation : public QObject {
     // A header for panes that take part in a task, and for named panes in a
     // split tab: {paneId: {title, role, status, tone}}. tone is one of
     // attention (needs the person), active, waiting, good, bad, quiet. A
-    // lead's tag, a task's or a queue stack's, adds lead: true, busyWorkers
-    // (its workers at work) and leads, what its status opens: [{title, state,
-    // pane, root?, item?}] (root and item: a queue item's). A queue worker's
-    // adds ledBy (its lead's label) and ledByPane;
-    // every tag has failed (an unacknowledged failed command), for the
-    // header's avatar.
+    // lead's tag, a task's or a queue stack's, adds lead: true and leads, what
+    // its status opens: [{title, state, pane, root?, item?}] (root and item: a
+    // queue item's). A queue worker's adds ledBy (its lead's label) and
+    // ledByPane.
     Q_PROPERTY(QVariantMap paneTags READ paneTags NOTIFY agentRowsChanged)
     // The panes that lead queue items in progress or to start (not drafts
     // alone), for the quit prompt.
