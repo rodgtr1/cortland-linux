@@ -39,6 +39,7 @@ HEADERS += \
     ../src/sessionrecallmodel.h \
     ../src/terminalview.h \
     ../src/multiwindow.h \
+    ../src/windowstate.h \
     ../src/sizeclaim.h \
     ../tools/telemetrycore.h \
     ../src/sandbox.h \
@@ -136,6 +137,7 @@ SOURCES += \
     ../src/sessionrecallmodel.cpp \
     ../src/terminalview.cpp \
     ../src/multiwindow.cpp \
+    ../src/windowstate.cpp \
     ../tools/telemetrycore.cpp \
     ../src/sandbox.cpp \
     ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/agysandbox.cpp ../src/privatefiles.cpp \

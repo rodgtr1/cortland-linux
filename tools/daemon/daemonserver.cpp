@@ -453,7 +453,22 @@ void DaemonSession::agentToken(const QString& token) {
     if (!agent) return;
     AgentStateDetector::State s;
     if (AgentStateDetector::stateForToken(token, s) && s == AgentStateDetector::Working) networkTurn.agentBusy();
+    leavePrompt();
     agent->handleToken(token);
+}
+
+void DaemonSession::agentActivity(const QJsonObject& activity) {
+    leavePrompt();
+    waitsAtPrompt = activity.value(QStringLiteral("event")).toString() == QLatin1String("wait") &&
+                    activity.value(QStringLiteral("at_prompt")).toBool() && agent &&
+                    agent->state() == AgentStateDetector::Working;
+}
+
+void DaemonSession::leavePrompt() {
+    ++reports;
+    // Whatever it does now may have begun with mail left in its box.
+    if (waitsAtPrompt) inputBox.turnBegan();
+    waitsAtPrompt = false;
 }
 
 void DaemonSession::closeProxy() {
@@ -514,6 +529,7 @@ void DaemonSession::applyAgentStateJson(const QJsonObject& obj) {
         leftover = {only.value(QStringLiteral("question")).toBool(), only.value(QStringLiteral("tried")).toBool(),
                     quint64(only.value(QStringLiteral("outputAt")).toInteger(0))};
     }
+    waitsAtPrompt = obj.value(QStringLiteral("waitsAtPrompt")).toBool() && agent && agent->state() == AgentStateDetector::Working;
     if (obj.contains(QStringLiteral("name"))) meta[QStringLiteral("name")] = obj.value(QStringLiteral("name")).toString();
     if (obj.contains(QStringLiteral("tabId"))) meta[QStringLiteral("tabId")] = obj.value(QStringLiteral("tabId")).toString();
     if (obj.contains(QStringLiteral("tabTitle")))
@@ -1755,7 +1771,9 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
         if (const auto mail = m_outbox.constFind(s->paneId());
             mail != m_outbox.cend() && !mail->isEmpty() && mail->first().typed())
             agentState[QStringLiteral("inputDraft")] = true;
-        // For the next cortlandd alone: windows get agentStateJson without it.
+        // The rest is for the next cortlandd alone: windows get agentStateJson
+        // without it.
+        if (s->waitsAtPrompt) agentState[QStringLiteral("waitsAtPrompt")] = true;
         // All that decides whether Enter may go to that mail goes along; an
         // Enter still waiting for its turn counts as one that did nothing.
         if (s->inputBox.onlyMail()) {
@@ -2038,6 +2056,7 @@ void DaemonServer::destroySession(const QString& sessionId, bool terminateProces
     DaemonSession* s = m_sessions.take(sid);
     if (!s) return;
     const QString pid = s->paneId();
+    setMailHeld(s, false);  // its mail goes with it; its pane may stay open
     // Closed or stopped in the middle of a tool: its line goes, and a test run
     // that was going has no known length.
     noteActivity(s, s->activity.ended());

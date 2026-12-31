@@ -201,9 +201,9 @@ bool isCommitId(const QString& s) {
     return re.match(s).hasMatch();
 }
 
-QString branchCommit(const QString& root, const QString& ref) {
+QString branchCommit(const QString& root, const QString& ref, Fetch fetch) {
     const Git g = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("--quiet"),
-                             ref + QStringLiteral("^{commit}")});
+                             ref + QStringLiteral("^{commit}")}, 60000, fetch);
     return g.ok ? g.out.trimmed() : QString();
 }
 

@@ -373,7 +373,7 @@ The GUI maintains one persistent control connection to `cortlandd.sock`
 |---|---|---|---|
 | `WindowAttach` | `0x20` | W → S | UTF-8 JSON: `{controlSocketPath?, configPath?, sessionAutoApprove?, headlessChecks?, queueChecks?}` |
 | `WindowAttachAck` | `0x21` | S → W | UTF-8 JSON: `{ok, ownsControlSocket, controlSocketPath?, snapshot?, error?}` |
-| `StateEvent` | `0x22` | S → W | UTF-8 JSON: `{kind: "agent_state"\|"telemetry"\|"approvals"\|"diff"\|"pane_renamed"\|"session_closed"\|"session_exited"\|"headless_checks"\|"checks_released"\|"risk_warnings"\|"risk_ignores"\|"risk_answer"\|"turn_released"\|"proof"\|"kept_proofs"\|"queue_leads"\|"queue_activity"\|"agent_work", ...}`. `queue_activity` (`root`, `id`, `doing`) says what a queue worker is doing (protocol.md §7.6), or (`root`, `unit`, `agent`) what a fix's agent is. `proof` (`paneId`, `proof`) carries what a pane that is not a task's worker sent with `task_proof` (a worker's is on the worker, in `tasks`); an empty `proof` clears it when that pane's next turn starts. The WindowAttachAck snapshot has `proofs` (`{paneId: proof}`). `queue_leads` (`leads`: the whole list, sent when it changes; the snapshot has it as `queueLeads`) says which open panes lead what, in every queue cortlandd has loaded, and it loads those of the repositories open panes are in: each unfinished item whose lead's pane is open, `{root, id, title, state, stack?, stack_title?, waiting? (true: its question or verdict waits on the lead), lead (the pane), lead_label, pane? (its worker's, while that session runs)}`. Only windows get it, never the control sockets, so a sandboxed pane learns nothing from it. `agent_work` (`panes`: `{paneId: work}`, only those that changed, at most every 200 ms; the snapshot has all as `agentWork`) says what each pane's agent is doing and for what: `{doing? {text, since}, for? {as: "fixing"\|"working"\|"reviewing"\|"leads", id, title?, more? (how many other items it leads)}, worker? {text, since}}`, or `{}` for nothing any more. `worker` is what a lead's worker is doing, only while the lead's own turn is over; it is never the lead's `doing`. Never the command, and only to windows, as `queue_leads`. `kept_proofs` (`kept`: the whole list) carries the finished proof of panes that have closed, until the person dismisses it (protocol.md, "Kept proof"); the snapshot has it as `keptProofs`, and a cortlandd that keeps it lists the capability `kept_proofs`. A headless worker (`task_spawn`/`pane_split` with `headless`) is announced to every window with `session_opened` and `meta.headless: true`, its exit with `session_exited` (`sessionId`, `paneId`, `exitCode`); the WindowAttachAck snapshot's session entries carry `headless`, `meta` (and `exited`, `exitCode`) for such sessions. |
+| `StateEvent` | `0x22` | S → W | UTF-8 JSON: `{kind: "agent_state"\|"telemetry"\|"approvals"\|"diff"\|"pane_renamed"\|"session_closed"\|"session_exited"\|"headless_checks"\|"checks_released"\|"risk_warnings"\|"risk_ignores"\|"risk_answer"\|"turn_released"\|"proof"\|"kept_proofs"\|"queue_leads"\|"queue_activity"\|"agent_work"\|"mail_held", ...}`. `mail_held` (`paneId`, `held`) says that mail for the pane waits on text nobody sent in its input box, or no longer does ("Outbox delivery" below): the window shows a notice in the pane while it's true. The WindowAttachAck snapshot's session entry has `mailHeld: true` then. `queue_activity` (`root`, `id`, `doing`) says what a queue worker is doing (protocol.md §7.6), or (`root`, `unit`, `agent`) what a fix's agent is. `proof` (`paneId`, `proof`) carries what a pane that is not a task's worker sent with `task_proof` (a worker's is on the worker, in `tasks`); an empty `proof` clears it when that pane's next turn starts. The WindowAttachAck snapshot has `proofs` (`{paneId: proof}`). `queue_leads` (`leads`: the whole list, sent when it changes; the snapshot has it as `queueLeads`) says which open panes lead what, in every queue cortlandd has loaded, and it loads those of the repositories open panes are in: each unfinished item whose lead's pane is open, `{root, id, title, state, stack?, stack_title?, waiting? (true: its question or verdict waits on the lead), lead (the pane), lead_label, pane? (its worker's, while that session runs)}`. Only windows get it, never the control sockets, so a sandboxed pane learns nothing from it. `agent_work` (`panes`: `{paneId: work}`, only those that changed, at most every 200 ms; the snapshot has all as `agentWork`) says what each pane's agent is doing and for what: `{doing? {text, since}, for? {as: "fixing"\|"working"\|"reviewing"\|"leads", id, title?, more? (how many other items it leads)}, worker? {text, since}}`, or `{}` for nothing any more. `worker` is what a lead's worker is doing, only while the lead's own turn is over; it is never the lead's `doing`. Never the command, and only to windows, as `queue_leads`. `kept_proofs` (`kept`: the whole list) carries the finished proof of panes that have closed, until the person dismisses it (protocol.md, "Kept proof"); the snapshot has it as `keptProofs`, and a cortlandd that keeps it lists the capability `kept_proofs`. A headless worker (`task_spawn`/`pane_split` with `headless`) is announced to every window with `session_opened` and `meta.headless: true`, its exit with `session_exited` (`sessionId`, `paneId`, `exitCode`); the WindowAttachAck snapshot's session entries carry `headless`, `meta` (and `exited`, `exitCode`) for such sessions. |
 | `WindowUpdate` | `0x23` | W → S | UTF-8 JSON: `{kind: "pane_meta"\|"focus"\|"tab_titles"\|"heuristic_state"\|"command_finished"\|"ipc_event"\|"approval_resolve"\|"session_auto_approve"\|"config_reload"\|"verify_answered"\|"risk_warnings"\|"risk_ignore"\|"risk_unignore"\|"risk_ignores"\|"risk_ignores_changed"\|"risk_recheck", ...}`. `command_finished` (`sessionId`): a shell command finished in the pane showing the session, so `cortlandd` forgets the agent log reported there (`logPath`); its agent status doesn't change. A window never sends it for output `cortlandd` replays. `ipc_event` (`event`): sent at the same moment, a whole `command` event (protocol.md §4.3) for `cortlandd` to pass to its `events` subscribers under their filters and sandbox rules. It takes only `type: "command"`, only for a pane the window shows, and only from the window that has shown the session longest, so one command is one event when several windows show it. |
 | `ForwardRequest` | `0x24` | S → W | UTF-8 JSON: `{reqId, restricted, peerPid, callerPane?, request: <IPC JSON object>}` |
 | `ForwardResponse` | `0x25` | W → S | UTF-8 JSON: `{reqId, response: <IPC JSON object>}` |
@@ -800,9 +800,9 @@ frames (`kProtocolVersion` remains `2`):
   1. **Typed** only when the pane runs an agent (never a shell prompt or a
      program such as `python` or `psql`, which would run it line by line),
      that agent is at its prompt (`done`, or `ready` from a hook with no
-     permission prompt or menu on screen: typed text would answer one), no
-     one typed there in the last 1.5 s, and its input box holds nothing
-     unsent. The last is `DaemonSession::inputBox` (`agentmail::InputBox`),
+     permission prompt or menu on screen: typed text would answer one; or
+     `working` only on a background command, below), no one typed there in the
+     last 1.5 s, and its input box holds nothing unsent. The last is `DaemonSession::inputBox` (`agentmail::InputBox`),
      told from the keys `handleInput` and `pane_send_text`/`pane_run`/
      `pane_send_key` pass on; Cortland never reads the box itself. Text leaves
      a draft. Enter clears it, and so do Ctrl-C (unless the agent is working,
@@ -821,6 +821,14 @@ frames (`kProtocolVersion` remains `2`):
      works it waits: it goes when the turn ends. That comes before anything
      else in the way, so a draft or typing there counts as waiting on the
      person only from the end of the turn.
+     Claude Code whose turn ended with a command still running in the
+     background counts as `working`, since it wakes when that command ends, but
+     it's at its prompt and takes a message. Its Stop hook says so (`at_prompt`,
+     docs/protocol.md §7.6), and `DaemonSession::waitsAtPrompt` holds until its
+     next report of any kind or a change of state. Mail is then typed as for
+     `done`, and everything else that holds mail still does. It's kept across
+     `--takeover` and never told to a window. agy's Stop doesn't say it, so mail
+     for agy waits.
   2. **Enter** only once the pane has printed since the paste and gone quiet
      (120 ms), within 3 s, and only if nothing changed meanwhile: the same
      session, the same agent state, no keys typed, and (a lead's question)
@@ -832,6 +840,10 @@ frames (`kProtocolVersion` remains `2`):
   3. **Confirmed** when the agent starts its turn (`working`, from its
      `UserPromptSubmit` hook or the detector) within 5 s of Enter, before
      anyone types there.
+  Typed while `waitsAtPrompt`, the state is `working` before and after, so the
+  agent's reports stand in for it (`OutMail::whileWaiting`): any report between
+  the paste and Enter counts as a changed state, and only a submitted prompt
+  (`turn`, not a subagent's nor Claude's own `wake`) confirms the message.
   Nothing is typed twice. A paste never pressed or an Enter never confirmed may
   sit in the box, so the pane goes on holding a draft (no more mail goes
   until someone presses Enter or Ctrl-C there, or says it's empty from the
@@ -865,7 +877,14 @@ frames (`kProtocolVersion` remains `2`):
   stays queued (and survives `--takeover`; one already typed when
   `cortlandd` restarts counts as unconfirmed).
   `pane_message`, `task_ask` and `task_report` answer `{queued: true, note}`
-  while no agent runs there. Mail for a pane that closes is dropped.
+  while no agent runs there. `pane_message` and `queue_answer` answer
+  `{held: true, why}` (`mailHold`'s words) when the message waits for any other
+  reason, or behind one that does; not when it's being typed or only waits its
+  turn. While the first in line waits on a draft and the agent is at its
+  prompt, windows have `mail_held` for the pane, and it shows a notice. Not
+  while the agent works or shows a prompt: the keys the notice names (Enter,
+  Ctrl+C) would stop the turn or answer the prompt. Mail for a pane that
+  closes is dropped.
 - **Task file writes:** a log entry (`task_note`, messages, questions,
   reports, exits, acceptances) marks the task dirty, and every dirty task file
   is written once, 250 ms after the first entry of a burst, instead of being
@@ -1576,7 +1595,8 @@ All additions are **additive on protocol v2** (`kProtocolVersion` stays `2`):
   (default 8000 ms), and kills the child immediately on `FsCancel`.
 - **`git`:** Runs `git -c core.fsmonitor=false -C <resolvedRoot> <args...>` via
   `QProcess` with a fixed argv list (never a shell string), `LC_ALL=C`,
-  `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=true`, and optional
+  `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=true`, the variables that have git
+  read the real commits (`gitguard::readRealCommits`), and optional
   `GIT_OPTIONAL_LOCKS=0`. The subcommand allowlist is derived directly from
   Cortland's callers (`src/gitservice.cpp`, `src/worktrees.cpp`,
   `src/filetreemodel.cpp`, `src/turnsnapshots.cpp`): `rev-parse`, `rev-list`,

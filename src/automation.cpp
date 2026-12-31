@@ -191,6 +191,9 @@ void Automation::registerPane(TerminalView* view) {
         onAgentState(view);
     });
     connect(view, &TerminalView::runningChanged, this, [this, id] { passOnReleasedChecks(id); });
+    if (m_mailHeld.contains(id)) m_mailHeld[id] = false;  // not in this view yet
+    connect(view, &TerminalView::noticeChanged, this, [this, id] { showMailHeld(id); });
+    showMailHeld(id);
     connect(view, &TerminalView::commandCompleted, this,
             [this, view](const QString& command, int exitCode, double duration, bool recorded) {
                 QJsonObject e{{"type", "command"}, {"pane_id", view->paneId()}, {"exit_code", exitCode},
@@ -1612,6 +1615,31 @@ void Automation::deliver(const QString& paneId, const QString& envelope, const Q
     flushOutbox(paneId);
 }
 
+QString Automation::mailHeldNotice() {
+    return tr("Messages from other agents are waiting: send or clear what you've typed "
+              "(Enter, Ctrl+C, Ctrl+U, or Esc) to receive them.");
+}
+
+void Automation::showMailHeld(const QString& paneId) {
+    const auto it = m_mailHeld.find(paneId);
+    TerminalView* v = pane(paneId);
+    if (it == m_mailHeld.end() || *it || !v || !v->notice().isEmpty()) return;
+    *it = true;
+    v->setNotice(mailHeldNotice());
+}
+
+void Automation::setMailHeld(const QString& paneId, bool held) {
+    if (held) {
+        if (m_mailHeld.contains(paneId)) return;
+        m_mailHeld.insert(paneId, false);
+        showMailHeld(paneId);
+        return;
+    }
+    const bool shown = m_mailHeld.take(paneId);
+    TerminalView* v = pane(paneId);
+    if (shown && v && v->notice() == mailHeldNotice()) v->setNotice({});
+}
+
 void Automation::flushOutbox(const QString& paneId) {
     if (m_flushing.contains(paneId)) return;
     TerminalView* v = pane(paneId);
@@ -1625,8 +1653,7 @@ void Automation::flushOutbox(const QString& paneId) {
         if (m_outbox.value(paneId).isEmpty()) m_outbox.remove(paneId);
         return;
     }
-    static const QString held = tr("Messages from other agents are waiting: send or clear what you've typed "
-                                   "(Enter, Ctrl+C, Ctrl+U, or Esc) to receive them.");
+    const QString held = mailHeldNotice();
     QList<Mail>& queue = m_outbox[paneId];
     if (queue.isEmpty()) {
         if (v->notice() == held) v->setNotice({});  // a wait took what waited
@@ -3620,6 +3647,13 @@ void Automation::applyDaemonSnapshot(const QJsonObject& snapshot) {
         }
         if (TerminalView* v = pane(paneId)) v->applyDaemonAgentState(st);
     }
+    QSet<QString> mailHeld;
+    for (const QJsonValue& s : sessions)
+        if (s.toObject().value(QStringLiteral("mailHeld")).toBool())
+            mailHeld.insert(s.toObject().value(QStringLiteral("paneId")).toString());
+    for (const QString& paneId : m_mailHeld.keys())
+        if (!mailHeld.contains(paneId)) setMailHeld(paneId, false);
+    for (const QString& paneId : std::as_const(mailHeld)) setMailHeld(paneId, true);
     m_headless.clear();
     m_headlessOrder.clear();
     m_sessionPanes.clear();
@@ -3746,6 +3780,10 @@ void Automation::applyDaemonStateEvent(const QJsonObject& event) {
         if (TerminalView* v = pane(paneId)) v->applyDaemonAgentState(st);
         emit agentStatesChanged();
         emit agentRowsChanged();
+        return;
+    }
+    if (kind == QLatin1String("mail_held")) {
+        setMailHeld(event.value(QStringLiteral("paneId")).toString(), event.value(QStringLiteral("held")).toBool());
         return;
     }
     if (kind == QLatin1String("refused_hosts")) {

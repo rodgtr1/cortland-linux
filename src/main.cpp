@@ -84,6 +84,7 @@
 #include "translator.h"
 #include "turncoordinator.h"
 #include "turnsnapshots.h"
+#include "windowstate.h"
 #include "worktrees.h"
 
 // One word, owner-only, replaced atomically; never through a symlink.
@@ -360,6 +361,7 @@ int main(int argc, char* argv[]) {
     applyScale();
     PaneLayout paneLayout;
     SessionStore session(qEnvironmentVariable("CORTLAND_SESSION_FILE"));
+    WindowState windowState;
 
     // The control socket. CORTLAND_SOCKET_PATH (normally only read by
     // clients) moves it too, so a test instance never takes over the real one.
@@ -1323,6 +1325,7 @@ int main(int argc, char* argv[]) {
     engine.rootContext()->setContextProperty("config", &config);
     engine.rootContext()->setContextProperty("paneLayout", &paneLayout);
     engine.rootContext()->setContextProperty("session", &session);
+    engine.rootContext()->setContextProperty("windowState", &windowState);
     engine.rootContext()->setContextProperty("automation", &automation);
     engine.rootContext()->setContextProperty("notifier", &notifier);
     engine.rootContext()->setContextProperty("agentInstaller", &agentInstaller);

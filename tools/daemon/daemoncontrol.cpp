@@ -362,6 +362,7 @@ void DaemonServer::connectSessionAgent(DaemonSession* session) {
     if (!session || !session->agent) return;
     const QString sid = session->id;
     connect(session->agent, &AgentStateDetector::stateChanged, this, [this, sid](AgentStateDetector::State) {
+        if (DaemonSession* changed = m_sessions.value(sid, nullptr)) changed->waitsAtPrompt = false;
         onSessionAgentStateChanged(sid);
         // What it was doing goes with its turn, or once it needs the person.
         DaemonSession* s = m_sessions.value(sid, nullptr);
@@ -453,7 +454,8 @@ void DaemonServer::onSessionAgentStateChanged(const QString& sessionId) {
     if (s->agent->state() == AgentStateDetector::Working) {
         auto box = m_outbox.find(pid);
         OutMail* head = box != m_outbox.end() && !box->isEmpty() ? &box->first() : nullptr;
-        if (head && (head->stage == OutMail::Entered || head->stage == OutMail::Clearing) && head->sessionId == sessionId)
+        if (head && (head->stage == OutMail::Entered || head->stage == OutMail::Clearing) && head->sessionId == sessionId &&
+            !head->whileWaiting)
             head->started = true;
         else
             s->inputBox.turnBegan();
@@ -1183,6 +1185,7 @@ QJsonObject DaemonServer::buildStateSnapshot() const {
         addRefusedHosts(s, entry);
         entry[QStringLiteral("sessionId")] = s->id;
         entry[QStringLiteral("paneId")] = s->paneId();
+        if (s->mailHeld) entry[QStringLiteral("mailHeld")] = true;
         // Additive: a session started with no pane (task spawn --headless)
         // is listed in the window's Agents inbox from this.
         if (s->meta.value(QStringLiteral("headless")).toBool()) {
@@ -1576,9 +1579,12 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         if (protoVer < 2) sess->staleHelper = true;
         // The status came through its terminal already.
         if (!r.value(QStringLiteral("activity_only")).toBool()) sess->agentToken(statusTok);
-        if (r.value(QStringLiteral("activity")).isObject())
-            noteActivity(sess, sess->activity.take(r.value(QStringLiteral("activity")).toObject(),
-                                                          QDateTime::currentMSecsSinceEpoch()));
+        if (r.value(QStringLiteral("activity")).isObject()) {
+            const QJsonObject activity = r.value(QStringLiteral("activity")).toObject();
+            sess->agentActivity(activity);
+            noteActivity(sess, sess->activity.take(activity, QDateTime::currentMSecsSinceEpoch()));
+            mailTurnBegan(sess, activity);
+        }
         conn->reply(ipcOk());
         return;
     }

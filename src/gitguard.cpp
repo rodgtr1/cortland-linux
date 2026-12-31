@@ -25,6 +25,25 @@
 
 namespace gitguard {
 
+void readRealCommits(QProcessEnvironment& env) {
+    env.insert(QStringLiteral("GIT_NO_REPLACE_OBJECTS"), QStringLiteral("1"));
+    // A path that can't exist, so there's no grafts file. Not /dev/null: git
+    // reads that as an empty one, and says on stderr that grafts are deprecated.
+    env.insert(QStringLiteral("GIT_GRAFT_FILE"), QStringLiteral("/dev/null/none"));
+    // As `git -c` hands it on to the git commands it runs. Not GIT_CONFIG_COUNT,
+    // whose settings are numbered: these would replace, or be replaced by, those
+    // of others (guardEnvironment, turnsnapshots.cpp, a pane's own). Last, so it
+    // wins over any there.
+    const QString name = QStringLiteral("GIT_CONFIG_PARAMETERS");
+    env.insert(name, (env.value(name) + QStringLiteral(" 'core.commitGraph=false'")).trimmed());
+}
+
+QStringList realCommitsEnv() {
+    QProcessEnvironment env;
+    readRealCommits(env);
+    return env.toStringList();
+}
+
 Git ask(const QString& directory, const QStringList& args, int timeoutMs, const QByteArray& input) {
     QProcess p;
     p.setWorkingDirectory(directory);
@@ -32,6 +51,7 @@ Git ask(const QString& directory, const QStringList& args, int timeoutMs, const 
     env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
     env.insert(QStringLiteral("GIT_OPTIONAL_LOCKS"), QStringLiteral("0"));
+    readRealCommits(env);
     p.setProcessEnvironment(env);
     p.start(QStringLiteral("git"), QStringList{"-c", "color.ui=never", "-c", "core.fsmonitor=false"} + args);
     if (!input.isEmpty()) p.write(input);

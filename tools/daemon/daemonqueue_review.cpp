@@ -215,6 +215,8 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
                       {QStringLiteral("direction"), QStringLiteral("down")},
                       {QStringLiteral("sandbox"), it->sandbox},
                       {QStringLiteral("sandbox_trust"), true},
+                      // It runs git itself, and must review the commits that ship.
+                      {QStringLiteral("env"), QJsonArray::fromStringList(gitguard::realCommitsEnv())},
                       // The worker's evidence, to look at, not change.
                       {QStringLiteral("sandbox_ro"),
                        evidence.isEmpty() ? QJsonArray{taskboard::tasksDir(root, root)}
@@ -1679,6 +1681,7 @@ void DaemonServer::queueLeadReplyIn(IpcConnection* conn, const QString& action, 
     deliverMail(pane, agentmail::wrap(QStringLiteral("lead"), text,
                                       {{QStringLiteral("task"), t.id}, {QStringLiteral("kind"), QStringLiteral("answer")}}),
                 {root, id, QStringLiteral("answer"), {}});
+    const QString waits = lastMailWaits(pane);
     logToTask(t, QStringLiteral("lead"), w ? taskboard::label(*w) : QStringLiteral("worker"), QStringLiteral("answer"), text);
     appendAnswer(qdir, id,
                  {{QStringLiteral("by"), QStringLiteral("lead")}, {QStringLiteral("kind"), QStringLiteral("answer")},
@@ -1686,7 +1689,12 @@ void DaemonServer::queueLeadReplyIn(IpcConnection* conn, const QString& action, 
                   {QStringLiteral("question_at"), queueOpenQuestion(*item).second}});
     queueMessaged(pane);
     queueChanged(root);
-    conn->reply(qOk({{QStringLiteral("id"), id}, {QStringLiteral("answered"), true}}));
+    QJsonObject result{{QStringLiteral("id"), id}, {QStringLiteral("answered"), true}};
+    if (!waits.isEmpty()) {
+        result[QStringLiteral("held")] = true;
+        result[QStringLiteral("why")] = waits;
+    }
+    conn->reply(qOk(result));
 }
 
 // --- Ask an agent (docs/queue.md, "Ask an agent") ------------------------------------

@@ -1725,7 +1725,10 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   one picture or text file from its evidence folder, both over the control
   socket, so also through `cortland-api`. They open no checkout or window and
   change nothing. `queue_item_diff`'s `commit` is what was read: accept with
-  it as `expect_commit`, and nothing newer is accepted unseen. They're yours,
+  it as `expect_commit`, and nothing newer is accepted unseen. The diff is of
+  the commit a push sends, whatever replacement refs, a grafts file or a commit
+  graph in the repository say, and in a partial clone it fails rather than fetch what's
+  missing (git 2.45 or later). They're yours,
   not an agent's: an agent's pane is refused. Fields and limits:
   docs/protocol.md, section 13.9.
 - **Not proof:** the standalone proof flow (`cortland-ctl proof`, the proof

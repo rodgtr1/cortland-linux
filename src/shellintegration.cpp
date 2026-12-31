@@ -55,6 +55,13 @@ __cortland_approval_mode() {
 # --permission-mode default explicitly.
 claude() {
     local arg mode
+    # Claude's background session commands go through as typed: with any flag
+    # before it, `claude stop <id>` is a prompt that starts a new session. Only
+    # the first argument counts. Keep the list the same in all three launchers:
+    # here, kClaudeShim and kClaudeRemoteShim.
+    case "${1-}" in
+        attach|logs|stop|kill|rm|respawn) command claude "$@"; return ;;
+    esac
     for arg in "$@"; do
         case "$arg" in
             --permission-mode|--permission-mode=*) command claude "$@"; return ;;
@@ -316,6 +323,14 @@ fi
 )SH";
 
 const char* kClaudeShim = R"SH(
+# Claude's background session commands go through as typed: with any flag
+# before it, `claude stop <id>` is a prompt that starts a new session. Only
+# the first argument counts. Keep the list the same in all three launchers:
+# here, the claude function in kWrappers and kClaudeRemoteShim.
+case "${1-}" in
+    attach|logs|stop|kill|rm|respawn) exec claude "$@" ;;
+esac
+
 for arg in "$@"; do
     case "$arg" in
         --permission-mode|--permission-mode=*) exec claude "$@" ;;
@@ -416,6 +431,14 @@ fi
 )SH";
 
 const char* kClaudeRemoteShim = R"SH(
+# Claude's background session commands go through as typed: with any flag
+# before it, `claude stop <id>` is a prompt that starts a new session. Only
+# the first argument counts. Keep the list the same in all three launchers:
+# here, the claude function in kWrappers and kClaudeShim.
+case "${1-}" in
+    attach|logs|stop|kill|rm|respawn) exec claude "$@" ;;
+esac
+
 has_perm=0
 skip_hooks=0
 for arg in "$@"; do

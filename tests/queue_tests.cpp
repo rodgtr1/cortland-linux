@@ -9430,6 +9430,8 @@ private slots:
         QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"PreToolUse","tool_name":"mcp__x__y","tool_input":{},"tool_use_id":"t"})")["kind"].toString(), QString("tool"));
         QVERIFY(from(R"({"cwd":"/r","hook_event_name":"PreToolUse","tool_name":"Agent","tool_input":{"prompt":"make test"},"tool_use_id":"t"})").isEmpty());
         QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"UserPromptSubmit","prompt":"make test"})"), (O{{"event", "turn"}}));
+        QCOMPARE(from(R"({"cwd":"/r","hook_event_name":"UserPromptSubmit","prompt":"<task-notification>\n<task-id>b</task-id>"})"),
+                 (O{{"event", "turn"}, {"wake", true}}));
         const char* stop = R"({"cwd":"/r","hook_event_name":"Stop","background_tasks":[{"id":"b","type":"shell","status":"running","command":"sleep 3"},{"id":"c","type":"shell","status":"running","command":"bin/test"}]})";
         QCOMPARE(from(stop), (O{{"event", "wait"}, {"kind", "tests"}}));
         QVERIFY(from(stop, false).isEmpty());

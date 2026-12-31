@@ -28,12 +28,6 @@ constexpr int kAskOriginMs = 20000;
 constexpr int kAskGitHubMs = 25000;
 constexpr int kAskAtOnce = 6;
 
-// History as it is: no replace refs standing in for other commits.
-Git plainGit(const QString& root, QStringList args, int timeoutMs = 60000) {
-    args.prepend(QStringLiteral("--no-replace-objects"));
-    return git(root, args, timeoutMs);
-}
-
 struct Origin {
     queue::RemoteHeads heads;
     QString defaultBranch;
@@ -69,8 +63,8 @@ public:
                 ask << c;
             }
         if (ask.isEmpty()) return;
-        const Git g = plainGit(m_root, QStringList{QStringLiteral("rev-list"), QStringLiteral("--no-walk"), QStringLiteral("--parents"),
-                                                   QStringLiteral("--ignore-missing")} + ask);
+        const Git g = git(m_root, QStringList{QStringLiteral("rev-list"), QStringLiteral("--no-walk"), QStringLiteral("--parents"),
+                                              QStringLiteral("--ignore-missing")} + ask);
         for (const QString& line : g.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
             const QStringList f = line.split(QLatin1Char(' '));
             m_here.insert(f.first(), f.value(1));
@@ -84,7 +78,7 @@ public:
         if (a == b) return true;
         auto i = m_without.constFind(b);
         if (i == m_without.cend()) {
-            const Git g = plainGit(m_root, QStringList{QStringLiteral("rev-list")} + m_here.keys() + QStringList{QLatin1Char('^') + b});
+            const Git g = git(m_root, QStringList{QStringLiteral("rev-list")} + m_here.keys() + QStringList{QLatin1Char('^') + b});
             if (!g.ok) return std::nullopt;
             QSet<QString> without;
             for (const QString& c : g.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts))
@@ -96,7 +90,7 @@ public:
         // is only said once git has looked for that pair itself.
         const QString pair = a + b;
         if (!m_absent.contains(pair)) {
-            const Git g = plainGit(m_root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), a, b});
+            const Git g = git(m_root, {QStringLiteral("merge-base"), QStringLiteral("--is-ancestor"), a, b});
             if (g.code != 0 && g.code != 1) return std::nullopt;
             m_absent.insert(pair, g.code == 1);
         }
@@ -169,12 +163,12 @@ QJsonObject landedAudit(const QString& root, const QString& id, IntegrationCache
     for (const queue::Item& it : files.items) commits << it.publishedCommit;
     history.know(commits);
     f.targetHere = history.here(target);
-    f.shallow = plainGit(root, {QStringLiteral("rev-parse"), QStringLiteral("--is-shallow-repository")}).out.trimmed() != QLatin1String("false");
+    f.shallow = git(root, {QStringLiteral("rev-parse"), QStringLiteral("--is-shallow-repository")}).out.trimmed() != QLatin1String("false");
     f.contains = [&history](const QString& a, const QString& b) { return history.contains(a, b); };
     f.copied = [&](const QString& commit, const QString& base) {
         QStringList args{QStringLiteral("cherry"), target, commit};
-        if (isCommitId(base) && plainGit(root, {QStringLiteral("cat-file"), QStringLiteral("-e"), base}).ok) args << base;
-        const Git g = plainGit(root, args);
+        if (isCommitId(base) && git(root, {QStringLiteral("cat-file"), QStringLiteral("-e"), base}).ok) args << base;
+        const Git g = git(root, args);
         const QStringList lines = g.out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
         return g.ok && !lines.isEmpty() &&
                std::all_of(lines.cbegin(), lines.cend(), [](const QString& l) { return l.startsWith(QLatin1Char('-')); });

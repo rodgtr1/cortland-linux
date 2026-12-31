@@ -385,6 +385,10 @@ QJsonObject fromPayload(const QJsonObject& payload, bool busy, const QString& ho
 
     if (event == QLatin1String("UserPromptSubmit") || event == QLatin1String("PreInvocation")) {
         out[QStringLiteral("event")] = QStringLiteral("turn");
+        // Claude Code wakes by itself when a background command ends, through
+        // the same hook as a prompt someone submitted.
+        if (!agy && str(payload, "prompt").trimmed().startsWith(QLatin1String("<task-notification>")))
+            out[QStringLiteral("wake")] = true;
         return out;
     }
     if (event == QLatin1String("Stop")) {
