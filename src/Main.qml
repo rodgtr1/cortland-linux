@@ -2579,6 +2579,7 @@ ApplicationWindow {
         onAboutToShow: handedOff = false
         onOpenFiles: { handedOff = true; win.showPanel("files") }
         onRecallSession: { handedOff = true; win.showSessions() }
+        onOpenQueue: { handedOff = true; win.showPanel("queue") }
         onStartAgent: (command) => {
             const v = win.currentGrid && win.currentGrid.activeView ? win.currentGrid.activeView : null
             win.openTab(null, (v && v.workingDirectory) || win.expandHome(config.defaultCwd), command)

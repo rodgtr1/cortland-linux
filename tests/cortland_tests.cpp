@@ -567,7 +567,7 @@ struct MainWindowRig {
               "import QtQuick.Controls\nPopup { property int page: 0; signal editConfigFile(); signal showOnboarding() }\n");
         write("qml/Onboarding.qml",
               "import QtQuick.Controls\nPopup { signal openPreferences(string page); signal openFiles()\n"
-              "  signal recallSession(); signal startAgent(string command)\n"
+              "  signal recallSession(); signal openQueue(); signal startAgent(string command)\n"
               "  signal dismissed(bool finished) }\n");
         if (!recall) write("qml/SessionsPanel.qml", "import QtQuick.Controls\nPopup { property string fallbackCwd }\n");
         write("qml/VerifyDialog.qml", "import QtQuick.Controls\nPopup { signal openFile(string path) }\n");
@@ -12100,6 +12100,12 @@ private slots:
             QTRY_VERIFY((g = item(onboarding, "onboardingGuidance-claude")) && g->isVisible());
             // Install says what it changes.
             QVERIFY(g->property("text").toString().contains("~/.claude/settings.json"));
+            QVERIFY(g->property("text").toString().contains("(cortland-panes, cortland-queue, delegate, second-opinion)"));
+            // A skill turned off in [skills] isn't promised.
+            installer.setSecondOpinionSkillEnabled(false);
+            QTRY_VERIFY(item(onboarding, "onboardingGuidance-claude")->property("text").toString()
+                            .contains("(cortland-panes, cortland-queue, delegate)"));
+            installer.setSecondOpinionSkillEnabled(true);
             // agy isn't here at all: no row, only named as not installed.
             QVERIFY(!item(onboarding, "onboardingAgent-agy"));
             // Install is offered for every agent that's here: Claude, Pi (off
@@ -12131,6 +12137,22 @@ private slots:
             QStringList ids;
             for (const QVariant& a : startable.value<QJSValue>().toVariant().toList()) ids << a.toMap().value("id").toString();
             QCOMPARE(ids, QStringList({"claude", "codex", "pi"}));
+            // Start introduces the queue and opens it, unless [queue] is off.
+            QMetaObject::invokeMethod(onboarding, "goTo", Q_ARG(QVariant, 2));
+            QTRY_COMPARE(onboarding->property("stepName").toString(), QString("start"));
+            QQuickItem* queue = item(onboarding, "onboardingQueue");
+            QVERIFY(queue);
+            QTRY_VERIFY(queue->isVisible());
+            QVERIFY(config.setBool("queue", "enabled", false));
+            QTRY_VERIFY(!queue->isVisible());
+            QVERIFY(config.setBool("queue", "enabled", true));
+            QTRY_VERIFY(queue->isVisible());
+            QTest::qWait(250);
+            if (!shots.isEmpty()) QVERIFY(window.grabWindow().save(shots + "/onboarding-start.png"));
+            QSignalSpy opensQueue(onboarding, SIGNAL(openQueue()));
+            QMetaObject::invokeMethod(queue, "clicked");
+            QCOMPARE(opensQueue.count(), 1);
+            QTRY_VERIFY(!onboarding->property("opened").toBool());
         }
         QVERIFY2(!QFileInfo::exists(ran), "an agent CLI was run");
     }
