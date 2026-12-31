@@ -126,9 +126,13 @@ QString sandboxAgentsBase();
 // settings for a new pane.
 Result prepare(const Spec& spec);
 
-// True when `sandboxArgs` mounts the repository's git config read-only so
-// host-side git commands (worktree_list/ensure) cannot read sandbox-written
-// git config.
+// The private folder for the sandboxes' copies of ~/.claude.json, made if
+// missing; empty when it can't be made or isn't this user's alone.
+QString claudeStateFolder();
+
+// True when `sandboxArgs` mounts the repository's git config read-only, its
+// config.worktree and a linked worktree's own included, so host-side git
+// commands (worktree_list/ensure) cannot read sandbox-written git config.
 bool isGitConfigProtected(const QString& workspaceRoot, const QString& gitCommonDir, const QStringList& sandboxArgs);
 
 } // namespace panelaunch

@@ -152,6 +152,8 @@ struct AgentPlaces {
     AgentPlaces(const QString& root, const QString& worktree);
     bool inside(const QString& path) const;
     // The config files sandboxes mount read-only (addGitDir in sandbox.cpp).
+    // Not a config.worktree that a running one can write: it started before
+    // the file was there.
     bool isProtectedConfig(const QString& path) const;
     // The repository's own hooks folder and what's in it, mounted read-only
     // too. Never when a sandbox could have made the repository (ownHooksSafe).

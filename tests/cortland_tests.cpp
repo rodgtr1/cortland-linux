@@ -15038,6 +15038,164 @@ private slots:
         QVERIFY(Sandbox::ensureProtectedPlaceholders(o).isEmpty());
     }
 
+    // ~/.gemini and ~/.pi alone: the folders in them that hold settings are
+    // made too, each a mount of its own, so it can't be moved away either.
+    void sandboxPlaceholdersMakeAgentConfigFolders() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath(), home = base + "/home", ws = base + "/proj";
+        for (const QString& d : {home + "/.gemini", home + "/.pi", ws}) QVERIFY(QDir().mkpath(d));
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        const QStringList created = Sandbox::ensureProtectedPlaceholders(o);
+        const QString joined = Sandbox::buildArgs("/bin/sh", {}, o).join(' ');
+        for (const char* p : {"/.gemini/config", "/.pi/agent"}) {
+            QVERIFY2(created.contains(home + p), p);
+            QVERIFY2(joined.contains("--bind " + home + p + " " + home + p + " "), p);
+        }
+        for (const char* p : {"/.gemini/config/hooks.json", "/.gemini/config/mcp_config.json", "/.gemini/config/skills",
+                              "/.pi/agent/settings.json", "/.pi/agent/extensions", "/.pi/agent/AGENTS.md"}) {
+            QVERIFY2(created.contains(home + p), p);
+            QVERIFY2(joined.contains("--ro-bind " + home + p + " " + home + p + " "), p);
+        }
+        QVERIFY(!QFileInfo::exists(home + "/.pi/agent/SYSTEM.md"));
+        QVERIFY(Sandbox::ensureProtectedPlaceholders(o).isEmpty());
+
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        auto run = [&](const QString& script) {
+            QProcess p;
+            p.start(Sandbox::bwrapPath(), Sandbox::buildArgs("/bin/sh", {"-c", script}, o));
+            return p.waitForFinished(20000) && p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        QCOMPARE(run("echo x > " + home + "/.pi/agent/auth.json"), 0);  // still the agent's to use
+        for (const QString& d : {home + "/.gemini/config", home + "/.pi/agent"}) QVERIFY(run("mv " + d + " " + d + ".old") != 0);
+        QVERIFY(run("echo x > " + home + "/.gemini/config/hooks.json") != 0);
+        QVERIFY(run("echo x > " + home + "/.pi/agent/settings.json") != 0);
+    }
+
+    // Git reads config.worktree like config once extensions.worktreeConfig is
+    // on, so it's made, and mounted read-only, wherever git would look.
+    void sandboxProtectsWorktreeConfig() {
+        if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+        GitTrustRig rig;
+        QVERIFY(rig.ready);
+        const QString wt = rig.base + "/elsewhere/feat", common = rig.repo + "/.git", own = common + "/worktrees/feat";
+        QVERIFY(rig.git(rig.repo, {"worktree", "add", "-q", "-b", "feat", wt}));
+        QVERIFY(rig.git(rig.repo, {"config", "extensions.worktreeConfig", "true"}));
+        const QString nested = rig.repo + "/vendor/lib", module = common + "/modules/sub";
+        QVERIFY(rig.init(nested));
+        QVERIFY(QDir().mkpath(module));
+        write(module + "/HEAD", "ref: refs/heads/main\n");
+        auto options = [&](const QString& workspace) {
+            Sandbox::Options o;
+            o.homeDir = rig.home;
+            o.workspaceRoot = workspace;
+            if (workspace == wt) o.gitCommonDir = Sandbox::resolveGitCommonDir(wt);
+            return o;
+        };
+        auto isProtected = [](const Sandbox::Options& o, const QStringList& args) {
+            return panelaunch::isGitConfigProtected(o.workspaceRoot, o.gitCommonDir, args);
+        };
+        const Sandbox::Options linked = options(wt), main = options(rig.repo);
+        QCOMPARE(linked.gitCommonDir, common);
+        // Without the file there's nothing to mount.
+        QVERIFY(!isProtected(linked, Sandbox::buildArgs("/bin/sh", {}, linked)));
+        QVERIFY(!isProtected(main, Sandbox::buildArgs("/bin/sh", {}, main)));
+
+        QStringList created = Sandbox::ensureProtectedPlaceholders(linked);
+        for (const QString& d : {common, own, module}) QVERIFY2(created.contains(d + "/config.worktree"), qPrintable(d));
+        created = Sandbox::ensureProtectedPlaceholders(main);
+        QVERIFY(created.contains(nested + "/.git/config.worktree"));
+        for (const Sandbox::Options& o : {linked, main}) {
+            const QStringList args = Sandbox::buildArgs("/bin/sh", {}, o);
+            QStringList dirs{common, own, module};
+            if (o.workspaceRoot == rig.repo) dirs << nested + "/.git";
+            for (const QString& d : std::as_const(dirs)) {
+                const QString file = d + "/config.worktree";
+                QCOMPARE(QFileInfo(file).size(), 0);
+                QVERIFY2(args.join(' ').contains("--ro-bind " + file + " " + file + " "), qPrintable(file));
+            }
+            QVERIFY(isProtected(o, args));
+        }
+        // Each one git reads there counts: the repository's and the worktree's own.
+        for (const QString& d : {common, own}) {
+            QStringList args = Sandbox::buildArgs("/bin/sh", {}, linked);
+            const qsizetype at = args.indexOf(d + "/config.worktree");
+            QVERIFY(at > 0);
+            args.remove(at - 1, 3);
+            QVERIFY2(!isProtected(linked, args), qPrintable(d));
+        }
+        // Git still works with the empty file there.
+        QVERIFY(rig.git(wt, {"status"}));
+        QVERIFY(rig.git(rig.repo, {"worktree", "add", "-q", "-b", "more", rig.base + "/elsewhere/more"}));
+
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        for (const QString& d : {common, own}) {
+            QProcess p;
+            p.start(Sandbox::bwrapPath(), Sandbox::buildArgs("/bin/sh", {"-c", "echo x > " + d + "/config.worktree"}, linked));
+            QVERIFY(p.waitForFinished(20000));
+            QVERIFY2(p.exitCode() != 0, qPrintable(d));
+            QCOMPARE(QFileInfo(d + "/config.worktree").size(), 0);
+        }
+    }
+
+    // The copies of ~/.claude.json go only in a folder that's this user's
+    // alone, also without a runtime folder, in the shared temp folder.
+    void claudeStateFolderIsPrivate() {
+        QTemporaryDir dir;
+        const QByteArray runtime = qgetenv("XDG_RUNTIME_DIR"), temp = qgetenv("TMPDIR");
+        const bool hadRuntime = qEnvironmentVariableIsSet("XDG_RUNTIME_DIR"), hadTemp = qEnvironmentVariableIsSet("TMPDIR");
+        const auto restore = qScopeGuard([&] {
+            hadRuntime ? qputenv("XDG_RUNTIME_DIR", runtime) : qunsetenv("XDG_RUNTIME_DIR");
+            hadTemp ? qputenv("TMPDIR", temp) : qunsetenv("TMPDIR");
+        });
+        const auto ownerOnly = [](const QString& path) {
+            return !(QFile::permissions(path) & (QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup |
+                                                 QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther));
+        };
+        const QString run = dir.path() + "/run", tmp = dir.path() + "/tmp";
+        QVERIFY(QDir().mkpath(run) && QDir().mkpath(tmp));
+        QVERIFY(QFile::setPermissions(run, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        qputenv("TMPDIR", QFile::encodeName(tmp));
+        qputenv("XDG_RUNTIME_DIR", QFile::encodeName(run));
+        QCOMPARE(panelaunch::claudeStateFolder(), run + "/cortland-sandbox");
+        QVERIFY(ownerOnly(run + "/cortland-sandbox"));
+
+        // Without one, Qt makes its own in the temp folder, and has none when
+        // something else is at that name.
+        qunsetenv("XDG_RUNTIME_DIR");
+        const QString made = QFileInfo(panelaunch::claudeStateFolder()).path();
+        QCOMPARE(QFileInfo(made).path(), tmp);
+        QVERIFY(QDir(made).removeRecursively());
+        write(made, "");
+        const QString folder = tmp + QString("/cortland-sandbox-%1").arg(::getuid());
+        // Someone's link, or file, at that name.
+        QVERIFY(QDir().mkpath(dir.path() + "/theirs"));
+        QVERIFY(QFile::link(dir.path() + "/theirs", folder));
+        QCOMPARE(panelaunch::claudeStateFolder(), QString());
+        QVERIFY(QFile::remove(folder));
+        write(folder, "");
+        QCOMPARE(panelaunch::claudeStateFolder(), QString());
+        // A pane then starts without a copy, and says so.
+        if (!QStandardPaths::findExecutable("git").isEmpty()) {
+            GitTrustRig rig;
+            QVERIFY(rig.ready);
+            write(rig.home + "/.claude.json", "{}\n");
+            const panelaunch::Result r = rig.launch(rig.repo);
+            QVERIFY2(r.ok, qPrintable(r.error));
+            QCOMPARE(r.claudeStateCopy, QString());
+            QVERIFY2(r.notice.contains("couldn't make a private folder"), qPrintable(r.notice));
+        }
+        QVERIFY(QFile::remove(folder));
+        // Open to others: closed first.
+        QVERIFY(QDir().mkpath(folder));
+        QVERIFY(QFile::setPermissions(folder, QFile::permissions(folder) | QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther));
+        QCOMPARE(panelaunch::claudeStateFolder(), folder);
+        QVERIFY(ownerOnly(folder));
+    }
+
     // Every protected agent path either gets a stand-in or is one whose mere
     // presence would change the agent; ~/.npm stays out; ~/.antigravity's
     // configuration is protected; the workspace gets no stand-in files.

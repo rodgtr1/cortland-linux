@@ -117,6 +117,7 @@ QString commonDirOf(const QString& root) {
 
 namespace {
 bool sandboxCouldMake(const QString& gitDir);
+bool runningSandboxCanWrite(const QString& path);
 }
 
 AgentPlaces::AgentPlaces(const QString& root, const QString& worktree) {
@@ -135,9 +136,14 @@ bool AgentPlaces::inside(const QString& p) const {
 }
 
 bool AgentPlaces::isProtectedConfig(const QString& p) const {
-    if (p == common + QStringLiteral("/config") || p == common + QStringLiteral("/config.worktree")) return true;
+    if (p == common + QStringLiteral("/config")) return true;
     const QString each = common + QStringLiteral("/worktrees/");
-    return p.startsWith(each) && p.mid(each.size()).section(QLatin1Char('/'), 1) == QLatin1String("config.worktree");
+    if (p != common + QStringLiteral("/config.worktree") &&
+        !(p.startsWith(each) && p.mid(each.size()).section(QLatin1Char('/'), 1) == QLatin1String("config.worktree")))
+        return false;
+    // Git makes this one only when it's used, so a sandbox that started
+    // without its stand-in (ensureProtectedPlaceholders in sandbox.cpp) can.
+    return !runningSandboxCanWrite(p);
 }
 
 bool AgentPlaces::isOwnHooks(const QString& p) const {
@@ -244,6 +250,15 @@ bool conditionMet(const ConfigView& v, const QString& condition) {
     return g.code != 1;
 }
 
+// Whether git reads config.worktree there too.
+bool readsWorktreeConfig(const ConfigView& v) {
+    static const QSet<QString> off{"false", "no", "off", "0"};
+    bool on = false;
+    for (const ConfigEntry& e : v.entries)
+        if (e.section == QLatin1String("extensions") && e.name == QLatin1String("worktreeconfig")) on = !off.contains(e.value.toLower());
+    return on;
+}
+
 // A config file git reads there, or would if it existed, that an agent can
 // write; empty when there's none.
 QString agentConfigFile(const ConfigView& v, const AgentPlaces& agent) {
@@ -256,6 +271,12 @@ QString agentConfigFile(const ConfigView& v, const AgentPlaces& agent) {
               << (xdg.isEmpty() ? home + QStringLiteral("/.config") : xdg) + QStringLiteral("/git/config");
     for (const ConfigEntry& e : v.entries)
         if (!files.contains(e.file)) files << e.file;
+    if (readsWorktreeConfig(v)) {
+        const Git g = ask(v.dir, v.gitArgs + QStringList{"rev-parse", "--path-format=absolute", "--git-path", "config.worktree"});
+        const QString file = g.out.trimmed();
+        if (!g.ok || file.isEmpty()) return agent.common + QStringLiteral("/config.worktree");
+        if (!files.contains(file)) files << file;
+    }
     for (const QString& f : std::as_const(files))
         if (!f.isEmpty() && agent.holds(f.startsWith(QLatin1Char('/')) ? f : v.dir + QLatin1Char('/') + f)) return QDir::cleanPath(f);
     for (const ConfigEntry& e : v.entries) {
@@ -566,23 +587,50 @@ bool isSandboxed(const QString& dir) { return match(dir, checkoutAt(dir)).sandbo
 
 namespace {
 
-// Whether a sandbox that's running now could write the repository's own
-// config, or have git find another repository there: true for one it made, or
-// one in a folder inside its workspace, which it can move away. The
-// workspace's own .git is mounted so that it can't (addGitDir in sandbox.cpp).
+// What a running sandbox has mounted, by where it is inside.
+struct SandboxMounts {
+    QSet<QString> writable, fixed;
+};
+
 // Read from the arguments of the running bwraps, which is right whatever
 // started them, and before and after a restart.
-bool runningSandboxCanSwap(const QString& common, const QString& gitDir) {
+QList<SandboxMounts> runningSandboxes() {
+    QList<SandboxMounts> out;
     const QStringList pids = QDir(QStringLiteral("/proc")).entryList({QStringLiteral("[0-9]*")}, QDir::Dirs);
     for (const QString& pid : pids) {
         QFile comm(QStringLiteral("/proc/%1/comm").arg(pid)), cmdline(QStringLiteral("/proc/%1/cmdline").arg(pid));
         if (!comm.open(QIODevice::ReadOnly) || comm.readAll().trimmed() != "bwrap" || !cmdline.open(QIODevice::ReadOnly)) continue;
         const QList<QByteArray> argv = cmdline.readAll().split('\0');
-        QSet<QString> writable, fixed;
+        SandboxMounts m;
         for (qsizetype i = 0; i + 2 < argv.size() && argv[i] != "--"; ++i) {
-            if (argv[i] == "--bind") writable.insert(QFile::decodeName(argv[i + 2]));
-            else if (argv[i] == "--ro-bind") fixed.insert(QFile::decodeName(argv[i + 2]));
+            if (argv[i] == "--bind") m.writable.insert(QFile::decodeName(argv[i + 2]));
+            else if (argv[i] == "--ro-bind") m.fixed.insert(QFile::decodeName(argv[i + 2]));
         }
+        out << m;
+    }
+    return out;
+}
+
+// Whether a sandbox that's running now could write the file at `path`, there
+// or not: the innermost mount around it is a writable one.
+bool runningSandboxCanWrite(const QString& path) {
+    const QList<SandboxMounts> running = runningSandboxes();
+    return std::any_of(running.cbegin(), running.cend(), [&path](const SandboxMounts& m) {
+        for (QString at = path; at.startsWith(QLatin1Char('/')); at = QFileInfo(at).path()) {
+            if (m.fixed.contains(at)) return false;
+            if (m.writable.contains(at)) return true;
+            if (at == QLatin1String("/")) break;
+        }
+        return false;
+    });
+}
+
+// Whether a sandbox that's running now could write the repository's own
+// config, or have git find another repository there: true for one it made, or
+// one in a folder inside its workspace, which it can move away. The
+// workspace's own .git is mounted so that it can't (addGitDir in sandbox.cpp).
+bool runningSandboxCanSwap(const QString& common, const QString& gitDir) {
+    for (const auto& [writable, fixed] : runningSandboxes()) {
         bool reaches = false, movable = false;
         for (const QString& w : std::as_const(writable)) {
             const bool holdsCommon = within(common, w);

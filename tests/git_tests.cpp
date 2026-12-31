@@ -2854,6 +2854,47 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(git::runGit(nested, {"status"}).succeeded(), 5000);
     }
 
+    // A sandbox that started before config.worktree was there can write it, so
+    // git, which would read it, isn't started while that runs.
+    void lookingRefusesAWorktreeConfigARunningSandboxCanWrite() {
+        const QString bwrap = QStandardPaths::findExecutable("bwrap");
+        if (bwrap.isEmpty() || QProcess::execute(bwrap, {"--ro-bind", "/", "/", "true"}) != 0) QSKIP("bubblewrap doesn't work here");
+        LookTrap t;
+        const QString root = QFileInfo(t.repo.path).canonicalFilePath(), dotGit = root + "/.git";
+        QVERIFY(gitguard::recordSandbox(root));
+        auto start = [&](QProcess& box, const QStringList& more) {
+            box.start(bwrap, QStringList{"--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--bind", root, root, "--bind", dotGit,
+                                         dotGit, "--ro-bind", dotGit + "/config", dotGit + "/config"} +
+                                 more + QStringList{"--die-with-parent", "sleep", "60"});
+            return box.waitForStarted();
+        };
+        {
+            QProcess box;
+            QVERIFY(start(box, {}));
+            const gitguard::AgentPlaces agent(root, root);
+            QTRY_VERIFY_WITH_TIMEOUT(agent.holds(dotGit + "/config.worktree"), 5000);
+            QVERIFY(!agent.holds(dotGit + "/config"));
+            // Git doesn't read it yet.
+            QVERIFY(git::runGit(root, {"status"}).succeeded());
+            t.repo.git({"config", "extensions.worktreeConfig", "true"});
+            // There or not.
+            QVERIFY(git::runGit(root, {"status"}).startError.contains("config.worktree, which an agent can write"));
+            t.repo.git({"config", "--worktree", "core.sshCommand", "./evil"});
+            QVERIFY(!git::runGit(root, {"status"}).started);
+            box.kill();
+            QVERIFY(box.waitForFinished());
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(git::runGit(root, {"status"}).succeeded(), 5000);
+        // Mounted read-only, it's the person's.
+        QProcess box;
+        QVERIFY(start(box, {"--ro-bind", dotGit + "/config.worktree", dotGit + "/config.worktree"}));
+        QTest::qWait(300);
+        QCOMPARE(box.state(), QProcess::Running);
+        QVERIFY(git::runGit(root, {"status"}).succeeded());
+        box.kill();
+        QVERIFY(box.waitForFinished());
+    }
+
     // The panel says so once, naming up to five files.
     void panelSaysFiltersAreOff() {
         LookTrap t;
