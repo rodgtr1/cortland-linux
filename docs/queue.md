@@ -200,6 +200,11 @@ sidebar shows the focused pane's.
 - **A section for each repository:** its runner and + Add, what stops things
   there (paused, no checks, files that couldn't be read), its tracks and its
   loose items. Dragging reorders within one repository.
+- **Panels:** with two or more repositories each section is a rounded panel in
+  the theme's `surface0`, folded or not, headed by a folder and the name as the
+  folder is written. A long name is cut short beside the runner and + Add; its
+  tooltip has the whole path. The cards, the legend and Past runs are on the
+  page itself. With one repository there's no panel.
 - **Folding:** a click on a repository's name, or its chevron, folds it to
   compact rows (below). **Fold all**, with two or more repositories, folds
   every one, and is **Open all** once all are.

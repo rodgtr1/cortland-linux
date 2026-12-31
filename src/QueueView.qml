@@ -52,6 +52,8 @@ Rectangle {
     // In the page: folded to its name and a row for each piece of work, its
     // steps in columns (docs/queue.md, "Every repository on one page").
     property bool folded: false
+    // In the page, with other repositories: its section is a panel of its own.
+    property bool panel: false
     // In the page: a button is pressed in another section, so nothing moves.
     property bool hold: false
     property bool pressing: false
@@ -80,9 +82,14 @@ Rectangle {
         if (on) activated()
     }
 
-    color: part ? "transparent" : narrow ? appTheme.mantle : appTheme.background
+    color: panel ? appTheme.surface0 : part ? "transparent" : narrow ? appTheme.mantle : appTheme.background
+    radius: panel ? px(14) : 0
     clip: !part
-    implicitHeight: mainCol.implicitHeight
+    // Wide tracks end in room of their own, most of which a panel's edge gives.
+    implicitHeight: mainCol.implicitHeight + 2 * panelPad - (panel && !narrow && tracksSection.visible ? px(14) : 0)
+    readonly property real panelPad: panel ? px(narrow ? 12 : 18) : 0
+    // What's dragged shows over the sections after this one.
+    readonly property bool dragging: wideTracks.dragIndex >= 0 || looseRow.dragIndex >= 0 || narrowTracks.dragIndex >= 0
 
     QueueModel {
         id: qm
@@ -108,6 +115,10 @@ Rectangle {
     readonly property color cMuted: appTheme.overlay0
     readonly property color cLine: appTheme.surface0
     readonly property color cBorder: appTheme.surface1
+    // The lines and edges of a section's own tracks: a step up on a panel, whose
+    // surface is cLine's color.
+    readonly property color cRule: panel ? appTheme.surface1 : cLine
+    readonly property color cEdge: panel ? appTheme.surface2 : cBorder
     readonly property color cCard: narrow ? appTheme.background : appTheme.mantle
     // A quiet note's card: a step darker than the panel, as in the mock.
     readonly property color cNote: narrow ? appTheme.crust : appTheme.mantle
@@ -1504,6 +1515,7 @@ Rectangle {
         readonly property bool hold: item.state === "ready" && !!item.unready
         objectName: (hold ? "queueUnready:" : "queueReady:") + (item.id || "")
         qv: view
+        line: view.cRule; edge: view.cEdge
         shown: item.state === "draft" || hold
         size: 24
         pending: view.readyBusy(item)
@@ -1528,6 +1540,7 @@ Rectangle {
     component RunnerPill: QueueButton {
         objectName: "queueRunnerButton"
         qv: view
+        line: view.cRule; edge: view.cEdge
         anchors.verticalCenter: parent ? parent.verticalCenter : undefined
         primary: !view.runnerOn
         fill: view.cRunning
@@ -2608,7 +2621,7 @@ Rectangle {
                     x: (parent.width + stepDot.width) / 2
                     y: parent.height / 2 - 1
                     width: parent.width - stepDot.width; height: 2
-                    color: stepCol.index < steps.step ? view.cDone : view.cBorder
+                    color: stepCol.index < steps.step ? view.cDone : view.cEdge
                 }
                 Dot {
                     id: stepDot
@@ -2789,8 +2802,8 @@ Rectangle {
 
         Column {
             id: mainCol
-            x: view.part ? 0 : view.narrow ? view.px(12) : view.px(40)
-            y: view.part ? 0 : view.narrow ? view.px(12) : view.px(32)
+            x: view.part ? view.panelPad : view.narrow ? view.px(12) : view.px(40)
+            y: view.part ? view.panelPad : view.narrow ? view.px(12) : view.px(32)
             width: mainFlick.width - 2 * x
             spacing: view.part ? view.px(14) : view.narrow ? view.px(20) : view.px(36)
 
@@ -2809,7 +2822,11 @@ Rectangle {
                 // The steps' names over the rows: on this line where nothing
                 // comes between, else right above them.
                 readonly property bool namesSteps: view.foldedRows.length > 0 && view.stepsBeside && !notesCol.visible
-                readonly property real nameRoom: (namesSteps ? view.stepsX : width)
+                readonly property real besideRunner: width - headRight.width - view.px(16)
+                // On a panel a long name gives way to the runner and + Add beside
+                // it, unless that leaves it next to nothing.
+                readonly property real nameRoom: (namesSteps ? view.stepsX
+                                                  : view.panel && headRight.visible && besideRunner >= view.px(160) ? besideRunner : width)
                                                  - (foldedCount.visible ? foldedCount.implicitWidth + headLeft.spacing : 0)
                 readonly property bool stacked: !view.narrow && headRight.visible
                                                 && headLeft.width + headRight.width + view.px(16) > width
@@ -2824,19 +2841,20 @@ Rectangle {
                     spacing: view.px(14)
                     Text {
                         id: headTitle
-                        leftPadding: view.part ? view.rowIndent : 0  // the chevron's
+                        // The chevron's, and on a panel the folder's.
+                        leftPadding: view.part ? view.rowIndent + (view.panel ? view.px(27) : 0) : 0
                         objectName: view.part ? "queueSectionName" : ""
                         text: view.part ? view.repoLabel : qsTr("Queue")
                         textFormat: Text.PlainText
                         width: view.part ? Math.min(implicitWidth, Math.max(view.px(80), header.nameRoom)) : implicitWidth
                         elide: Text.ElideMiddle
                         color: view.cText
-                        HoverHandler { id: headTitleHover; enabled: view.part }
-                        ToolTip.visible: headTitleHover.hovered
+                        // The fold area is over it, and takes the hover.
+                        ToolTip.visible: foldHover.hovered
                         ToolTip.delay: 600
                         ToolTip.text: (qm.root || view.directory) + (qm.defaultBranch ? " · " + qm.defaultBranch : "")
-                        font.pixelSize: view.px(view.part ? 16 : 22)
-                        font.weight: Font.DemiBold
+                        font.pixelSize: view.px(view.panel ? 20 : view.part ? 16 : 22)
+                        font.weight: view.panel ? Font.Bold : Font.DemiBold
                         font.letterSpacing: -0.2
                     }
                     // Folded, what runs there; open, that's by its runner.
@@ -2881,6 +2899,15 @@ Rectangle {
                         font.pixelSize: view.px(17)
                         font.weight: Font.DemiBold
                         Accessible.ignored: true
+                    }
+                    VectorIcon {
+                        objectName: "queueSectionFolder"
+                        visible: view.panel
+                        x: view.rowIndent
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: view.px(19); height: width
+                        svg: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'
+                        color: view.cSub
                     }
                     HoverHandler { id: foldHover; cursorShape: Qt.PointingHandCursor }
                     Tap { onTapped: view.foldToggled() }
@@ -2937,6 +2964,7 @@ Rectangle {
                         id: narrowAdd
                         objectName: "queueNarrowAdd"
                         qv: view
+                        line: view.cRule; edge: view.cEdge
                         size: 34
                         maxWidth: narrowHead.width
                         x: narrowHead.stacked ? 0 : narrowHead.width - width
@@ -3082,6 +3110,7 @@ Rectangle {
                             item: modelData
                             last: index === parent.stations.length - 1
                             colWidth: view.px(view.narrow ? 170 : 230)
+                            edge: view.cBorder  // on the plan's card, not the panel
                         }
                     }
                 }
@@ -3203,7 +3232,7 @@ Rectangle {
                             height: trackFlow.implicitHeight + view.px(36)
                             z: trackDrag.active ? 10 : 0
                             transform: Translate { y: trackDrag.active ? trackDrag.translation.y : 0 }
-                            Rectangle { width: parent.width; height: 1; color: view.cLine }
+                            Rectangle { width: parent.width; height: 1; color: view.cRule }
                             Rectangle {  // where a dragged track lands
                                 visible: wideTracks.dropIndex === track.index && wideTracks.dragIndex !== track.index
                                 width: parent.width; height: 2; color: view.cNeeds
@@ -3241,7 +3270,7 @@ Rectangle {
                                     TrackLead { of: track.t; width: parent.width }
                                     Rectangle {
                                         width: view.px(120); height: 3; radius: 2
-                                        color: view.cLine
+                                        color: view.cRule
                                         clip: true
                                         Rectangle {
                                             height: 3; radius: 2
@@ -3254,6 +3283,7 @@ Rectangle {
                                     QueueButton {
                                         objectName: "queueTrackReady:" + track.t.stack
                                         qv: view
+                                        line: view.cRule; edge: view.cEdge
                                         shown: view.trackHasDrafts(track.t)
                                         size: 26
                                         pending: !!view.readying[track.t.stack]
@@ -3317,7 +3347,7 @@ Rectangle {
                         visible: view.loose.length > 0
                         width: wideTracks.width
                         height: visible ? looseFlow.implicitHeight + view.px(36) : 0
-                        Rectangle { width: parent.width; height: 1; color: view.cLine }
+                        Rectangle { width: parent.width; height: 1; color: view.cRule }
                         Flow {
                             id: looseFlow
                             y: view.px(18)
@@ -3343,7 +3373,7 @@ Rectangle {
                                     color: view.cSub
                                     font.pixelSize: view.px(12)
                                 }
-                                Rectangle { width: view.px(120); height: 3; radius: 2; color: view.cLine }
+                                Rectangle { width: view.px(120); height: 3; radius: 2; color: view.cRule }
                             }
                             // Loose items wrap onto more rows rather than run off the edge.
                             Flow {
@@ -3486,7 +3516,7 @@ Rectangle {
                             height: head.height + (phases.visible ? phases.height : 0)
                             z: lineDrag.active ? 10 : 0
                             transform: Translate { y: lineDrag.active ? lineDrag.translation.y : 0 }
-                            Rectangle { width: parent.width; height: 1; color: view.cLine }
+                            Rectangle { width: parent.width; height: 1; color: view.cRule }
                             Rectangle {
                                 visible: narrowTracks.dropIndex === line.index && narrowTracks.dragIndex !== line.index
                                 width: parent.width; height: 2; color: view.cNeeds
@@ -3582,7 +3612,7 @@ Rectangle {
                                                     x: stDot.width
                                                     y: stDot.height / 2 - 1
                                                     width: stn.width - stDot.width; height: 2
-                                                    color: stn.modelData.role === "done" ? view.cDone : view.cBorder
+                                                    color: stn.modelData.role === "done" ? view.cDone : view.cEdge
                                                 }
                                                 Dot {
                                                     id: stDot
@@ -3635,6 +3665,7 @@ Rectangle {
                                         id: trackReady
                                         objectName: line.isStack ? "queueTrackReady:" + line.r.t.stack : ""
                                         qv: view
+                                        line: view.cRule; edge: view.cEdge
                                         shown: line.isStack && view.trackHasDrafts(line.r.t)
                                         size: 24
                                         anchors.right: parent.right
@@ -3809,7 +3840,7 @@ Rectangle {
                 // The legend, under a rule.
                 Rectangle {
                     visible: legend.visible
-                    width: parent.width; height: 1; color: view.cLine
+                    width: parent.width; height: 1; color: view.cRule
                 }
                 Legend {
                     id: legend
@@ -4238,6 +4269,7 @@ Rectangle {
         property var item: ({})
         property bool last: true
         property real colWidth: 230
+        property color edge: view.cEdge
         property bool showDrop: false
         width: colWidth
         height: stationCol.implicitHeight
@@ -4280,7 +4312,7 @@ Rectangle {
                     y: 10
                     width: parent.width - 22 - 12
                     height: 2
-                    color: station.item.role === "done" ? view.cDone : view.cBorder
+                    color: station.item.role === "done" ? view.cDone : station.edge
                 }
             }
             Column {

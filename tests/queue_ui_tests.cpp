@@ -900,6 +900,15 @@ struct Everywhere {
         for (; *text; ++text) QTest::keyClick(window.get(), *text);
     }
     bool drawer() { return view()->property("drawerOpen").toBool(); }
+    void lightTheme() {
+        QDir().mkpath(themeDir.path() + "/theme");
+        QFile f(themeDir.path() + "/theme/colors.toml");
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("mode = \"light\"\nbackground = \"#eff1f5\"\nforeground = \"#4c4f69\"\naccent = \"#1e66f5\"\n"
+                "red = \"#d20f39\"\ngreen = \"#40a02b\"\nyellow = \"#df8e1d\"\nblue = \"#1e66f5\"\nmagenta = \"#ea76cb\"\n");
+        f.close();
+        QTRY_VERIFY(!theme.dark());  // it watches its folder
+    }
     void shot(const QString& name) {
         const QString to = qEnvironmentVariable("CORTLAND_QUEUE_UI_SHOTS");
         if (to.isEmpty()) return;
@@ -3735,6 +3744,14 @@ private slots:
     // --- folded repositories ---------------------------------------------------------------------------
 
     // Its dots as they show: "d" done, "o" hollow, else the role it's at.
+    // The texts that show in `in`.
+    static QList<QQuickItem*> textsIn(QQuickItem* in) {
+        QList<QQuickItem*> out;
+        if (!in->isVisible() || in->opacity() == 0) return out;
+        if (in->inherits("QQuickText") && !in->property("text").toString().isEmpty()) out << in;
+        for (QQuickItem* c : in->childItems()) out << textsIn(c);
+        return out;
+    }
     static QStringList dots(Everywhere& e, const QString& id) {
         QMap<qreal, QString> at;
         std::function<void(QQuickItem*)> look = [&](QQuickItem* in) {
@@ -3829,6 +3846,170 @@ private slots:
         QCOMPARE(e.daemon.asked.size(), 0);
     }
 
+    // Three repositories, one folded: each a panel of its own with its heading
+    // and all of its work inside, further apart than anything in them. In a
+    // narrow window too, where nothing is cut off or runs into anything else.
+    void pagePanelsForEachRepository_data() {
+        QTest::addColumn<int>("width");
+        QTest::addColumn<bool>("light");
+        QTest::newRow("dark") << 1100 << false;
+        QTest::newRow("light") << 1100 << true;
+        QTest::newRow("just wide") << 640 << false;
+        QTest::newRow("narrow") << 480 << false;
+        QTest::newRow("narrow, light") << 480 << true;
+        QTest::newRow("thin") << 300 << false;
+    }
+    void pagePanelsForEachRepository() {
+        QFETCH(int, width);
+        QFETCH(bool, light);
+        Everywhere e;
+        e.threeRepos();
+        e.daemon.addPr(e.docs, "qrel1", "Release notes", 37, {});
+        e.openPage(width, width < 620 ? 2600 : 1900);
+        QTRY_VERIFY(e.section(e.web) && e.section(e.api) && e.section(e.docs));
+        e.settle();
+        e.tap("queueFold", e.section(e.docs));
+        QTRY_VERIFY(e.find("queueFoldedRows", e.section(e.docs)));
+        if (light) e.lightTheme();  // while it's open
+        e.settle();
+        e.shot(QString("panels-%1-%2").arg(width).arg(light ? "light" : "dark"));
+
+        const auto box = [](QQuickItem* i) { return i->mapRectToScene({0, 0, i->width(), i->height()}); };
+        const QList<QQuickItem*> panels{e.section(e.web), e.section(e.docs), e.section(e.api)};
+        QCOMPARE(e.sections(), (QStringList{e.web, e.docs, e.api}));
+        QCOMPARE(e.theme.dark(), !light);
+        qreal pad = 0;
+        for (QQuickItem* p : panels) {
+            const QRectF all = box(p);
+            QCOMPARE(p->property("color").value<QColor>(), e.theme.surface0());
+            QVERIFY(p->property("color").value<QColor>() != e.theme.background());
+            QVERIFY(p->property("radius").toReal() > 0);
+            QVERIFY(all.left() > 0 && all.right() < width);
+            QCOMPARE(all.width(), box(panels[0]).width());
+            // Its heading: the folder, then the name, larger and heavier than a track's title.
+            QQuickItem *name = e.find("queueSectionName", p), *folder = e.find("queueSectionFolder", p);
+            QVERIFY(name && folder);
+            const QFont f = name->property("font").value<QFont>();
+            QVERIFY(f.pixelSize() > 15 && f.weight() > QFont::DemiBold);
+            QCOMPARE(f.capitalization(), QFont::MixedCase);
+            QVERIFY(box(folder).right() <= box(name).left() + name->property("leftPadding").toReal());
+            QVERIFY(!name->property("truncated").toBool());
+            pad = box(name).left() - all.left();
+            // Everything in it is inside its padding, and no text runs into another.
+            QList<QQuickItem*> texts = textsIn(p);
+            texts.removeIf([](QQuickItem* t) { return t->property("text").toString() == "›"; });  // turned, in a tall box
+            QVERIFY(texts.size() > 4);
+            const QRectF inside = all.adjusted(pad - 1, pad - 1, 1 - pad, 1 - pad);
+            for (int i = 0; i < texts.size(); ++i) {
+                const QRectF a = box(texts[i]);
+                const QString said = texts[i]->property("text").toString();
+                QVERIFY2(inside.contains(a), qPrintable(said));
+                if (texts[i] == name) continue;  // the chevron is in its left padding
+                for (int j = i + 1; j < texts.size(); ++j)
+                    if (texts[j] != name)
+                        QVERIFY2(!a.adjusted(1, 1, -1, -1).intersects(box(texts[j])),
+                                 qPrintable(said + " / " + texts[j]->property("text").toString()));
+            }
+        }
+        for (int i = 1; i < panels.size(); ++i) QVERIFY(box(panels[i]).top() - box(panels[i - 1]).bottom() >= 1.5 * pad);
+        // The runner and + Add, on the heading's right where there's room.
+        if (width >= 1100) {
+            const QRectF name = box(e.find("queueSectionName", panels[0])), add = box(e.find("queueAdd", panels[0]));
+            QVERIFY(add.top() < name.bottom() && add.bottom() > name.top());
+            QCOMPARE(qRound(box(panels[0]).right() - add.right()), qRound(pad));
+        }
+        // The folded one is shorter, and has neither.
+        QVERIFY(panels[1]->height() < panels[0]->height());
+        QVERIFY(!e.find("queueAdd", panels[1]) && !e.find("queueNarrowAdd", panels[1]));
+        // Status colors are the theme's own, as they were.
+        QCOMPARE(e.find("queueRowStatus:sbook")->property("color").value<QColor>(), e.theme.palette(4));
+        // The cards, the legend and past runs are on the page itself.
+        for (const char* out : {"queueNeedsSection", "queueLegend"}) {
+            QQuickItem* i = e.find(out);
+            QCOMPARE(!!i, width >= 620 || QByteArray(out) != "queueLegend");
+            for (QQuickItem* p : panels) QVERIFY(!i || !box(i).intersects(box(p)));
+        }
+    }
+
+    // Past runs stay below the panels, outside of them.
+    void pagePanelsLeavePastRunsOut() {
+        Everywhere e;
+        e.threeRepos();
+        e.daemon.items[e.web] << ManyRepos::item("qold1", "An old one", "dropped", {{"finished", "2026-12-20T10:00:00Z"}});
+        e.openPage(1100, 1900);
+        QTRY_VERIFY(e.section(e.api) && e.find("queuePastSection"));
+        e.settle();
+        QQuickItem *past = e.find("queuePastSection"), *last = e.section(e.api);
+        QVERIFY(past->mapToScene({0, 0}).y() >= last->mapToScene({0, last->height()}).y());
+    }
+
+    // One repository has no panel: its section is as it was. With a second,
+    // both have one, and it goes again with that one.
+    void pageWithOneRepositoryHasNoPanel() {
+        using M = ManyRepos;
+        Everywhere e;
+        e.web = e.daemon.add("only", {M::item("qaaa1", "One", "ready")});
+        e.openPage(1100, 900);
+        QTRY_VERIFY(e.find("queueStation:qaaa1"));
+        e.settle();
+        const auto plain = [&] {
+            QQuickItem *p = e.section(e.web), *name = e.find("queueSectionName", p);
+            const QFont f = name->property("font").value<QFont>();
+            return p->property("color").value<QColor>().alpha() == 0 && !e.find("queueSectionFolder", p)
+                   && name->mapToScene({0, 0}).x() == p->mapToScene({0, 0}).x()
+                   && f.pixelSize() == 16 && f.weight() == QFont::DemiBold;
+        };
+        QVERIFY(plain());
+        e.shot("panels-one");
+        const QString other = e.daemon.add("second", {M::item("qbbb1", "Two", "ready")});
+        e.daemon.changed(other);
+        QTRY_VERIFY(e.section(other) && e.find("queueSectionFolder", e.section(e.web)));
+        QVERIFY(!plain());
+        e.daemon.set(other, "qbbb1", "state", "done");
+        QTRY_VERIFY(!e.section(other));
+        QTRY_VERIFY(plain());
+    }
+
+    // A long name is cut short beside the runner and + Add, or its steps, and
+    // its tooltip has it whole.
+    void pageElidesALongName_data() {
+        QTest::addColumn<int>("width");
+        QTest::addColumn<bool>("folded");
+        QTest::newRow("pane") << 1100 << false;
+        QTest::newRow("folded") << 1100 << true;
+        QTest::newRow("just wide") << 640 << false;
+        QTest::newRow("narrow") << 480 << false;
+        QTest::newRow("narrow, folded") << 480 << true;
+    }
+    void pageElidesALongName() {
+        QFETCH(int, width);
+        QFETCH(bool, folded);
+        using M = ManyRepos;
+        Everywhere e;
+        const QString longName = "a-repository-whose-Name-goes-on-for-much-longer-than-any-heading-on-this-page-could-ever-have-the-room-to-show-whole-beside-its-runner";
+        e.web = e.daemon.add(longName, {M::item("qaaa1", "One", "running", {{"task", "t"}, {"step", M::step("Working", 3)}})});
+        e.api = e.daemon.add("api", {M::item("qbbb1", "Two", "ready")});
+        e.openPage(width, 900);
+        QTRY_VERIFY(e.section(e.web) && e.section(e.api));
+        e.settle();
+        if (folded) e.tap("queueFold", e.section(e.web));
+        e.settle();
+        QQuickItem *p = e.section(e.web), *name = e.find("queueSectionName", p);
+        QCOMPARE(e.text("queueSectionName", p), longName);  // as its folder is written
+        QVERIFY(name->property("truncated").toBool());
+        const auto box = [](QQuickItem* i) { return i->mapRectToScene({0, 0, i->width(), i->height()}); };
+        QVERIFY(box(p).contains(box(name)));
+        for (const char* other : {"queueRunnerButton", "queueNarrowRunner", "queueAdd", "queueNarrowAdd", "queueFoldedCount", "queueStepNames"})
+            if (QQuickItem* i = e.find(other, p)) QVERIFY2(!box(i).intersects(box(name)), other);
+        if (width == 1100 && !folded) {
+            const QRectF add = box(e.find("queueAdd", p));  // still on its right
+            QVERIFY(add.top() < box(name).bottom() && add.left() > box(name).right());
+        }
+        e.shot(QString("panels-long-name-%1%2").arg(width).arg(folded ? "-folded" : ""));
+        QTest::mouseMove(e.window.get(), box(name).center().toPoint());
+        QTRY_VERIFY(Asks::says(e.window->contentItem(), longName + " · main"));
+    }
+
     // Fold all, then Open all; and each repository as it was left, in a page
     // made anew as after a restart.
     void pageFoldsAllAndRemembers() {
@@ -3901,7 +4082,7 @@ private slots:
         e.daemon.items[e.web] << ManyRepos::item("qlim1", "Another repository's", "running", {{"task", "t9"}});
         e.daemon.addPr(e.docs, "qrel1", "Release notes", 37, {});
         e.daemon.addAccepted(e.docs, "sgls1", "Glossary", {});
-        e.openPage(1100, 1300);
+        e.openPage(1100, 1500);
         QTRY_VERIFY(e.section(e.docs) && e.section(e.api));
         e.tap("queueFoldAll");
         QTRY_VERIFY(e.find("queueRow:qlim1", e.section(e.api)));
@@ -4007,7 +4188,7 @@ private slots:
     void foldingKeepsADraft() {
         Everywhere e;
         e.threeRepos();
-        e.openPage(1100, 1500);
+        e.openPage(1100, 2100);
         QTRY_VERIFY(e.section(e.docs) && e.section(e.api));
         e.settle();
         e.openItem(e.api, "qexp1");

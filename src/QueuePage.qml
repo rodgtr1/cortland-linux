@@ -6,6 +6,8 @@ import Cortland
 // needs you in every repository in one grid, then a section for each with its
 // runner, + Add, tracks and loose items, then their past runs.
 //
+// With two or more repositories each section is a panel, folded or not.
+//
 // Each repository has a QueueView of its own (a `part`), whose directory never
 // changes. It draws its section, and makes the cards, proposed plans and past
 // runs that show here among the others', so what's pressed on any of them, and
@@ -361,7 +363,7 @@ FocusScope {
 
             Column {
                 width: parent.width
-                spacing: page.px(page.narrow || page.allFolded ? 24 : 32)
+                spacing: page.px(page.narrow ? 28 : 36)
                 Repeater {
                     id: repeater
                     model: ListModel { id: parts }
@@ -379,6 +381,8 @@ FocusScope {
                         readonly property bool listed: (dir.length > 0 && !model.noRepository) || page.views.length < 2
                         visible: listed
                         part: true
+                        panel: page.foldable.length > 1
+                        z: dragging ? 1 : 0
                         folded: folds.folded.indexOf(at) >= 0
                         onFoldToggled: folds.set([at], !folded)
                         overlay: above
