@@ -4150,7 +4150,7 @@ private slots:
         using M = ManyRepos;
         Everywhere e;
         e.threeRepos();
-        e.openPage(1100, 1300);
+        e.openPage(1100, 1900);
         QTRY_VERIFY(e.section(e.docs));
         e.tap("queueFoldAll");
         QTRY_VERIFY(e.find("queueRow:qrea1"));
