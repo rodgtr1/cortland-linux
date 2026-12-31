@@ -20121,7 +20121,7 @@ private slots:
             auto* c = new IpcConnection([&](const QJsonObject& reply) { got = reply; }, &w.automation);
             w.automation.handle(c, QJsonDocument(r).toJson(QJsonDocument::Compact));
             const bool answered = QTest::qWaitFor([&] { return !got.isEmpty(); }, 5000);
-            panes[token] = got["result"]["pane"]["pane_id"].toString();
+            panes[token] = got.value("result").toObject().value("pane").toObject().value("pane_id").toString();
             return answered && !panes[token].isEmpty();
         };
         QVERIFY(open("split-token", {{"pane_id", w.pane(0)}}));
@@ -20137,7 +20137,7 @@ private slots:
                     if (v["meta"]["paneId"].toString() == it.value()) meta = v["meta"].toObject();
                 return !meta.isEmpty();
             }()), 10000);
-            QCOMPARE(meta["spawnToken"].toString(), it.key());
+            QCOMPARE(meta.value("spawnToken").toString(), it.key());
             QCOMPARE(meta.contains("spawnToken"), !it.key().isEmpty());
         }
     }
