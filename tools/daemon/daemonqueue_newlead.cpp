@@ -199,13 +199,17 @@ void DaemonServer::queueNewLead(IpcConnection* conn, const QString& root, const 
                               // Its files, should its pane be sandboxed (as [sandbox] says, or below).
                               {QStringLiteral("sandbox_ro"), QJsonArray{n.dir}}};
             if (!n.workspace.isEmpty()) split[QStringLiteral("sandbox")] = true;
+            const QString token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            split[QStringLiteral("spawn_token")] = token;
             DaemonClient* win = localWindowClient();
             if (!win) win = activeWindowClient(true);
-            forwardToWindow(nullptr, split, QString(), [this, c, key, id, failed, cant](const QJsonObject& resp) {
-                if (!m_newLeads.contains(key)) return;
+            forwardToWindow(nullptr, split, QString(), [this, c, key, id, failed, cant, token](const QJsonObject& resp) {
                 const QString pane = resp.value(QStringLiteral("result")).toObject().value(QStringLiteral("pane")).toObject()
                                          .value(QStringLiteral("pane_id")).toString();
-                if (!resp.value(QStringLiteral("ok")).toBool() || pane.isEmpty()) {
+                const bool opened = resp.value(QStringLiteral("ok")).toBool() && !pane.isEmpty();
+                if (!opened) queueSpawnFailed(token);  // before its files go
+                if (!m_newLeads.contains(key)) return;
+                if (!opened) {
                     const QString why = resp.value(QStringLiteral("error")).toString();
                     return failed(cant.arg(why.isEmpty() ? QStringLiteral("the window didn't say which") : why));
                 }

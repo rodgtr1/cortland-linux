@@ -838,6 +838,7 @@ void TerminalView::start() {
         if (!m_title.isEmpty()) meta[QStringLiteral("title")] = m_title;
         if (!m_command.isEmpty()) meta[QStringLiteral("command")] = m_command;
         if (!m_argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(m_argv);
+        if (!m_spawnToken.isEmpty()) meta[QStringLiteral("spawnToken")] = m_spawnToken;
         meta[QStringLiteral("sandbox")] = m_sandboxed;
         daemon->setSpawnMetadata(meta);
         attachBackend(daemon);
@@ -921,6 +922,7 @@ void TerminalView::start() {
     if (!m_title.isEmpty()) meta[QStringLiteral("title")] = m_title;
     if (!m_command.isEmpty()) meta[QStringLiteral("command")] = m_command;
     if (!m_argv.isEmpty()) meta[QStringLiteral("argv")] = QJsonArray::fromStringList(m_argv);
+    if (!m_spawnToken.isEmpty()) meta[QStringLiteral("spawnToken")] = m_spawnToken;
     if (!m_proofDir.isEmpty()) meta[QStringLiteral("proofDir")] = m_proofDir;
     meta[QStringLiteral("sandbox")] = m_sandboxed;
     if (m_sandboxed) {

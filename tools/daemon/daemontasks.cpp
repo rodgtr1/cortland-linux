@@ -2039,9 +2039,19 @@ void DaemonServer::handleSplitOrSpawn(IpcConnection* conn, const QJsonObject& r,
         // Strip report so Automation doesn't duplicate daemon-owned parentOf;
         // daemon records parentOf + worker binding upon ForwardResponse.
         fwd.remove(QStringLiteral("report"));
+        // The queue's own panes are told by a token should the start fail
+        // with the pane open; never one the request names.
+        fwd.remove(QStringLiteral("spawn_token"));
+        QString token;
+        if (const auto t = m_tasks.constFind(workerKey.section(QLatin1Char(' '), 0, 0));
+            t != m_tasks.cend() && isQueueLead(t->leadPane)) {
+            token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            fwd[QStringLiteral("spawn_token")] = token;
+        }
         QPointer<IpcConnection> cptr(conn);
-        forwardToWindow(conn, fwd, callerPane, [this, cptr, workerKey, parent, rollbackWorker, name, replaces](const QJsonObject& resp) {
+        forwardToWindow(conn, fwd, callerPane, [this, cptr, workerKey, parent, rollbackWorker, name, replaces, token](const QJsonObject& resp) {
             if (!resp.value(QStringLiteral("ok")).toBool()) {
+                queueSpawnFailed(token);  // before anything it runs on goes
                 rollbackWorker();
                 if (cptr && !cptr->closed()) cptr->reply(resp);
                 return;

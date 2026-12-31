@@ -20098,6 +20098,50 @@ private slots:
         QVERIFY2(!texts.join('|').contains("search-repo") && !texts.join('|').contains("7t"), qPrintable(texts.join('|')));
     }
 
+    // The token cortlandd asks for a pane with (pane_split's spawn_token) is in
+    // that pane's session, beside another pane or in a tab of its own, so
+    // cortlandd can tell it when the window goes before it answers. No other
+    // pane has one.
+    void spawnTokenIsInThePanesSession() {
+        if (!QFileInfo(PrivateDaemon::binary()).isExecutable()) QSKIP("cortlandd binary not built in build/tools/cortlandd");
+        PrivateDaemon daemon;
+        QVERIFY(daemon.start());
+        MainWindowRig w;
+        QVERIFY(w.window);
+        w.window->resize(1100, 700);
+        QVERIFY(QTest::qWaitForWindowExposed(w.window));
+        QTRY_COMPARE(w.tabs(), 1);
+        QVERIFY(w.typingReachesVisiblePane());
+        QHash<QString, QString> panes;  // by token
+        auto open = [&](const QString& token, const QJsonObject& where) {
+            QJsonObject got, r{{"action", "pane_split"}, {"direction", "right"}, {"cwd", "/tmp"}, {"focus", false},
+                               {"command", QJsonArray{"/bin/cat"}}};
+            if (!token.isEmpty()) r["spawn_token"] = token;
+            for (auto it = where.begin(); it != where.end(); ++it) r[it.key()] = it.value();
+            auto* c = new IpcConnection([&](const QJsonObject& reply) { got = reply; }, &w.automation);
+            w.automation.handle(c, QJsonDocument(r).toJson(QJsonDocument::Compact));
+            const bool answered = QTest::qWaitFor([&] { return !got.isEmpty(); }, 5000);
+            panes[token] = got["result"]["pane"]["pane_id"].toString();
+            return answered && !panes[token].isEmpty();
+        };
+        QVERIFY(open("split-token", {{"pane_id", w.pane(0)}}));
+        QVERIFY(open({}, {{"pane_id", w.pane(0)}}));
+        QVERIFY(open("tab-token", {{"new_tab_title", "Queue"}}));
+        QCOMPARE(w.tabs(), 2);
+        for (auto it = panes.cbegin(); it != panes.cend(); ++it) {
+            QJsonObject meta;
+            QTRY_VERIFY_WITH_TIMEOUT(([&] {
+                QJsonArray sessions;
+                DaemonPty::listSessions(sessions, daemon.sock);
+                for (const QJsonValue& v : std::as_const(sessions))
+                    if (v["meta"]["paneId"].toString() == it.value()) meta = v["meta"].toObject();
+                return !meta.isEmpty();
+            }()), 10000);
+            QCOMPARE(meta["spawnToken"].toString(), it.key());
+            QCOMPARE(meta.contains("spawnToken"), !it.key().isEmpty());
+        }
+    }
+
     // Two windows on one cortlandd: "led by" and the menu go to a pane only the
     // other window has, by opening its session here.
     void leadHeaderGoesToPanesOfAnotherWindow() {

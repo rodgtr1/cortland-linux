@@ -149,6 +149,9 @@ class TerminalView : public QQuickItem {
     // A queue worker's pane: its workspace is trusted in the sandbox's copy of
     // ~/.claude.json (panelaunch::Request::sandboxTrustWorkspace).
     Q_PROPERTY(bool sandboxTrustWorkspace MEMBER m_sandboxTrustWorkspace)
+    // cortlandd's name for the request this pane was opened for (pane_split's
+    // spawn_token), kept in its session's metadata.
+    Q_PROPERTY(QString spawnToken MEMBER m_spawnToken)
     Q_PROPERTY(QVariantList sandboxProfiles MEMBER m_sandboxProfiles)
 
 public:
@@ -577,6 +580,7 @@ private:
     QStringList m_sandboxExtraRo;
     QStringList m_sandboxEnv;
     bool m_sandboxTrustWorkspace = false;
+    QString m_spawnToken;
     QVariantList m_sandboxProfiles;
     QStringList m_sandboxArgs;
     QStringList m_rebuiltSandboxArgs;  // checkSandboxArgs, after reattaching
