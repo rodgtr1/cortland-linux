@@ -94,9 +94,19 @@ Rectangle {
         if (fold.settle) fold.settle()
         foldsCol.forceLayout()
         midCol.forceLayout()
+        land(fold)
+        landing = fold
+        landed.restart()
+    }
+    function land(fold) {
         const top = fold.mapToItem(col, 0, 0).y + col.y - drawer.v.px(16)
         flick.contentY = Math.max(0, Math.min(Math.max(0, flick.contentHeight - flick.height), top))
     }
+    // What was just opened gets its full height a frame or two later: until
+    // then the view may be too short to scroll that far, so it goes on.
+    property Item landing: null
+    function landAgain() { if (landing && !flick.moving) land(landing) }
+    Timer { id: landed; interval: 300; onTriggered: drawer.landing = null }
     readonly property var verification: v.verificationOf(it, d)
     // The verdict's text where it's in view (sent back, it fills the feedback
     // box instead), and the exceptions that doesn't say already.
@@ -553,6 +563,8 @@ Rectangle {
         anchors.leftMargin: 1
         contentWidth: width
         contentHeight: Math.max(height, col.implicitHeight + 2 * col.y)
+        onContentHeightChanged: if (drawer.landing) Qt.callLater(drawer.landAgain)
+        onMovementStarted: drawer.landing = null
         boundsBehavior: Flickable.StopAtBounds
         clip: true
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }

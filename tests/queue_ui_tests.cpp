@@ -1681,7 +1681,11 @@ private slots:
             p.settle();
             QTRY_VERIFY(p.shown(shows));
             const qreal y = p.find(shows)->mapToScene(QPointF(0, 0)).y();
-            QVERIFY2(y >= 0 && y < 900, qPrintable(QString("%1 at %2").arg(shows).arg(y)));
+            // Scrolled to, not only somewhere in view: near the top, or as far as it goes.
+            QQuickItem* flick = p.find(shows);
+            while (flick && !flick->inherits("QQuickFlickable")) flick = flick->parentItem();
+            QVERIFY(flick);
+            QVERIFY2(y >= 0 && y < 900 && (y < 300 || flick->property("atYEnd").toBool()), qPrintable(QString("%1 at %2").arg(shows).arg(y)));
             // A tap on it again hides it.
             tap(QString("queueVerifiedOpen:") + what, p.find("queueDrawer"));
             QTRY_VERIFY(!p.shown(shows));
