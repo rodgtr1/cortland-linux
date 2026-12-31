@@ -25079,12 +25079,14 @@ private slots:
 
             // It needs you while it reads: the line says that, as today.
             agents.setRows({row("needs approval", "asking")});
-            QTRY_COMPARE(text(":state"), QString(" · needs approval"));
+            // Beside the label, or on its own line without the dot where a wider font leaves no room.
+            const auto state = [&] { return text(":state").remove(QRegularExpression("^ · ")); };
+            QTRY_COMPARE(state(), QString("needs approval"));
             QVERIFY(text(":starting").isEmpty());
             shot("7-needs-you");
             agents.setRows({row("idle", "quiet")});
             show(fresh);
-            QTRY_COMPARE(text(":state"), QString(" · idle"));
+            QTRY_COMPARE(state(), QString("idle"));
             QCOMPARE(text(":label"), QString("Lead"));
             QVERIFY(text(":starting").isEmpty() && !button());
             shot("8-leads");

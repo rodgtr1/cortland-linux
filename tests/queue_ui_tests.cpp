@@ -3615,7 +3615,7 @@ private slots:
         e.daemon.items[e.web] << ManyRepos::item("qlim1", "Another repository's", "running", {{"task", "t9"}});
         e.daemon.addPr(e.docs, "qrel1", "Release notes", 37, {});
         e.daemon.addAccepted(e.docs, "sgls1", "Glossary", {});
-        e.openPage(1100, 1300);
+        e.openPage(1100, 1900);
         QTRY_VERIFY(e.section(e.docs) && e.section(e.api));
         e.tap("queueFoldAll");
         QTRY_VERIFY(e.find("queueRow:qlim1", e.section(e.api)));
@@ -3679,7 +3679,7 @@ private slots:
         using M = ManyRepos;
         Everywhere e;
         e.threeRepos();
-        e.openPage(1100, 1300);
+        e.openPage(1100, 1900);
         QTRY_VERIFY(e.section(e.docs));
         e.tap("queueFoldAll");
         QTRY_VERIFY(e.find("queueRow:qrea1"));
@@ -3721,7 +3721,7 @@ private slots:
     void foldingKeepsADraft() {
         Everywhere e;
         e.threeRepos();
-        e.openPage(1100, 1300);
+        e.openPage(1100, 1900);
         QTRY_VERIFY(e.section(e.docs) && e.section(e.api));
         e.settle();
         e.openItem(e.api, "qexp1");
