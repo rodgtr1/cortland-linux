@@ -34,9 +34,6 @@ namespace paletteskills {
 namespace {
 
 const QString kTag = QStringLiteral("cortland-palette");
-// The keys under the app's former name: they live in files people wrote, so
-// the rename can't reach them.
-const QString kLegacyTag = QStringLiteral("sidekick-palette");
 
 QString defaultTitle(const QString& name) {
     QStringList words = name.split('-', Qt::SkipEmptyParts);
@@ -75,17 +72,12 @@ std::optional<Skill> parse(const QString& contents, const QString& fallbackName)
         if (colon < 0) continue;
         fields.insert(line.left(colon).trimmed(), line.mid(colon + 1).trimmed());
     }
-    const auto value = [&](const QString& key) {
-        if (fields.contains(key)) return fields.value(key);
-        QString legacy = key;
-        return fields.value(legacy.replace(kTag, kLegacyTag));
-    };
-    if (value(kTag) != "true") return std::nullopt;
+    if (fields.value(kTag) != "true") return std::nullopt;
     const QString named = fields.value("name");
     const QString name = named.isEmpty() ? fallbackName : named;
     if (!isValidName(name)) return std::nullopt;
-    const QString label = value(kTag + "-label");
-    return Skill{name, label.isEmpty() ? defaultTitle(name) : label, value(kTag + "-submit") == "true"};
+    const QString label = fields.value(kTag + "-label");
+    return Skill{name, label.isEmpty() ? defaultTitle(name) : label, fields.value(kTag + "-submit") == "true"};
 }
 
 QVector<Skill> scan(const QStringList& roots) {

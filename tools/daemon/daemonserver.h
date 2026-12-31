@@ -284,7 +284,7 @@ public:
     // its sessions over SCM_RIGHTS, waits for it to release the socket, then
     // binds m_socketPath and serves the adopted sessions. If no daemon is
     // listening at m_socketPath, falls through to listen(). Returns false if
-    // takeover fails (e.g. legacy v1 daemon or protocol error).
+    // takeover fails (e.g. a protocol error).
     bool takeoverAndListen();
     bool takeoverNoOp() const { return m_takeoverNoOp; }
     void close();

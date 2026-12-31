@@ -612,9 +612,9 @@ struct MainWindowRig {
         ctx->setContextProperty("desktop", &desktop);
         ctx->setContextProperty("proofCard", &card);
         ctx->setContextProperty("paletteHelper", &palette);
-        // legacyDaemon: no looking for a cortlandd's sessions.
+        // versionMismatch: no looking for a cortlandd's sessions.
         ctx->setContextProperty("launch", QVariantMap{{"scripted", true}, {"command", ""}, {"directory", "/tmp"},
-                                                      {"daemonCheck", QVariantMap{{"legacyDaemon", true}}}});
+                                                      {"daemonCheck", QVariantMap{{"versionMismatch", true}}}});
         // What the empty stand-ins lack, said a hundred times over.
         engine.setOutputWarningsToStandardError(false);
         QLoggingCategory::setFilterRules("qt.qml.connections=false");
@@ -11219,7 +11219,6 @@ private slots:
         QDir().mkpath(helpers);
         for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
             write(helpers + "/" + h, "#!/bin/sh\n");
-        write(home + "/.claude/skills/sidekick-panes/SKILL.md", "old");
         const QString elsewhere = dir.path() + "/mine";
         QDir().mkpath(elsewhere);
         QDir().mkpath(home + "/.codex/skills");
@@ -11232,7 +11231,6 @@ private slots:
         QVERIFY(skill.open(QIODevice::ReadOnly));
         QVERIFY(skill.readAll().contains("name: cortland-panes"));
         QVERIFY(QFileInfo::exists(home + "/.claude/skills/cortland-panes/agents/openai.yaml"));
-        QVERIFY(!QFileInfo::exists(home + "/.claude/skills/sidekick-panes"));
         // The queue's skill goes beside it.
         QFile queueSkill(home + "/.claude/skills/cortland-queue/SKILL.md");
         QVERIFY(queueSkill.open(QIODevice::ReadOnly));

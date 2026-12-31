@@ -190,7 +190,7 @@ Rectangle {
             id: searchPanel
             onOpenFile: (path, line, term) => sidebar.openFile(path, line, term)
         }
-        // The queue (experimental, [queue] enabled), narrow.
+        // The queue ([queue] enabled), narrow.
         QueuePanel {
             id: queuePanel
             directory: !remoteHelper.isRemote ? sidebar.directory : ""

@@ -31,7 +31,7 @@ ApplicationWindow {
     property bool closingConfirmed: false
     property string reopenNotice: ""
     property bool reopenNoticePersistent: false
-    property bool legacyDaemonDetected: false
+    property bool daemonIncompatible: false
     property int reopenedSessionCount: 0
     property bool sidebarVisible: false
     property string sidebarPanel: "agents"
@@ -696,7 +696,7 @@ ApplicationWindow {
         const claimed = (!skipRestore && config.restoreSession) ? restoreSession() : []
         if (explicitFresh)
             openTab(null, launch.directory.length > 0 ? launch.directory : expandHome(config.defaultCwd), launch.command)
-        if (!win.legacyDaemonDetected)
+        if (!win.daemonIncompatible)
             reopenOrphanSessions(claimed)
         // Sessions came back (saved tabs or cortlandd's): not a fresh start.
         const restored = tabs.count > (explicitFresh ? 1 : 0)
@@ -738,8 +738,8 @@ ApplicationWindow {
         // first-run setup then waits for a launch it can show on.
         if (launch.firstRun && !launch.scripted) config.setBool("onboarding", "done", false)
         const daemonCheck = launch.daemonCheck || {}
-        if (daemonCheck.legacyDaemon) {
-            win.legacyDaemonDetected = true
+        if (daemonCheck.versionMismatch) {
+            win.daemonIncompatible = true
             win.reopenNoticePersistent = true
             win.reopenNotice = daemonCheck.notice || ""
         } else if (daemonCheck.buildMismatch && daemonCheck.notice) {
@@ -1399,7 +1399,7 @@ ApplicationWindow {
             { title: qsTr("End All Sessions"), shortcut: "", icon: icon.close,
               run: () => win.askEndAllSessions() }
         ]
-        // The queue (experimental), for the focused pane's repository.
+        // The queue, for the focused pane's repository.
         if (config.queueEnabled && !remoteHelper.isRemote) {
             list.push({ title: qsTr("Queue: Add item"), shortcut: "", icon: icon.plus, run: () => sidebar.addQueueItem() })
             list.push({ title: qsTr("Queue: Show Panel"), shortcut: "Ctrl+Shift+Q", icon: icon.queue, run: () => win.showPanel("queue") })
@@ -1900,7 +1900,7 @@ ApplicationWindow {
                 takeoverDialog.open()
                 return
             }
-            if (!win.legacyDaemonDetected)
+            if (!win.daemonIncompatible)
                 reopenOrphanSessions([])
             if (tabs.count === 0)
                 openTab(null, "", launch.command)
@@ -1913,7 +1913,7 @@ ApplicationWindow {
             if (!ok) return
             takeoverDialog.close()
             if (wasDisplaced) {
-                if (!win.legacyDaemonDetected)
+                if (!win.daemonIncompatible)
                     reopenOrphanSessions(win.allClaimedSessionIds())
             } else {
                 openInitialSessions()

@@ -2948,7 +2948,6 @@ private slots:
         QVERIFY(probe.running);
         QCOMPARE(probe.protocolVersion, uint32_t(2));
         QCOMPARE(probe.buildId, cortlandd::buildId());
-        QVERIFY(!probe.legacyV1);
         QVERIFY(!probe.buildMismatch);
 
         DaemonPty::setSocketPathOverride(sock);
@@ -3278,7 +3277,7 @@ private slots:
         QVERIFY(DaemonPty::killAllSessions(sock));
     }
 
-    void legacyV1DaemonNoticeAndNoKill() {
+    void oldProtocolDaemonIsAMismatchAndNotKilled() {
         QTemporaryDir dir(QStringLiteral("/tmp/cd-v1-XXXXXX"));
         QVERIFY(dir.isValid());
         const QString sock = dir.filePath(QStringLiteral("d.sock"));
@@ -3302,28 +3301,16 @@ private slots:
         QVERIFY(processAlive(p1));
         QVERIFY(processAlive(p2));
 
-        // v2 probe detects legacy v1 and counts its 2 sessions without killing them.
         const DaemonProbeResult probe = DaemonPty::probeDaemon(sock);
         QVERIFY(probe.running);
         QCOMPARE(probe.protocolVersion, uint32_t(1));
-        QVERIFY(probe.legacyV1);
-        QCOMPARE(probe.legacySessionCount, 2);
+        QVERIFY(!probe.error.isEmpty());
 
-        SessionStore store(dir.filePath(QStringLiteral("session.json")));
-        const QVariantMap startup = store.checkDaemonOnStartup(sock);
-        QCOMPARE(startup.value(QStringLiteral("legacyDaemon")).toBool(), true);
-        QCOMPARE(startup.value(QStringLiteral("legacySessionCount")).toInt(), 2);
-        const QString notice = startup.value(QStringLiteral("notice")).toString();
-        QVERIFY2(notice.contains(QStringLiteral("2 sessions")), qPrintable(notice));
-        QVERIFY2(notice.contains(QStringLiteral("pkill -x cortlandd")), qPrintable(notice));
-
-        // v2 DaemonPty reports legacyDaemon() (not versionMismatch) so TerminalView falls back to Pty.
         DaemonPty v2Client;
         QVERIFY(!v2Client.start(QStringLiteral("/bin/sh"), {}, dir.path(), {}, 80, 24, 0, 0));
-        QVERIFY(v2Client.legacyDaemon());
-        QVERIFY(!v2Client.versionMismatch());
+        QVERIFY(v2Client.versionMismatch());
 
-        // Legacy sessions must still be alive and untouched!
+        // Its sessions are still alive and untouched.
         QVERIFY(processAlive(p1));
         QVERIFY(processAlive(p2));
         QCOMPARE(fakeV1.sessionCount(), 2);
@@ -16843,20 +16830,6 @@ private slots:
         const int was = r.gh->asked(7);
         QTRY_VERIFY_WITH_TIMEOUT(r.gh->asked(7) >= was + 3, 5000);
         QCOMPARE(r.gh->calls("api").size(), 1);
-    }
-
-    // A window from before Fix with an agent is told what replaced its
-    // buttons, and they add nothing.
-    void queueOldFixButtonsNameTheNewOne() {
-        FixRig r;
-        QVERIFY(r.setUp());
-        QVERIFY(r.openPr());
-        for (const auto& [action, was] : {std::pair("queue_fix_conflicts", "Fix conflicts"), std::pair("queue_repair_pr", "Repair PR")}) {
-            QVERIFY(!queue::agentMay(action));
-            QCOMPARE(r.ask(action, "ssixt")["error"].toString(),
-                     QString("Nothing was added: Fix with an agent replaced %1. Restart Cortland to get the new button").arg(was));
-        }
-        QCOMPARE(queue::loadItems(r.m.qdir).size(), 1);
     }
 
     // The items those buttons made before they went, in review: they hold the
@@ -31218,7 +31191,6 @@ while True:
 
             SessionStore store(dir.filePath(QStringLiteral("session.json")));
             const QVariantMap check = store.checkDaemonOnStartup();
-            QCOMPARE(check.value(QStringLiteral("legacyDaemon")).toBool(), true);
             QCOMPARE(check.value(QStringLiteral("versionMismatch")).toBool(), true);
             QVERIFY(check.value(QStringLiteral("notice")).toString().contains(QStringLiteral("Protocol mismatch")));
 
@@ -31253,7 +31225,7 @@ while True:
 
             SessionStore store(dir.filePath(QStringLiteral("session.json")));
             const QVariantMap check = store.checkDaemonOnStartup();
-            QCOMPARE(check.value(QStringLiteral("legacyDaemon")).toBool(), false);
+            QCOMPARE(check.value(QStringLiteral("versionMismatch")).toBool(), false);
             QCOMPARE(check.value(QStringLiteral("upgraded")).toBool(), false);
             QCOMPARE(check.value(QStringLiteral("buildMismatch")).toBool(), true);
 

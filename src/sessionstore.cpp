@@ -88,22 +88,6 @@ QString SessionStore::reopenedNoticeText(int count) {
     return tr("%1 sessions were reopened").arg(count);
 }
 
-QString SessionStore::legacyDaemonNoticeText(int sessionCount) {
-    if (sessionCount == 1) {
-        return tr("An older cortlandd from a previous install is still running 1 session. "
-                  "It keeps running but can't be shown; quit Cortland and run 'pkill -x cortlandd' "
-                  "to switch (that ends it).");
-    }
-    if (sessionCount > 1) {
-        return tr("An older cortlandd from a previous install is still running %1 sessions. "
-                  "They keep running but can't be shown; quit Cortland and run 'pkill -x cortlandd' "
-                  "to switch (that ends them).")
-            .arg(sessionCount);
-    }
-    return tr("An older cortlandd from a previous install is still running. "
-              "Quit Cortland and run 'pkill -x cortlandd' to switch.");
-}
-
 QString SessionStore::quitPromptText(const QVariantMap& running) {
     const auto list = [&](const char* key) { return running.value(QLatin1String(key)).toStringList().join(QStringLiteral(", ")); };
     const int needsYou = running.value(QStringLiteral("needsYou")).toInt();
@@ -144,24 +128,19 @@ QVariantMap SessionStore::checkDaemonOnStartup(const QString& socketPathOverride
     const bool remote = DaemonPty::isRemoteMode();
     if (!probe.running) {
         return {
-            {QStringLiteral("legacyDaemon"), false},
             {QStringLiteral("upgraded"), false},
             {QStringLiteral("error"), probe.error},
             {QStringLiteral("notice"), QString()},
         };
     }
-    if (probe.legacyV1 || (remote && !probe.error.isEmpty())) {
-        const QString notice =
-            remote ? tr("Protocol mismatch with remote cortlandd (local v%1, remote v%2%3). "
-                        "Upgrade cortlandd on the remote host.")
-                         .arg(cortlandd::kProtocolVersion)
-                         .arg(probe.protocolVersion)
-                         .arg(probe.error.isEmpty() ? QString() : QStringLiteral(": ") + probe.error)
-                   : legacyDaemonNoticeText(probe.legacySessionCount);
+    if (remote && !probe.error.isEmpty()) {
+        const QString notice = tr("Protocol mismatch with remote cortlandd (local v%1, remote v%2: %3). "
+                                  "Upgrade cortlandd on the remote host.")
+                                   .arg(cortlandd::kProtocolVersion)
+                                   .arg(probe.protocolVersion)
+                                   .arg(probe.error);
         return {
-            {QStringLiteral("legacyDaemon"), true},
             {QStringLiteral("versionMismatch"), true},
-            {QStringLiteral("legacySessionCount"), probe.legacySessionCount},
             {QStringLiteral("upgraded"), false},
             {QStringLiteral("error"), probe.error},
             {QStringLiteral("notice"), notice},
@@ -170,7 +149,6 @@ QVariantMap SessionStore::checkDaemonOnStartup(const QString& socketPathOverride
     if (probe.buildMismatch) {
         if (remote) {
             return {
-                {QStringLiteral("legacyDaemon"), false},
                 {QStringLiteral("upgraded"), false},
                 {QStringLiteral("buildMismatch"), true},
                 {QStringLiteral("remoteBuildId"), probe.buildId},
@@ -183,7 +161,6 @@ QVariantMap SessionStore::checkDaemonOnStartup(const QString& socketPathOverride
             QString err;
             const bool ok = DaemonPty::takeoverDaemon(socketPathOverride, &err);
             return {
-                {QStringLiteral("legacyDaemon"), false},
                 {QStringLiteral("upgraded"), ok},
                 {QStringLiteral("error"), err},
                 {QStringLiteral("notice"), QString()},
@@ -191,7 +168,6 @@ QVariantMap SessionStore::checkDaemonOnStartup(const QString& socketPathOverride
         }
     }
     return {
-        {QStringLiteral("legacyDaemon"), false},
         {QStringLiteral("upgraded"), false},
         {QStringLiteral("notice"), QString()},
     };

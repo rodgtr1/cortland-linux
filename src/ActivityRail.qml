@@ -49,7 +49,7 @@ Rectangle {
         }
     ]
 
-    // The queue's icon (experimental): a checklist, the first item done.
+    // The queue's icon: a checklist, the first item done.
     readonly property var queuePanel: ({
         id: "queue", tip: qsTr("Queue (Ctrl+Shift+Q)"), box: 24,
         d: "M3.5 6l1.5 1.5 3-3M11 6h9.5"

@@ -484,7 +484,7 @@ int main(int argc, char* argv[]) {
     // Try attaching to cortlandd's window control channel (Milestone 2): when
     // cortlandd owns the control socket, the GUI acts as a client of daemon
     // state and does not bind IpcServer in-process. If cortlandd is unavailable,
-    // legacy v1, or Step-1 v2 (rejects WindowAttach), fall back cleanly to
+    // an incompatible protocol, or Step-1 v2 (rejects WindowAttach), fall back cleanly to
     // binding IpcServer in-process (local mode only — never in remote mode).
     DaemonControlClient daemonControl;
     daemonControl.setWindowLabel(DaemonControlClient::defaultWindowLabel(isRemote));
@@ -578,7 +578,7 @@ int main(int argc, char* argv[]) {
     // Step 4b: side-by-side attach without a prompt (the Attach alongside /
     // Take over prompt is Step 4c). --takeover wins when both are given.
     daemonControl.setMultiAttach(parser.isSet(alongsideOpt) && !cliTakeover);
-    if (!remotePendingConsent && !daemonCheck.value(QStringLiteral("legacyDaemon")).toBool()) {
+    if (!remotePendingConsent && !daemonCheck.value(QStringLiteral("versionMismatch")).toBool()) {
         if (!isRemote) DaemonPty::ensureDaemonRunning(daemonSock);
         daemonOwnsControl = daemonControl.attach(isRemote ? QString() : daemonSock,
                                                  isRemote ? QString() : resolvedControlSock,

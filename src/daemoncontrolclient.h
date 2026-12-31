@@ -51,7 +51,7 @@ public:
     // WindowAttach with a bounded timeout (`timeoutMs`). Returns true only
     // when cortlandd replies WindowAttachAck with ok == true and
     // ownsControlSocket == true. Returns false cleanly (closing the socket)
-    // on error, legacy v1 daemon, Step-1 v2 daemon (Error "unknown frame type"),
+    // on error, incompatible protocol, Step-1 v2 daemon (Error "unknown frame type"),
     // or timeout so the caller can fall back to an in-process IpcServer.
     bool attach(const QString& daemonSocketPath, const QString& controlSocketPath, bool sessionAutoApprove = false,
                 int timeoutMs = 2000, bool takeover = false);

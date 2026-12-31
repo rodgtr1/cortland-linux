@@ -110,11 +110,9 @@ public:
     QStringList shellArgs() const;
     QString defaultCwd() const { return str("shell", "default_cwd", "~"); }
     bool shellIntegration() const { return flag("shell", "integration", true); }
-    // ask | auto | review | bypass; the legacy "claude-auto" means review and
-    // anything unrecognized means ask.
+    // ask | auto | review | bypass; anything unrecognized means ask.
     QString approvalMode() const {
         const QString m = str("approval", "mode", "ask");
-        if (m == "claude-auto") return "review";
         return QStringList{"ask", "auto", "review", "bypass"}.contains(m) ? m : "ask";
     }
     // [sandbox] (Linux only): panes run inside bwrap (sandbox.h).
@@ -126,9 +124,9 @@ public:
     bool alarmEnabled() const { return flag("alarm", "enabled", true); }
     // [tasks] headless_workers: task workers start with no pane (Agents inbox).
     bool headlessWorkers() const { return flag("tasks", "headless_workers", false); }
-    // [queue] (experimental, docs/queue.md): a per-repository backlog of specs
-    // that Cortland runs as tasks. enabled: off by default; nothing of the
-    // queue is reachable without it. max_running: workers at once per repo.
+    // [queue] (docs/queue.md): a per-repository backlog of specs that Cortland
+    // runs as tasks. enabled: on by default; false leaves nothing of the queue
+    // reachable. max_running: workers at once per repo.
     bool queueEnabled() const { return flag("queue", "enabled", true); }
     int queueMaxRunning() const { return qBound(1, int(num("queue", "max_running", 2)), 16); }
     // [queue] heavy_checks: the checks (cortland-ctl verify, and the queue's

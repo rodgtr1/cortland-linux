@@ -74,11 +74,9 @@ Immediately after connecting, the client sends `Hello` and waits for `HelloAck`:
   overridable at runtime via `CORTLAND_DAEMON_BUILD_ID` for tests).
 - A v2 daemon accepts clients whose protocol version is within
   `[kMinProtocolVersion, kProtocolVersion]`.
-- **Legacy v1 daemon:** When a v2 GUI encounters a running v1 daemon (which has
-  no handoff support), it never kills or takes over the v1 daemon. It queries
-  the v1 session count read-only, falls back to in-process `Pty` for new panes,
-  and shows one persistent banner telling the user how many sessions the older
-  daemon is still running and how to switch (`pkill -x cortlandd`).
+- **Unsupported daemon:** a daemon that rejects the client's `Hello` is a
+  version mismatch. The GUI never kills or takes it over; new panes show the
+  error instead of starting.
 
 ### Session & I/O Frames
 
@@ -216,9 +214,8 @@ capacity, earlier scrollback and terminal mode transitions are not replayed.
   already exited.
 - **Reopening unattached sessions on launch (never auto-kill):** On every
   launch, regardless of `restore_session`, Cortland first probes `cortlandd`
-  (upgrading a stale v2+ daemon via `--takeover`, or surfacing the legacy v1
-  banner without touching a v1 daemon), lets `restore_session` (if enabled)
-  reattach its saved layout, and then queries `cortlandd` for any remaining
+  (upgrading a stale daemon via `--takeover`), lets `restore_session` (if
+  enabled) reattach its saved layout, and then queries `cortlandd` for any remaining
   unattached sessions. Every unattached session—live or exited, busy or bare
   shell—is reopened in its own tab (preserving pane id, cwd, title/name,
   command/argv, and sandbox state via `meta`) so startup never auto-kills a
@@ -611,10 +608,10 @@ program ── 127.0.0.1:19128 ── cortland-sandbox-net ── Unix socket �
      if shutting down via signal, closing control-socket followers, and
      unlinking `cortland.sock` / `cortland-sandbox/cortland.sock`).
 
-## Fallback When `cortlandd` Is Unavailable or Legacy
+## Fallback When `cortlandd` Is Unavailable
 
-- If `cortlandd` cannot be started, is a legacy v1 daemon, or is an older v2
-  daemon (Step 1 `cortlandd`, which replies `FrameType::Error("unknown frame
+- If `cortlandd` cannot be started, speaks an unsupported protocol, or is an
+  older v2 daemon (Step 1 `cortlandd`, which replies `FrameType::Error("unknown frame
   type")` and leaves the connection open), or does not respond to
   `WindowAttach` within a bounded timeout (2 s), or reports
   `ownsControlSocket: false`, the GUI closes the control connection and falls
@@ -1138,7 +1135,7 @@ filesystem/git RPCs is deferred to a follow-up (Step 3b).
 from `buildId`:
 
 - **Incompatible protocol version** (remote rejects `Hello` with `ok == 0`, or
-  remote reports protocol `< 2` / legacy v1): refuse to attach, never touch or
+  remote reports an unsupported protocol): refuse to attach, never touch or
   kill the remote daemon, and show a clear error banner naming both protocol
   versions and telling the user to upgrade `cortlandd` on `<host>`.
 - **Same protocol version (`2`), different `buildId`:** **allowed** without

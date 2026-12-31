@@ -157,11 +157,6 @@ QString Config::defaultText() {
 # macOS, so the same file works on both; keys that only apply to one
 # platform are ignored on the other.
 
-[theme]
-# name: "omarchy" follows the current Omarchy theme live (colors.toml).
-#   Without Omarchy, Cortland uses Tokyo Night.
-name = "omarchy"
-
 [font]
 # family: any monospace font; "" uses the system monospace font (Omarchy
 #   points it at the font picked with omarchy-font-set).

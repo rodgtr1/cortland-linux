@@ -166,7 +166,7 @@ void daemonChecks(QList<Check>& out, const Options& o, const QString& appDir) {
     const QString control = o.controlSocket.isEmpty() ? cortlandd::defaultControlSocketPath() : o.controlSocket;
     const QString daemon = o.daemonSocket.isEmpty() ? cortlandd::resolveSocketPath(control) : o.daemonSocket;
 
-    const DaemonProbeResult probe = DaemonPty::probeDaemon(daemon, /*quiet=*/true);
+    const DaemonProbeResult probe = DaemonPty::probeDaemon(daemon);
     const QString version = QStringLiteral("protocol v%1").arg(probe.protocolVersion);
     const QString restart = QStringLiteral("Quit Cortland, then run `pkill -x cortlandd` (this ends any sessions it "
                                            "is running) and open Cortland again.");
@@ -178,10 +178,6 @@ void daemonChecks(QList<Check>& out, const Options& o, const QString& appDir) {
             out << make(QStringLiteral("daemon.running"), QStringLiteral("cortlandd"), Status::Fail,
                         QStringLiteral("its socket exists but can't be reached"),
                         restart);
-    } else if (probe.legacyV1) {
-        out << make(QStringLiteral("daemon.running"), QStringLiteral("cortlandd"), Status::Warn,
-                    QStringLiteral("running an older protocol (v1)"),
-                    QStringLiteral("Open Cortland: it offers to upgrade cortlandd and keep or end its sessions."));
     } else if (probe.protocolVersion < cortlandd::kMinProtocolVersion || !probe.error.isEmpty()) {
         out << make(QStringLiteral("daemon.running"), QStringLiteral("cortlandd"), Status::Fail,
                     QStringLiteral("running but didn't complete the handshake"),

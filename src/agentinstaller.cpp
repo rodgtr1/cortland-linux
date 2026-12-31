@@ -441,12 +441,6 @@ void AgentInstaller::installSkill(const QString& agent, bool refreshOnly) {
     // workers learn when to ask and when to add a fix item.
     const QString queueDir = root + "/cortland-queue";
     if (!QFileInfo(queueDir).isSymLink()) copySkillFiles("cortland-queue", queueDir);
-    // The skill's name before the Cortland rename; two skills describing the
-    // same panes, one naming binaries that no longer exist, is worse than one.
-    // A linked cortland-panes may point at it.
-    if (linked) return;
-    const QString legacy = root + "/sidekick-panes";
-    if (QFileInfo(legacy).isDir() && !QFileInfo(legacy).isSymLink()) QDir(legacy).removeRecursively();
 }
 
 // A familiar filename alone doesn't establish ownership. Allow partial
