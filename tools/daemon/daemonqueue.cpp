@@ -102,7 +102,7 @@ static QString durationText(int ms) {
 
 // False, with why in `refusal`: where a sandboxed agent has worked, git
 // couldn't be kept from running what it supplied (gitguard.h).
-static bool startGit(QProcess& p, const QString& dir, const QStringList& args, QString* refusal) {
+static bool startGit(QProcess& p, const QString& dir, const QStringList& args, Fetch fetch, QString* refusal) {
     offTheEventLoop("git", args);
     {
         const QMutexLocker lock(&gitRunsMutex);
@@ -117,6 +117,8 @@ static bool startGit(QProcess& p, const QString& dir, const QStringList& args, Q
     // A status never takes the index's lock to refresh it: the worker may be
     // at work in that worktree, and its own commit would fail on the lock.
     env.insert(QStringLiteral("GIT_OPTIONAL_LOCKS"), QStringLiteral("0"));
+    if (fetch == Fetch::Never) env.insert(QStringLiteral("GIT_NO_LAZY_FETCH"), QStringLiteral("1"));
+    gitguard::readRealCommits(env);
     p.setProcessEnvironment(env);
     // core.fsmonitor names a program git runs: never one a worktree's config
     // (written from inside a sandboxed pane, say) chose.
@@ -128,9 +130,9 @@ static QString timedOut(const QStringList& args, int timeoutMs) {
     return QStringLiteral("git %1 timed out after %2").arg(args.value(0), durationText(timeoutMs));
 }
 
-Git git(const QString& dir, const QStringList& args, int timeoutMs) {
+Git git(const QString& dir, const QStringList& args, int timeoutMs, Fetch fetch) {
     QProcess p;
-    if (QString why; !startGit(p, dir, args, &why)) return {false, {}, why};
+    if (QString why; !startGit(p, dir, args, fetch, &why)) return {false, {}, why};
     if (!p.waitForFinished(timeoutMs)) {
         p.kill();
         p.waitForFinished(1000);
@@ -141,10 +143,10 @@ Git git(const QString& dir, const QStringList& args, int timeoutMs) {
             QString::fromUtf8(p.readAllStandardError()), normal ? p.exitCode() : -1};
 }
 
-GitHead gitHead(const QString& dir, const QStringList& args, qsizetype maxBytes, bool* cut, int timeoutMs) {
+GitHead gitHead(const QString& dir, const QStringList& args, qsizetype maxBytes, bool* cut, int timeoutMs, Fetch fetch) {
     QProcess p;
     GitHead g;
-    if (!startGit(p, dir, args, &g.err)) return g;
+    if (!startGit(p, dir, args, fetch, &g.err)) return g;
     QElapsedTimer t;
     t.start();
     bool ended = !p.waitForStarted(timeoutMs);

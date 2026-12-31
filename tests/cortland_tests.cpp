@@ -36,6 +36,7 @@
 #include <QRandomGenerator>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <atomic>
@@ -68,6 +69,8 @@
 #include "sessionrecall.h"
 #include "sessionrecallmodel.h"
 #include "terminalview.h"
+#include "pathutil.h"
+#include "windowstate.h"
 #include "serverbanner.h"
 #include "remotetransport.h"
 #include "sandbox.h"
@@ -500,6 +503,7 @@ struct MainWindowRig {
     std::unique_ptr<Config> config;
     SessionStore session{dir.path() + "/session.json"};
     PaneLayout layout;
+    std::unique_ptr<WindowState> windowState;
     Automation automation;
     IpcServer server{dir.path() + "/cortland.sock"};
     FakeDaemonControl daemon;
@@ -516,7 +520,10 @@ struct MainWindowRig {
 
     // realEditor: src/EditorPane.qml in editor panes, not a stand-in.
     // recall: src/SessionsPanel.qml with this model, not a stand-in.
-    explicit MainWindowRig(bool realEditor = false, SessionRecallModel* recall = nullptr) {
+    // windowFile: window.json, to share with another window.
+    explicit MainWindowRig(bool realEditor = false, SessionRecallModel* recall = nullptr,
+                           const QString& windowFile = {}) {
+        windowState = std::make_unique<WindowState>(windowFile.isEmpty() ? dir.filePath("window.json") : windowFile);
         static const bool registered = [] {
             qmlRegisterType<TerminalView>("Cortland", 1, 0, "TerminalView");
             qmlRegisterType<ChangesModel>("Cortland", 1, 0, "ChangesModel");
@@ -610,6 +617,7 @@ struct MainWindowRig {
         ctx->setContextProperty("config", config.get());
         ctx->setContextProperty("paneLayout", &layout);
         ctx->setContextProperty("session", &session);
+        ctx->setContextProperty("windowState", windowState.get());
         ctx->setContextProperty("automation", &automation);
         ctx->setContextProperty("daemonControl", &daemon);
         ctx->setContextProperty("desktop", &desktop);
@@ -677,6 +685,50 @@ struct MainWindowRig {
         return view->isVisible() && QTest::qWaitFor([&] { return view->visibleText().contains(word); }, 15000);
     }
 };
+
+// How often a file was renamed into `folder` as `name`, as each whole write
+// of a state file does.
+struct WriteCounter {
+    int fd = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    QByteArray name;
+    WriteCounter(const QString& folder, const char* file) : name(file) {
+        ::inotify_add_watch(fd, QFile::encodeName(folder).constData(), IN_MOVED_TO);
+    }
+    ~WriteCounter() { ::close(fd); }
+    int take() {
+        int n = 0;
+        alignas(inotify_event) char buf[4096];
+        for (ssize_t len; (len = ::read(fd, buf, sizeof buf)) > 0;)
+            for (char* at = buf; at < buf + len;) {
+                const auto* e = reinterpret_cast<const inotify_event*>(at);
+                if (e->len && name == e->name) ++n;
+                at += sizeof(inotify_event) + e->len;
+            }
+        return n;
+    }
+};
+
+// Drags the sidebar's right edge `by` pixels in several moves, calling
+// `held` before the button is let go.
+static void dragSidebar(MainWindowRig& w, int by, const std::function<void()>& held = {}) {
+    QQuickItem* edge = w.find("sidebarResize");
+    QVERIFY(edge);
+    const QPoint from = edge->mapToScene(QPointF(edge->width() / 2, edge->height() / 2)).toPoint();
+    QTest::mousePress(w.window, Qt::LeftButton, {}, from);
+    for (int i = 1; i <= 8; ++i) QTest::mouseMove(w.window, from + QPoint(by * i / 8, 0), 10);
+    if (held) held();
+    QTest::mouseRelease(w.window, Qt::LeftButton, {}, from + QPoint(by, 0), 10);
+}
+
+static bool writeFile(const QString& path, const QByteArray& text) {
+    QFile f(path);
+    return f.open(QIODevice::WriteOnly) && f.write(text) == text.size();
+}
+
+static QByteArray readAll(const QString& path) {
+    QFile f(path);
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+}
 
 // A cortlandd of the test's own, which the panes' sessions run in.
 struct PrivateDaemon {
@@ -2419,8 +2471,18 @@ private slots:
         g.msSinceInput = 300;
         QVERIFY(agentmail::mailHold(g).why.contains("busy"));
         QVERIFY(!agentmail::mailHold(g).human);
+        // Working only on a background command: at its prompt, so mail goes,
+        // and the rest holds it as at any prompt.
+        g.waitsAtPrompt = true;
+        QVERIFY(agentmail::mailHold(g).human);
+        QVERIFY(agentmail::mailHold(g).why.contains("input box"));
         g.draft = false;
+        QVERIFY(agentmail::mailHold(g).why.contains("typing"));
         g.msSinceInput = 5000;
+        QVERIFY(agentmail::mailHold(g).why.isEmpty());
+        g.promptOnScreen = true;
+        QVERIFY(agentmail::mailHold(g).human);
+        g.promptOnScreen = g.waitsAtPrompt = false;
         // Ready from a hook with nothing on screen: an idle notice, at its prompt.
         g.state = "ready";
         QVERIFY(agentmail::mailHold(g).why.isEmpty());
@@ -6624,6 +6686,77 @@ private slots:
         QVERIFY2(!all.contains("\x1b[<"), all.toPercentEncoding().constData());
     }
 
+    // cortlandd's mail_held: the pane's notice comes and goes with it, never
+    // in place of another one. (A picture in CORTLAND_MAIL_SHOT_DIR when it's set.)
+    void mailHeldShowsANoticeInItsPane() {
+        MainWindowRig rig;
+        QVERIFY(rig.window);
+        rig.window->resize(900, 420);
+        QVERIFY(QTest::qWaitForWindowExposed(rig.window));
+        QTRY_COMPARE(rig.tabs(), 1);
+        auto* pane = rig.eval(QString("win.currentGrid.views['%1']").arg(rig.pane(0))).value<TerminalView*>();
+        QVERIFY(pane);
+        QTRY_VERIFY_WITH_TIMEOUT(pane->running(), 15000);
+        const QString id = pane->paneId(), other = "Agent status helper is out of date.";
+        Automation automation;
+        automation.registerPane(pane);
+        auto held = [&](bool on, const QString& of) {
+            automation.applyDaemonStateEvent({{"kind", "mail_held"}, {"paneId", of}, {"held", on}});
+        };
+        auto snapshot = [&](bool on) {
+            QJsonObject session{{"paneId", id}, {"state", "done"}, {"changedAtMs", QDateTime::currentMSecsSinceEpoch()}};
+            if (on) session["mailHeld"] = true;
+            automation.applyDaemonSnapshot({{"sessions", QJsonObject{{"s1", session}}}});
+        };
+
+        held(true, "another-pane");
+        QCOMPARE(pane->notice(), QString());
+        held(true, id);
+        const QString notice = pane->notice();
+        QCOMPARE(notice, QString("Messages from other agents are waiting: send or clear what you've typed "
+                                 "(Enter, Ctrl+C, Ctrl+U, or Esc) to receive them."));
+        if (const QString dir = qEnvironmentVariable("CORTLAND_MAIL_SHOT_DIR"); !dir.isEmpty()) {
+            pane->sendText("\r\r\rhalf a thought");  // below the notice
+            QTest::qWait(700);
+            QVERIFY(rig.window->grabWindow().save(QDir(dir).filePath("mail-held-notice.png")));
+        }
+        held(false, id);
+        QCOMPARE(pane->notice(), QString());
+
+        // Another notice stays, both ways; ours shows once that one is closed.
+        pane->setNotice(other);
+        held(true, id);
+        QCOMPARE(pane->notice(), other);
+        held(false, id);
+        QCOMPARE(pane->notice(), other);
+        held(true, id);
+        pane->dismissNotice();
+        QCOMPARE(pane->notice(), notice);
+        // One that came over ours isn't taken away with it.
+        pane->setNotice(other);
+        held(false, id);
+        QCOMPARE(pane->notice(), other);
+        pane->dismissNotice();
+        QCOMPARE(pane->notice(), QString());
+        // Closed by the person: it stays closed.
+        held(true, id);
+        pane->dismissNotice();
+        held(true, id);
+        QCOMPARE(pane->notice(), QString());
+        held(false, id);
+
+        // From a snapshot: on, off, and for a pane that opens after it.
+        snapshot(true);
+        QCOMPARE(pane->notice(), notice);
+        snapshot(false);
+        QCOMPARE(pane->notice(), QString());
+        Automation later;
+        later.applyDaemonSnapshot({{"sessions", QJsonObject{{"s1", QJsonObject{{"paneId", id}, {"mailHeld", true}}}}}});
+        QCOMPARE(pane->notice(), QString());
+        later.registerPane(pane);
+        QCOMPARE(pane->notice(), notice);
+    }
+
     // Reattaching replays a pane's old output, which offers nothing; what the
     // server prints from then on does.
     void serverBarIgnoresReplayedOutput() {
@@ -7649,6 +7782,202 @@ private slots:
         QCOMPARE(finished[0][2].toDouble(), -1.0);
         QVERIFY(finished[1][2].toDouble() >= 0);
         view.closeSession();
+    }
+
+    // Replacing in the editor's find bar, by hand in Main.qml's window.
+    void replaceInTheEditorsFindBar() {
+        UnsavedRig rig;
+        QVERIFY(rig.ready());
+        QByteArray text;
+        for (int i = 0; i < 200; ++i) text += "line " + QByteArray::number(i) + (i % 20 == 0 ? " Foo" : "") + "\n";
+        text += "foo foo\n";
+        rig.edit(0, "a.md");
+        EditorDocument* d = rig.doc(0, "a.md");
+        const auto load = [&] {
+            rig.put("a.md", text);
+            QVERIFY(d->reload());
+            QTRY_COMPARE(d->text(), QString::fromUtf8(text));
+        };
+        load();
+        auto* pane = rig.eval("grids.itemAt(0).views['a.md']").value<QQuickItem*>();
+        QVERIFY(pane);
+        const auto in = [&](const QString& js) {
+            QQmlExpression e(qmlContext(pane->findChild<QObject*>("editorFindBar")), pane, js);
+            const QVariant v = e.evaluate();
+            if (e.hasError()) qWarning() << js << e.error().toString();
+            return v;
+        };
+        const auto focused = [&](const char* name) {
+            QQuickItem* item = rig.find(name);
+            return item && item->hasActiveFocus();
+        };
+        const auto status = [&] {
+            QQuickItem* label = rig.find("findCount");
+            return label ? label->property("text").toString() : QString();
+        };
+        const auto clear = [&] {
+            QTest::keyClick(rig.window, Qt::Key_A, Qt::ControlModifier);
+            rig.key(Qt::Key_Backspace);
+        };
+        const auto press = [&](const char* name) {
+            QTest::qWait(50);
+            QQuickItem* b = rig.find(name);
+            QVERIFY2(b, name);
+            rig.click(b);
+        };
+        // Every control inside the bar, and the bar inside the pane.
+        const auto fits = [&] {
+            QTest::qWait(50);
+            QQuickItem* bar = rig.find("editorFindBar");
+            const QRectF all = bar->mapRectToItem(pane, QRectF(0, 0, bar->width(), bar->height()));
+            if (!QRectF(0, 0, pane->width(), pane->height()).contains(all)) return false;
+            QList<QRectF> seen;
+            for (const char* name : {"findField", "replaceToggle", "findClose", "replaceField", "replaceButton", "replaceAllButton"}) {
+                QQuickItem* item = rig.find(name);
+                if (!item) return false;
+                const QRectF r = item->mapRectToItem(bar, QRectF(0, 0, item->width(), item->height()));
+                if (r.width() < 20 || !QRectF(0, 0, bar->width(), bar->height()).contains(r)) return false;
+                for (const QRectF& s : seen)
+                    if (s.intersects(r)) return false;
+                seen << r;
+            }
+            return true;
+        };
+
+        in("pane.setReadMode(false)");
+        QTRY_VERIFY(in("edit.activeFocus").toBool());
+
+        // Opens hidden; shown, it has the cursor; Tab goes between the fields.
+        in("pane.openFind()");
+        QTRY_VERIFY(focused("findField"));
+        QVERIFY(rig.find("replaceToggle") && !rig.find("replaceField"));
+        clear();
+        rig.EndSessionsRig::type("foo");
+        QCOMPARE(status(), QString("12 matches"));
+        rig.shot("find-bar-row-hidden");
+        press("replaceToggle");
+        QTRY_VERIFY(focused("replaceField"));
+        QCOMPARE(rig.find("replaceField")->width(), rig.find("findField")->width());
+        QCOMPARE(in("replaceToggle.tip").toString(), QString("Hide replace"));
+        rig.key(Qt::Key_Tab);
+        QVERIFY(focused("findField"));
+        rig.key(Qt::Key_Tab);
+        QVERIFY(focused("replaceField"));
+        QTest::keyClick(rig.window, Qt::Key_Backtab, Qt::ShiftModifier);
+        QVERIFY(focused("findField"));
+        QTest::keyClick(rig.window, Qt::Key_Backtab, Qt::ShiftModifier);
+        QVERIFY(focused("replaceField"));
+        rig.EndSessionsRig::type("quux");
+        rig.shot("find-bar-row-shown");
+
+        // Enter: first only the next match, then that one replaced.
+        in("edit.cursorPosition = 0");
+        rig.key(Qt::Key_Return);
+        QCOMPARE(in("edit.selectedText").toString(), QString("Foo"));
+        QVERIFY(!d->modified());
+        rig.key(Qt::Key_Return);
+        QVERIFY(d->text().startsWith("line 0 quux\n"));
+        QCOMPARE(d->countOf("foo"), 11);
+        QCOMPARE(status(), QString("11 matches"));
+        QCOMPARE(in("edit.selectionStart").toInt(), int(d->text().indexOf("Foo")));
+
+        // The button too: a click on it doesn't reach the text behind.
+        const int second = in("edit.selectionStart").toInt();
+        press("replaceButton");
+        QCOMPARE(d->countOf("foo"), 10);
+        QCOMPARE(d->text().mid(second, 4), QString("quux"));
+        QCOMPARE(in("edit.selectedText").toString(), QString("Foo"));
+        QVERIFY(focused("replaceField"));
+
+        // Replace all: the count, the view where it was with the caret far
+        // off, and one undo from the field the cursor is still in.
+        load();
+        QTRY_COMPARE(status(), QString("12 matches"));
+        in("edit.cursorPosition = 0");
+        in("flick.contentY = 1000");
+        press("replaceAllButton");
+        QCOMPARE(status(), QString("Replaced 12"));
+        QCOMPARE(d->countOf("foo"), 0);
+        QCOMPARE(d->countOf("quux"), 12);
+        QTest::qWait(200);
+        QCOMPARE(in("flick.contentY").toDouble(), 1000.0);
+        QCOMPARE(status(), QString("Replaced 12"));
+        QVERIFY(!rig.find("replaceAllButton")->isEnabled());
+        QVERIFY(!rig.find("replaceButton")->isEnabled());
+        rig.shot("find-bar-replaced-12");
+        QTest::keyClick(rig.window, Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(d->text(), QString::fromUtf8(text));
+        QVERIFY(!d->modified());
+        QCOMPARE(status(), QString("12 matches"));
+        QCOMPARE(rig.find("replaceField")->property("text").toString(), QString("quux"));
+        // Until a field changes.
+        press("replaceAllButton");
+        QCOMPARE(status(), QString("Replaced 12"));
+        rig.EndSessionsRig::type("x");
+        QCOMPARE(status(), QString("No matches"));
+        // Undone in the editor, the count and the buttons follow.
+        in("edit.undo()");
+        QTRY_COMPARE(status(), QString("12 matches"));
+        QVERIFY(rig.find("replaceAllButton")->isEnabled());
+        // An empty search: both off, and Enter does nothing.
+        rig.key(Qt::Key_Tab);
+        clear();
+        QVERIFY(!rig.find("replaceAllButton")->isEnabled());
+        rig.key(Qt::Key_Tab);
+        rig.key(Qt::Key_Return);
+        QCOMPARE(d->text(), QString::fromUtf8(text));
+
+        // Narrow: a tab's thinnest pane, and some between.
+        rig.key(Qt::Key_Tab);
+        rig.EndSessionsRig::type("foo");
+        const qreal width = pane->width();
+        for (const int w : {120, 200, 300, 358, 400, 700}) {
+            pane->setWidth(w);
+            QVERIFY2(fits(), qPrintable(QString::number(w)));
+            if (w == 200 || w == 400) rig.shot(QString("find-bar-narrow-%1").arg(w));
+        }
+        pane->setWidth(width);
+
+        // Esc closes the bar from either field, and it opens hidden again.
+        rig.key(Qt::Key_Tab);
+        QVERIFY(focused("replaceField"));
+        rig.key(Qt::Key_Escape);
+        QVERIFY(!rig.find("editorFindBar"));
+        in("pane.openFind()");
+        QVERIFY(rig.find("editorFindBar") && !rig.find("replaceField"));
+        press("replaceToggle");
+        QTRY_VERIFY(focused("replaceField"));
+        press("replaceToggle");
+        QVERIFY(!rig.find("replaceField"));
+        QVERIFY(focused("findField"));
+        press("replaceToggle");
+        rig.key(Qt::Key_Tab);
+        rig.key(Qt::Key_Escape);
+        QVERIFY(!rig.find("editorFindBar"));
+
+        // Not in read mode.
+        in("pane.openFind()");
+        press("replaceToggle");
+        QVERIFY(rig.find("replaceField"));
+        in("pane.setReadMode(true)");
+        QVERIFY(!rig.find("replaceField") && !rig.find("replaceToggle"));
+        in("pane.setReadMode(false)");
+        QVERIFY(rig.find("replaceToggle") && !rig.find("replaceField"));
+
+        // Nor once the file can't be written, though the row was showing.
+        if (::geteuid() == 0) return;
+        QTest::qWait(50);
+        press("replaceToggle");
+        QTRY_VERIFY(focused("replaceField"));
+        QVERIFY(QFile::setPermissions(rig.path("a.md"), QFile::ReadOwner));
+        QVERIFY(d->reload());
+        QVERIFY(d->readOnly());
+        QVERIFY(!rig.find("replaceField") && !rig.find("replaceToggle"));
+        QVERIFY(focused("findField"));
+        const QString before = d->text();
+        in("findBar.replaceAll()");
+        in("findBar.replaceOne()");
+        QCOMPARE(d->text(), before);
     }
 
     // The tab's ● for unsaved edits, and its tooltip's last command.
@@ -10487,6 +10816,114 @@ private slots:
             QStringList wantRemoteEq = {QStringLiteral("--settings"), remoteSettingsArg};
             wantRemoteEq += callerEquals;
             QCOMPARE(runShim(remoteShimDir, mode, callerEquals), wantRemoteEq);
+        }
+    }
+
+    // Claude's background session commands reach claude exactly as typed: a
+    // flag before one makes it a prompt. Only the first argument counts.
+    void claudeBackgroundCommandsGetNoFlags() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString fakeBin = tmp.filePath("bin");
+        const QString fakeHome = tmp.filePath("home");
+        QVERIFY(QDir().mkpath(fakeBin));
+        QVERIFY(QDir().mkpath(fakeHome));
+        const auto write = [](const QString& path, const QByteArray& text) {
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(text) == text.size();
+        };
+        // Fake `claude` prints one argv element per line.
+        const QString fakeClaude = fakeBin + "/claude";
+        QVERIFY(write(fakeClaude, "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n"));
+        QVERIFY(QFile::setPermissions(fakeClaude, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        auto restoreShell = qScopeGuard([] {
+            shellintegration::setRemoteManagedMode(false);
+            shellintegration::setBaseDirectory({});
+        });
+        shellintegration::setRemoteManagedMode(false);
+        shellintegration::setBaseDirectory(tmp.filePath("local-base"));
+        shellintegration::install();
+        const QString localShimDir = shellintegration::shimDirectory();
+        const QString bashScript = shellintegration::directory() + "/cortland.bash";
+        const QString zshScript = shellintegration::directory() + "/cortland.zsh";
+        shellintegration::setRemoteManagedMode(true);
+        shellintegration::setBaseDirectory(tmp.filePath("remote-base"));
+        shellintegration::install();
+        const QString remoteShimDir = shellintegration::shimDirectory();
+        QVERIFY(QDir().mkpath(shellintegration::agentsDirectory()));
+        QVERIFY(write(shellintegration::agentsDirectory() + "/claude-settings.json", "{}\n"));
+        const QStringList remoteSettings = {"--settings", remoteShimDir + "/../agents/claude-settings.json"};
+
+        const QString modeFile = tmp.filePath("approval-mode");
+        const auto run = [&](const QString& program, const QStringList& args, const QString& shimDir) -> QStringList {
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("HOME", fakeHome);
+            env.insert("TERM_PROGRAM", "Cortland");
+            env.remove("CORTLAND_SHELL_INTEGRATION_ACTIVE");
+            env.remove("CORTLAND_REMOTE_AGENTS_DIR");
+            env.insert("CORTLAND_APPROVAL_MODE", "ask");
+            env.insert("CORTLAND_APPROVAL_MODE_FILE", modeFile);
+            env.insert("PATH", (shimDir.isEmpty() ? QString() : shimDir + ':') + fakeBin + ':' + env.value("PATH"));
+            p.setProcessEnvironment(env);
+            p.start(program, args);
+            if (!p.waitForFinished(5000)) return {"TIMEOUT"};
+            return QString::fromUtf8(p.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+        };
+
+        struct Launcher {
+            QString name;
+            std::function<QStringList(const QStringList&)> run;
+            QStringList settings;  // what it puts first besides the mode
+        };
+        QList<Launcher> launchers = {
+            {"bash", [&](const QStringList& a) {
+                 return run("bash", QStringList{"--norc", "-c", "source \"$1\"; shift; claude \"$@\"", "-", bashScript} + a, {});
+             }, {}},
+            {"local shim", [&](const QStringList& a) { return run(localShimDir + "/claude", a, localShimDir); }, {}},
+            {"remote shim", [&](const QStringList& a) { return run(remoteShimDir + "/claude", a, remoteShimDir); },
+             remoteSettings},
+        };
+        if (const QString zsh = QStandardPaths::findExecutable("zsh"); !zsh.isEmpty()) {
+            launchers.append({"zsh", [&, zsh](const QStringList& a) {
+                return run(zsh, QStringList{"-f", "-c", "source \"$1\"; shift; claude \"$@\"", "-", zshScript} + a, {});
+            }, {}});
+        } else {
+            qInfo("zsh isn't installed: its claude function isn't tested");
+        }
+
+        const QList<QStringList> untouched = {
+            {"attach", "ed209b73"}, {"logs", "ed209b73"}, {"stop", "ed209b73"},     {"kill", "ed209b73"},
+            {"rm", "ed209b73"},     {"respawn", "ed209b73"}, {"respawn", "--all"},
+        };
+        const QList<QStringList> flagged = {{"-p", "stop"}, {"stop the server"}, {"--model", "opus", "attach"}, {}};
+        // What Session Recall runs for a session in Claude's background daemon.
+        QStringList recall = sessionrecall::SessionIndex::claudeAttachArgv(
+            R"([{"id": "ed209b73", "kind": "background", "sessionId": "ed209b73-b16d"}])", "ed209b73-b16d");
+        QCOMPARE(recall.size(), 3);
+        QCOMPARE(recall.takeFirst(), QString("claude"));
+
+        const QList<QPair<QString, QString>> modes = {
+            {"ask", "default"}, {"auto", "acceptEdits"}, {"review", "auto"}, {"bypass", "bypassPermissions"}};
+        for (const auto& [mode, flag] : modes) {
+            QVERIFY(write(modeFile, mode.toUtf8() + '\n'));
+            for (const Launcher& l : launchers) {
+                const auto check = [&](const QStringList& args, const QStringList& want) {
+                    const QStringList got = l.run(args);
+                    QVERIFY2(got == want, qPrintable(l.name + ", " + mode + ", claude " + args.join(' ') + ": got " +
+                                                     got.join(" | ")));
+                };
+                for (const QStringList& args : untouched) {
+                    check(args, args);
+                    if (QTest::currentTestFailed()) return;
+                }
+                for (const QStringList& args : flagged) {
+                    check(args, QStringList{"--permission-mode", flag} + l.settings + args);
+                    if (QTest::currentTestFailed()) return;
+                }
+            }
+            QCOMPARE(run(localShimDir + "/claude", recall, localShimDir), recall);
         }
     }
 
@@ -20372,6 +20809,125 @@ private slots:
         QCOMPARE(w.eval("win.currentGrid.activeView.view.directory").toString(), QString("/tmp/four"));
     }
 
+    // A dragged sidebar width is written once, as the drag ends, and the next
+    // window opens with it. Windows already open stay as they are.
+    void sidebarWidthIsRemembered() {
+        QTemporaryDir state;
+        const QString file = state.filePath("window.json");
+        QVERIFY(writeFile(file, "{\"later\": [1, 2]}"));
+        MainWindowRig open(false, nullptr, file);
+        MainWindowRig w(false, nullptr, file);
+        QVERIFY(open.window && w.window);
+        QVERIFY(QTest::qWaitForWindowExposed(w.window));
+        w.eval("win.sidebarVisible = true");
+        QTRY_VERIFY(w.find("sidebarResize"));
+        QQuickItem* sidebar = w.find("sidebarResize")->parentItem();
+        QTRY_COMPARE(sidebar->width(), 240.0);
+        WriteCounter writes(state.path(), "window.json");
+
+        int heldWrites = -1;
+        dragSidebar(w, 80, [&] { heldWrites = writes.take(); });
+        QCOMPARE(heldWrites, 0);
+        QCOMPARE(writes.take(), 1);
+        const int width = w.eval("win.sidebarShownWidth").toInt();
+        QVERIFY2(width > 290 && width <= 320, qPrintable(QString::number(width)));
+        QTRY_COMPARE(sidebar->width(), double(width));
+        const QJsonObject saved = QJsonDocument::fromJson(readAll(file)).object();
+        QCOMPARE(saved.value("sidebar_width").toInt(), width);
+        QCOMPARE(saved.value("later").toArray(), QJsonArray({1, 2}));
+
+        QCOMPARE(open.eval("win.sidebarWidth").toInt(), 240);
+        MainWindowRig next(false, nullptr, file);
+        QVERIFY(next.window);
+        QCOMPARE(next.eval("win.sidebarWidth").toInt(), width);
+        // Only the width is kept.
+        QVERIFY(!next.eval("win.sidebarVisible").toBool());
+    }
+
+    // A window too narrow for the saved width shows what fits, and neither
+    // opening it nor dragging against its limit changes what's saved.
+    void narrowWindowKeepsTheSavedSidebarWidth() {
+        QTemporaryDir state;
+        const QString file = state.filePath("window.json");
+        const QByteArray saved = "{\"sidebar_width\": 500}";
+        QVERIFY(writeFile(file, saved));
+        MainWindowRig w(false, nullptr, file);
+        QVERIFY(w.window);
+        w.window->resize(600, 500);
+        QVERIFY(QTest::qWaitForWindowExposed(w.window));
+        w.eval("win.sidebarVisible = true");
+        QTRY_VERIFY(w.find("sidebarResize"));
+        QQuickItem* sidebar = w.find("sidebarResize")->parentItem();
+        const double max = w.eval("win.sidebarMaxWidth").toDouble();
+        QVERIFY(max < 500);
+        QTRY_COMPARE(sidebar->width(), max);
+
+        WriteCounter writes(state.path(), "window.json");
+        dragSidebar(w, 60);
+        QCOMPARE(writes.take(), 0);
+        QCOMPARE(readAll(file), saved);
+        QCOMPARE(sidebar->width(), max);
+        w.window->resize(1100, 500);
+        QTRY_COMPARE(sidebar->width(), 500.0);
+
+        // Narrowed again, a drag inwards is a new choice.
+        w.window->resize(600, 500);
+        QTRY_COMPARE(sidebar->width(), max);
+        dragSidebar(w, -60);
+        QCOMPARE(writes.take(), 1);
+        const int width = w.eval("win.sidebarShownWidth").toInt();
+        QVERIFY(width < max);
+        QCOMPARE(QJsonDocument::fromJson(readAll(file)).object().value("sidebar_width").toInt(), width);
+    }
+
+    void badWindowStateGivesTheDefaultOrALimit_data() {
+        QTest::addColumn<QByteArray>("text");
+        QTest::addColumn<int>("width");
+        QTest::newRow("empty") << QByteArray("") << 240;
+        QTest::newRow("not json") << QByteArray("wide please") << 240;
+        QTest::newRow("cut off") << QByteArray("{\"sidebar_width\": 3") << 240;
+        QTest::newRow("not an object") << QByteArray("[320]") << 240;
+        QTest::newRow("no width") << QByteArray("{}") << 240;
+        QTest::newRow("text") << QByteArray("{\"sidebar_width\": \"320\"}") << 240;
+        QTest::newRow("null") << QByteArray("{\"sidebar_width\": null}") << 240;
+        QTest::newRow("past a number") << QByteArray("{\"sidebar_width\": 1e999}") << 240;
+        QTest::newRow("zero") << QByteArray("{\"sidebar_width\": 0}") << 180;
+        QTest::newRow("negative") << QByteArray("{\"sidebar_width\": -320}") << 180;
+        QTest::newRow("huge") << QByteArray("{\"sidebar_width\": 1e300}") << 600;
+        QTest::newRow("fine") << QByteArray("{\"sidebar_width\": 320}") << 320;
+    }
+    void badWindowStateGivesTheDefaultOrALimit() {
+        QFETCH(QByteArray, text);
+        QFETCH(int, width);
+        QTemporaryDir state;
+        const QString file = state.filePath("window.json");
+        QVERIFY(writeFile(file, text));
+        QCOMPARE(WindowState(file).sidebarWidth(), width);
+        QCOMPARE(readAll(file), text);
+    }
+
+    // No file, or one that can't be read, gives the default; an unreadable
+    // one is left alone. By default the file is in the state folder.
+    void missingOrUnreadableWindowState() {
+        QCOMPARE(WindowState().path(), pathutil::stateDir() + "/window.json");
+        QTemporaryDir state;
+        const QString file = state.filePath("sub/window.json");
+        QCOMPARE(WindowState(file).sidebarWidth(), 240);
+        QVERIFY(WindowState(file).saveSidebarWidth(300));
+        QCOMPARE(WindowState(file).sidebarWidth(), 300);
+
+        QVERIFY(QDir().mkpath(state.filePath("folder.json")));
+        QCOMPARE(WindowState(state.filePath("folder.json")).sidebarWidth(), 240);
+        QVERIFY(!WindowState(state.filePath("folder.json")).saveSidebarWidth(300));
+
+        QVERIFY(QFile::setPermissions(file, {}));
+        if (::geteuid() == 0) QSKIP("root reads every file");
+        QCOMPARE(WindowState(file).sidebarWidth(), 240);
+        QVERIFY(!WindowState(file).saveSidebarWidth(400));
+        QVERIFY(QFile::setPermissions(file, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+        QCOMPARE(WindowState(file).sidebarWidth(), 300);
+    }
+
     // The window's wiring, as Main.qml has it: the rail's Queue badge shows
     // what the sidebar's queue model counts while Files is the panel open
     // (the model counting, not active), and Ctrl+Shift+Q toggles the Queue
@@ -25079,14 +25635,23 @@ private slots:
 
             // It needs you while it reads: the line says that, as today.
             agents.setRows({row("needs approval", "asking")});
-            // Beside the label, or on its own line without the dot where a wider font leaves no room.
-            const auto state = [&] { return text(":state").remove(QRegularExpression("^ · ")); };
-            QTRY_COMPARE(state(), QString("needs approval"));
+            // Beside the label, or whole on a row of its own (without the dot)
+            // where the font is too wide for that, and only there.
+            QTRY_VERIFY2(text(":state").endsWith("needs approval"), qPrintable(text(":state")));
+            QVERIFY(QQuickTest::qWaitForPolish(&h.window));
+            QQuickItem *line = h.find(name), *label = h.find(name + ":label"), *state = h.find(name + ":state");
+            const QString besideText = " · needs approval";
+            const qreal beside = QFontMetricsF(state->property("font").value<QFont>()).horizontalAdvance(besideText);
+            const bool fits = label->x() + qMin(label->implicitWidth(), 48.0) + beside <= line->width() + 1;
+            QCOMPARE(text(":state"), fits ? besideText : QString("needs approval"));
+            QCOMPARE(state->y(), fits ? 0.0 : label->height());
+            QVERIFY(state->x() + state->width() <= line->width() + 0.5);
+            QVERIFY(state->y() + state->height() <= line->height() + 0.5);
             QVERIFY(text(":starting").isEmpty());
             shot("7-needs-you");
             agents.setRows({row("idle", "quiet")});
             show(fresh);
-            QTRY_COMPARE(state(), QString("idle"));
+            QTRY_COMPARE(text(":state"), QString(" · idle"));
             QCOMPARE(text(":label"), QString("Lead"));
             QVERIFY(text(":starting").isEmpty() && !button());
             shot("8-leads");

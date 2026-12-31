@@ -44,7 +44,9 @@ for entry in "${GRAMMARS[@]}"; do
     tag="$name-$(basename "$(cd "$src/.." && pwd)")"
     for c in parser.c scanner.c; do
       [ -f "$src/$c" ] || continue
-      "$CC" -O2 -fPIC -std=c11 -w -I"$src" -c "$src/$c" -o "$OUT/obj/$tag-${c%.c}.o"
+      # The scanners' asserts embed __FILE__: keep the build directory out of it
+      # (makepkg warns about a reference to $srcdir otherwise).
+      "$CC" -O2 -fPIC -std=c11 -w -ffile-prefix-map="$OUT/src/=" -I"$src" -c "$src/$c" -o "$OUT/obj/$tag-${c%.c}.o"
     done
   done
 done

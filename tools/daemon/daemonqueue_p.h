@@ -57,8 +57,11 @@ struct Git {
     QString err;
     int code = -1;  // its exit code (-1: it didn't run, crashed or timed out)
 };
+// Whether git may fetch what a partial clone doesn't have. Never: it fails
+// instead (git 2.45 or later; an older one fetches).
+enum class Fetch { WhenMissing, Never };
 // Timed out: killed, and `err` says after how long.
-Git git(const QString& dir, const QStringList& args, int timeoutMs = 60000);
+Git git(const QString& dir, const QStringList& args, int timeoutMs = 60000, Fetch fetch = Fetch::WhenMissing);
 // The first `maxBytes` of what git prints, as bytes: past that, git is
 // stopped and `cut` set, so output of any size isn't held in memory.
 struct GitHead {
@@ -66,7 +69,8 @@ struct GitHead {
     QByteArray out;
     QString err;
 };
-GitHead gitHead(const QString& dir, const QStringList& args, qsizetype maxBytes, bool* cut, int timeoutMs = 60000);
+GitHead gitHead(const QString& dir, const QStringList& args, qsizetype maxBytes, bool* cut, int timeoutMs = 60000,
+                Fetch fetch = Fetch::WhenMissing);
 // Open PR's and Update PR's pushes: a pre-push hook can run a test suite, so
 // they get as long as the Git panel's push does. A cortlandd that quits or
 // hands off meanwhile stays running until the push ends (~QCoreApplication
@@ -389,7 +393,7 @@ bool originHead(const QString& root, const QString& branch, QString* sha, QStrin
 // name or a short id.
 bool isCommitId(const QString& s);
 // The commit of a full ref name ("refs/heads/main"); empty when there's none.
-QString branchCommit(const QString& root, const QString& ref);
+QString branchCommit(const QString& root, const QString& ref, Fetch fetch = Fetch::WhenMissing);
 // A local branch's commit (queue::Tip), each asked of git once.
 queue::Tip tipsOf(const QString& root);
 void queueTrust(const QString& root, const queue::Item& item);

@@ -646,6 +646,7 @@ QJsonObject runGuardedGit(quint64 id, const QString& resolvedDir, const QStringL
     if (!env.contains(QStringLiteral("GIT_ASKPASS"))) env.insert(QStringLiteral("GIT_ASKPASS"), QStringLiteral("true"));
     if (!optionalLocks) env.insert(QStringLiteral("GIT_OPTIONAL_LOCKS"), QStringLiteral("0"));
     if (!guard.reflogAction.isEmpty()) env.insert(QStringLiteral("GIT_REFLOG_ACTION"), guard.reflogAction);
+    gitguard::readRealCommits(env);
     proc.setProcessEnvironment(env);
 
     QStringList fullArgs;

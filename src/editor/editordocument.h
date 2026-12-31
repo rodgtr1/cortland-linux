@@ -128,7 +128,15 @@ public:
     // The next (or previous) occurrence of `term` from `from`, wrapping, case
     // insensitive: {start, end}, or an empty map.
     Q_INVOKABLE QVariantMap find(const QString& term, int from, bool backward) const;
+    // How many times `term` is in the text: any case, not overlapping, counted
+    // from the start. find() and the two below go by the same matches.
     Q_INVOKABLE int countOf(const QString& term) const;
+    // Replaces the selection [start, end) when it is a match of `term`, and
+    // returns the match after it (wrapping) to select, or an empty map. When
+    // it isn't one, nothing changes. `with` goes in as it is.
+    Q_INVOKABLE QVariantMap replaceMatch(const QString& term, const QString& with, int start, int end);
+    // Replaces every match as one undo step; returns how many.
+    Q_INVOKABLE int replaceAllMatches(const QString& term, const QString& with);
 
     // Format Document: runs the project's formatter off the main thread and
     // applies the result as one undoable edit (not saved). formatFinished

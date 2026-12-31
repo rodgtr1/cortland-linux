@@ -342,8 +342,6 @@ Narrowed narrowFor(const QString& root, const QString& base, const QList<NarrowR
     git::RunOptions opts;
     opts.timeoutMs = 30000;
     opts.optionalLocks = false;
-    // A replacement ref can't stand in for the base.
-    opts.env.insert(QStringLiteral("GIT_NO_REPLACE_OBJECTS"), QStringLiteral("1"));
     auto run = [&](const QStringList& args) {
         return git::runGit(root, QStringList{QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false"), QStringLiteral("-c"),
                                              QStringLiteral("core.untrackedCache=false")} + args, opts);
@@ -1448,6 +1446,9 @@ namespace {
 QString headRevision(const QString& root) {
     QProcess p;
     p.setWorkingDirectory(root);
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    gitguard::readRealCommits(env);
+    p.setProcessEnvironment(env);
     p.start(QStringLiteral("git"), {QStringLiteral("rev-parse"), QStringLiteral("--verify"), QStringLiteral("-q"),
                                     QStringLiteral("HEAD")});
     if (!p.waitForFinished(10000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return {};
@@ -2342,6 +2343,7 @@ bool cleanCheckout(const QString& dir) {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
     env.insert(QStringLiteral("GIT_OPTIONAL_LOCKS"), QStringLiteral("0"));
+    gitguard::readRealCommits(env);
     p.setProcessEnvironment(env);
     p.start(QStringLiteral("git"), QStringList{QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false")} + guard.args + status);
     if (!p.waitForFinished(60000) || p.exitStatus() != QProcess::NormalExit || p.exitCode() != 0) return false;

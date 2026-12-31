@@ -252,6 +252,12 @@ and building from source.
   Update PR say so when they skipped one. To run them, commit or push in a
   terminal.
 
+  An agent can also write replacement refs (`git replace`), the old
+  `.git/info/grafts` file and git's commit graph (a cache of the history),
+  which can make git show other commits than those a push sends. Cortland's own
+  git, and the queue's reviewer, ignore all three in every repository, so a diff in Cortland shows the commit that ships; git in your
+  terminal still follows them.
+
   This doesn't cover what a hook that still runs goes on to read. One in
   `.git/hooks` that runs a tool configured in the checkout runs what an agent
   wrote there: pre-commit reads `.pre-commit-config.yaml`, and Lefthook reads

@@ -482,6 +482,7 @@ FocusScope {
                 Material.accent: appTheme.accent
                 Keys.onPressed: (event) => { if (pane.handleKey(event)) event.accepted = true }
                 onActiveFocusChanged: if (activeFocus) pane.forceActiveFocus()
+                onTextChanged: if (findBar.visible) recount.restart()
 
                 FontMetrics { id: fm; font: edit.font }
 
@@ -580,24 +581,65 @@ FocusScope {
         horizontalAlignment: Text.AlignHCenter
     }
 
-    // --- find ---------------------------------------------------------------------------------
+    // --- find and replace ---------------------------------------------------------------------
+    component FindControl: Label {
+        id: fc
+        property string tip
+        signal clicked()
+        width: Math.max(26, Math.ceil(implicitWidth))
+        height: 32
+        horizontalAlignment: Text.AlignHCenter
+        verticalAlignment: Text.AlignVCenter
+        color: appTheme.foreground
+        opacity: fcHover.hovered ? 1 : 0.65
+        font.pixelSize: 14
+        HoverHandler { id: fcHover; cursorShape: Qt.PointingHandCursor }
+        TapHandler { onTapped: fc.clicked() }
+        ToolTip.visible: fcHover.hovered
+        ToolTip.text: tip
+        ToolTip.delay: 600
+    }
+
     Rectangle {
         id: findBar
+        objectName: "editorFindBar"
         visible: false
         anchors.top: changeBar.bottom
         anchors.right: parent.right
         anchors.margins: 8
-        width: Math.min(pane.width - 16, findRow.implicitWidth + 16)
-        height: 40
+        width: contentWidth + 16
+        height: findRows.height + 8
         radius: Math.min(6, appTheme.radius)
         color: appTheme.surface
         border.color: Qt.rgba(appTheme.foreground.r, appTheme.foreground.g, appTheme.foreground.b, 0.12)
         z: 5
         property int total: 0
+        // How many Replace all replaced, until either field changes; else -1.
+        property int replaced: -1
+        property bool replaceShown: false
+        readonly property bool canReplace: !doc.readOnly && !pane.readMode
+        readonly property bool hasMatch: findField.text.length > 0 && total > 0
+
+        // The fields give way in a narrow pane; in a narrower one they have a
+        // line to themselves and the controls go under them.
+        readonly property real room: Math.max(0, pane.width - 32)
+        readonly property real beside: Math.max(
+            (countLabel.visible ? countLabel.width + 4 : 0) + (replaceToggle.visible ? replaceToggle.width + 4 : 0)
+                + nextControl.width + previousControl.width + closeControl.width + 12,
+            replaceShown ? replaceButton.width + replaceAllButton.width + 8 : 0)
+        readonly property bool stacked: room < beside + 80
+        readonly property real fieldWidth: stacked ? room : Math.min(220, room - beside)
+        readonly property real contentWidth: stacked ? room : fieldWidth + beside
+
+        onCanReplaceChanged: if (!canReplace) showReplace(false)
 
         function open() {
+            if (!visible) {
+                replaceShown = false
+                replaced = -1
+            }
             visible = true
-            if (edit.selectedText.length > 0 && edit.selectedText.indexOf(" ") < 0) findField.text = edit.selectedText
+            if (edit.selectedText.length > 0 && edit.selectedText.indexOf(" ") < 0) findField.text = edit.selectedText
             findField.forceActiveFocus()
             findField.selectAll()
             update()
@@ -609,78 +651,192 @@ FocusScope {
         }
         function update() {
             doc.searchTerm = findField.text
-            total = doc.countOf(findField.text)
+            count()
         }
+        function count() { total = doc.countOf(findField.text) }
         function step(backward) {
             const from = backward ? pane.selectionStart() : pane.selectionEnd()
-            const hit = doc.find(findField.text, from, backward)
+            show(doc.find(findField.text, from, backward))
+        }
+        function show(hit) {
             if (hit.start === undefined) return
             edit.select(hit.start, hit.end)
             const r = edit.positionToRectangle(hit.start)
             if (r.y < flick.contentY || r.y + r.height > flick.contentY + flick.height)
                 flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, r.y - flick.height / 3))
         }
+        function showReplace(on) {
+            if (on) {
+                replaceShown = true
+                replaceField.forceActiveFocus()
+            } else {
+                if (replaceField.activeFocus) findField.forceActiveFocus()
+                replaceShown = false
+            }
+        }
+        function replaceOne() {
+            if (!canReplace || !hasMatch) return
+            show(doc.replaceMatch(findField.text, replaceField.text, pane.selectionStart(), pane.selectionEnd()))
+            count()
+        }
+        function replaceAll() {
+            if (!canReplace || !hasMatch) return
+            // The line at the top stays there: the edit moves the caret, which
+            // scrolls to it, and can wrap the lines above differently.
+            const x = flick.contentX
+            const line = doc.lineColumn(edit.positionAt(0, flick.contentY)).line
+            const below = flick.contentY - edit.positionToRectangle(doc.positionOf(line)).y
+            const n = doc.replaceAllMatches(findField.text, replaceField.text)
+            count()
+            if (n === 0) return
+            replaced = n
+            const y = edit.positionToRectangle(doc.positionOf(line)).y + below
+            flick.contentY = Math.max(0, Math.min(flick.contentHeight - flick.height, y))
+            flick.contentX = Math.max(0, Math.min(flick.contentWidth - flick.width, x))
+        }
+        // The keys both fields share.
+        function handleKey(event, other) {
+            const plain = !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier))
+            if (event.key === Qt.Key_Escape) {
+                close()
+            } else if (replaceShown && plain && (event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab)) {
+                other.forceActiveFocus()
+                other.selectAll()
+            } else if (replaced >= 0 && canReplace && event.matches(StandardKey.Undo)) {
+                // Right after Replace all, undo means that, not the field's text.
+                replaced = -1
+                edit.undo()
+                count()
+            } else {
+                return
+            }
+            event.accepted = true
+        }
 
-        Row {
-            id: findRow
-            anchors.verticalCenter: parent.verticalCenter
+        // Clicks stay here: in the text behind they'd move the selection.
+        MouseArea { anchors.fill: parent }
+
+        // The text changed under the bar: typing, undo, a reload.
+        Timer { id: recount; interval: 100; onTriggered: if (findBar.visible) findBar.count() }
+
+        Column {
+            id: findRows
             x: 8
-            spacing: 4
-            TextField {
-                id: findField
-                width: 220
-                height: 32
-                topPadding: 4
-                bottomPadding: 4
-                font.pixelSize: 13
-                placeholderText: qsTr("Find in file")
-                onTextEdited: { findBar.update(); if (text.length > 0) findBar.step(false) }
-                Keys.onPressed: (event) => {
-                    if (event.key === Qt.Key_Escape) {
-                        findBar.close()
-                        event.accepted = true
-                    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                        if (text.length > 0) findBar.step(event.modifiers & Qt.ShiftModifier)
-                        event.accepted = true
-                    }
-                }
-            }
-            Label {
-                anchors.verticalCenter: parent.verticalCenter
-                leftPadding: 6
-                rightPadding: 6
-                visible: findField.text.length > 0
-                text: findBar.total === 0 ? qsTr("No matches")
-                      : findBar.total === 1 ? qsTr("1 match") : qsTr("%1 matches").arg(findBar.total)
-                color: appTheme.foreground
-                opacity: 0.7
-                font.pixelSize: 12
-            }
-            Repeater {
-                model: [{ t: "↓", tip: qsTr("Next (Enter)"), back: false },
-                        { t: "↑", tip: qsTr("Previous (Shift+Enter)"), back: true },
-                        { t: "×", tip: qsTr("Close (Esc)"), close: true }]
-                delegate: Label {
-                    required property var modelData
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: 26
-                    height: 26
-                    horizontalAlignment: Text.AlignHCenter
-                    verticalAlignment: Text.AlignVCenter
-                    text: modelData.t
-                    color: appTheme.foreground
-                    opacity: fbHover.hovered ? 1 : 0.65
-                    font.pixelSize: 14
-                    HoverHandler { id: fbHover; cursorShape: Qt.PointingHandCursor }
-                    TapHandler {
-                        onTapped: {
-                            if (modelData.close) findBar.close()
-                            else if (findField.text.length > 0) findBar.step(modelData.back)
+            y: 4
+            width: findBar.contentWidth
+            spacing: 8  // room for the second field's floating label
+
+            Flow {
+                width: parent.width
+                spacing: 4
+                TextField {
+                    id: findField
+                    objectName: "findField"
+                    width: findBar.fieldWidth
+                    height: 32
+                    topPadding: 4
+                    bottomPadding: 4
+                    font.pixelSize: 13
+                    placeholderText: qsTr("Find in file")
+                    onTextChanged: findBar.replaced = -1
+                    onTextEdited: { findBar.update(); if (text.length > 0) findBar.step(false) }
+                    Keys.onPressed: (event) => {
+                        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                            if (text.length > 0) findBar.step(event.modifiers & Qt.ShiftModifier)
+                            event.accepted = true
+                        } else {
+                            findBar.handleKey(event, replaceField)
                         }
                     }
-                    ToolTip.visible: fbHover.hovered
-                    ToolTip.text: modelData.tip
-                    ToolTip.delay: 600
+                }
+                Label {
+                    id: countLabel
+                    objectName: "findCount"
+                    width: Math.ceil(implicitWidth)
+                    height: 32
+                    verticalAlignment: Text.AlignVCenter
+                    leftPadding: 6
+                    rightPadding: 6
+                    visible: findField.text.length > 0
+                    text: findBar.replaced >= 0 ? qsTr("Replaced %1").arg(findBar.replaced)
+                          : findBar.total === 0 ? qsTr("No matches")
+                          : findBar.total === 1 ? qsTr("1 match") : qsTr("%1 matches").arg(findBar.total)
+                    color: appTheme.foreground
+                    opacity: 0.7
+                    font.pixelSize: 12
+                }
+                FindControl {
+                    id: replaceToggle
+                    objectName: "replaceToggle"
+                    visible: findBar.canReplace
+                    text: qsTr("Replace")
+                    font.pixelSize: 12
+                    leftPadding: 6
+                    rightPadding: 6
+                    tip: findBar.replaceShown ? qsTr("Hide replace") : qsTr("Show replace")
+                    onClicked: findBar.showReplace(!findBar.replaceShown)
+                }
+                FindControl {
+                    id: nextControl
+                    text: "↓"
+                    tip: qsTr("Next (Enter)")
+                    onClicked: if (findField.text.length > 0) findBar.step(false)
+                }
+                FindControl {
+                    id: previousControl
+                    text: "↑"
+                    tip: qsTr("Previous (Shift+Enter)")
+                    onClicked: if (findField.text.length > 0) findBar.step(true)
+                }
+                FindControl {
+                    id: closeControl
+                    objectName: "findClose"
+                    text: "×"
+                    tip: qsTr("Close (Esc)")
+                    onClicked: findBar.close()
+                }
+            }
+
+            Flow {
+                width: parent.width
+                spacing: 4
+                visible: findBar.replaceShown
+                TextField {
+                    id: replaceField
+                    objectName: "replaceField"
+                    width: findBar.fieldWidth
+                    height: 32
+                    topPadding: 4
+                    bottomPadding: 4
+                    font.pixelSize: 13
+                    placeholderText: qsTr("Replace with")
+                    onTextChanged: findBar.replaced = -1
+                    Keys.onPressed: (event) => {
+                        if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                            findBar.replaceOne()
+                            event.accepted = true
+                        } else {
+                            findBar.handleKey(event, findField)
+                        }
+                    }
+                }
+                BarButton {
+                    id: replaceButton
+                    objectName: "replaceButton"
+                    width: Math.ceil(implicitWidth)
+                    height: 32
+                    enabled: findBar.hasMatch
+                    label: qsTr("Replace")
+                    onClicked: findBar.replaceOne()
+                }
+                BarButton {
+                    id: replaceAllButton
+                    objectName: "replaceAllButton"
+                    width: Math.ceil(implicitWidth)
+                    height: 32
+                    enabled: findBar.hasMatch
+                    label: qsTr("Replace all")
+                    onClicked: findBar.replaceAll()
                 }
             }
         }

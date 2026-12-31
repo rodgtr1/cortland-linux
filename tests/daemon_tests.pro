@@ -12,6 +12,7 @@ HEADERS += \
     ../src/sandboxproxy.h \
     bwraptest.h \
     egressrig.h \
+    forgedgraph.h \
     ../src/streamscanner.h \
     ../src/agentmail.h \
     ../src/agytrust.h \
