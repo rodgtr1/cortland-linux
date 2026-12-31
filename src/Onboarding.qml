@@ -50,6 +50,7 @@ Dialog {
     signal openPreferences(string page)
     signal openFiles()
     signal recallSession()
+    signal openQueue()
     // `command` is the agent's own CLI, with no prompt: nothing is sent.
     signal startAgent(string command)
     // The flow was put away: `finished` when the person reached the end.
@@ -57,12 +58,18 @@ Dialog {
 
     // The commands Start runs, by AgentInstaller id.
     readonly property var agentCommands: ({ claude: "claude", codex: "codex", pi: "pi", agy: "agy" })
-    // What Install changes, by AgentInstaller id (agentinstaller.cpp).
+    // What Install changes, by AgentInstaller id (agentinstaller.cpp). The
+    // delegate and second-opinion skills are named only while [skills] has
+    // them on.
+    readonly property string skillNames: ["cortland-panes", "cortland-queue"]
+        .concat(agentInstaller.delegateSkillEnabled ? ["delegate"] : [],
+                agentInstaller.secondOpinionSkillEnabled ? ["second-opinion"] : [])
+        .join(", ")
     readonly property var agentChanges: ({
-        claude: qsTr("Adds hooks to ~/.claude/settings.json and the cortland-panes skill to ~/.claude/skills."),
-        codex: qsTr("Adds hooks to ~/.codex/config.toml (turning on its hooks feature) and the cortland-panes skill to ~/.codex/skills."),
-        pi: qsTr("Adds the extension ~/.pi/agent/extensions/cortland-status.ts and the cortland-panes skill to ~/.pi/agent/skills."),
-        agy: qsTr("Adds hooks to ~/.gemini/config/hooks.json and the cortland-panes skill to ~/.gemini/config/skills.")
+        claude: qsTr("Adds hooks to ~/.claude/settings.json and Cortland's skills (%1) to ~/.claude/skills.").arg(skillNames),
+        codex: qsTr("Adds hooks to ~/.codex/config.toml (turning on its hooks feature) and Cortland's skills (%1) to ~/.codex/skills.").arg(skillNames),
+        pi: qsTr("Adds the extension ~/.pi/agent/extensions/cortland-status.ts and Cortland's skills (%1) to ~/.pi/agent/skills.").arg(skillNames),
+        agy: qsTr("Adds hooks to ~/.gemini/config/hooks.json and Cortland's skills (%1) to ~/.gemini/config/skills.").arg(skillNames)
     })
 
     readonly property var steps: ["welcome", "setup", "start"]
@@ -502,7 +509,7 @@ Dialog {
 
                 // --- Start -----------------------------------------------------------------
                 ColumnLayout {
-                    spacing: 12
+                    spacing: 10
                     Heading { text: qsTr("Make it yours") }
                     Body { text: qsTr("Cortland starts with plain defaults. Set the font, text size and spacing to your liking. Changes apply as you make them; close Preferences to come back here.") }
                     Flow {
@@ -523,7 +530,7 @@ Dialog {
                         Layout.fillWidth: true
                         columns: 2
                         columnSpacing: 14
-                        rowSpacing: 4
+                        rowSpacing: 2
                         Repeater {
                             model: ["Ctrl+,", "Ctrl+=  Ctrl+-  Ctrl+0", "Ctrl+Shift+K", "Ctrl+Shift+P"]
                             delegate: Item {
@@ -566,24 +573,43 @@ Dialog {
                     }
                     Note { text: qsTr("Desktop extras (agents in the bar, a global keybinding) are optional, in Preferences → Integrations.") }
 
-                    Heading { text: qsTr("Start working"); Layout.topMargin: 10 }
+                    Heading { text: qsTr("Start working"); Layout.topMargin: 2 }
                     Body { text: qsTr("Your terminal is ready behind this window. Pick a way in:") }
-                    RowLayout {
-                        spacing: 10
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: 2
+                        columnSpacing: 10
+                        rowSpacing: 6
+                        // Not while [queue] is off, or in a remote window
+                        // (the queue there is opened per host).
+                        readonly property bool offersQueue: config.queueEnabled && !remoteHelper.isRemote
                         KeyButton {
                             id: filesButton
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: implicitWidth
                             text: qsTr("Open a project…")
                             onClicked: { dialog.finish(); dialog.openFiles() }
                         }
                         Note { text: qsTr("Files panel (Ctrl+Shift+E): browse to a folder and open a terminal there.") }
-                    }
-                    RowLayout {
-                        spacing: 10
                         KeyButton {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: implicitWidth
                             text: qsTr("Recall a session…")
                             onClicked: { dialog.finish(); dialog.recallSession() }
                         }
                         Note { text: qsTr("Pick up an earlier agent conversation (Ctrl+Shift+S).") }
+                        KeyButton {
+                            objectName: "onboardingQueue"
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: implicitWidth
+                            visible: parent.offersQueue
+                            text: qsTr("Open the Queue…")
+                            onClicked: { dialog.finish(); dialog.openQueue() }
+                        }
+                        Note {
+                            visible: parent.offersQueue
+                            text: qsTr("For bigger work (Ctrl+Shift+Q): plan it with an agent. Each item is built in its own git worktree, checked, reviewed by a second model, then left for you to accept.")
+                        }
                     }
                     Label {
                         Layout.topMargin: 6

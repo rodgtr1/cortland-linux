@@ -256,6 +256,8 @@ Item {
     function removePane(paneId, userInitiated) {
         const closing = views[paneId]
         if (closing && closing.isTerminal) closing.closeSession()
+        // By hand, and asked about: its unsaved edits aren't kept.
+        if (closing && closing.isEditorPane && closing.modified && userInitiated) closing.document.discardUnsaved()
         for (let i = 0; i < panes.count; ++i) {
             if (panes.get(i).entryId === paneId) {
                 panes.remove(i)
@@ -301,6 +303,9 @@ Item {
     function cycleFocus(step) {
         focusPane(paneLayout.cycle(tree, activePane, step))
     }
+
+    // The tab, or the window, is closing and the person chose not to save.
+    function discardUnsaved() { for (const v of unsavedEditors()) v.document.discardUnsaved() }
 
     function closeAllSessions() {
         for (const id of paneLayout.panes(tree)) {

@@ -6,6 +6,7 @@
 #include "../gitservice.h"
 #include "../workspacebackend.h"
 
+#include <QCoreApplication>
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -38,6 +39,14 @@ EditorDocument::EditorDocument(QObject* parent) : QObject(parent), m_highlighter
     };
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, changed);
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, changed);
+    m_recoveryTimer.setSingleShot(true);
+    m_recoveryTimer.setInterval(2000);
+    connect(&m_recoveryTimer, &QTimer::timeout, this, &EditorDocument::saveRecovery);
+    // Quitting without a question, as on SIGTERM, keeps the last edits too.
+    connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
+        saveRecovery();
+        editorrecovery::flush();
+    });
     if (WorkspaceBackend* b = WorkspaceBackend::current(); b && b->isRemote()) {
         connect(b, &WorkspaceBackend::reconnected, this, [this] {
             if (!m_path.isEmpty() && m_liveReload) checkExternal();
@@ -46,6 +55,7 @@ EditorDocument::EditorDocument(QObject* parent) : QObject(parent), m_highlighter
 }
 
 EditorDocument::~EditorDocument() {
+    releaseRecovery();
     if (m_remoteWatchId != 0) {
         backend()->removeWatch(m_remoteWatchId);
         m_remoteWatchId = 0;
@@ -82,6 +92,14 @@ void EditorDocument::setTextDocument(QQuickTextDocument* quick) {
     if (doc) {
         connect(doc, &QTextDocument::modificationChanged, this, &EditorDocument::modifiedChanged);
         connect(doc, &QTextDocument::blockCountChanged, this, &EditorDocument::lineCountChanged);
+        // Not restarted by each edit, so steady typing is written as it goes.
+        connect(doc, &QTextDocument::contentsChanged, this, [this] {
+            if (!m_recoveryPath.isEmpty() && !m_recoveryTimer.isActive()) m_recoveryTimer.start();
+        });
+        // Saved, reloaded, or undone back to the file.
+        connect(doc, &QTextDocument::modificationChanged, this, [this](bool modified) {
+            if (!modified) removeRecovery();
+        });
     }
     emit textDocumentChanged();
     if (doc && !m_pendingPath.isEmpty()) open(std::exchange(m_pendingPath, {}));
@@ -154,6 +172,7 @@ bool EditorDocument::open(const QString& path) {
         const QString cleanPath = QDir::cleanPath(path);
         const QString root = QFileInfo(cleanPath).absolutePath();
         const quint64 gen = ++m_openGen;
+        releaseRecovery();
         m_path = cleanPath;
         m_opening = true;
         setLoadError({});
@@ -238,6 +257,7 @@ bool EditorDocument::open(const QString& path) {
         setLoadError(tr("%1 is a binary file.").arg(info.fileName()));
         return false;
     }
+    releaseRecovery();
     setLoadError({});
     const bool writable = info.isWritable();
     const uint uid = info.ownerId();
@@ -254,9 +274,11 @@ bool EditorDocument::open(const QString& path) {
     doc->setPlainText(m_contents.text);
     doc->clearUndoRedoStacks();
     doc->setModified(false);
+    m_recoveryPath = info.canonicalFilePath();
     emit pathChanged();
     emit modifiedChanged();
     watch();
+    findRecovery();
     return true;
 }
 
@@ -380,6 +402,7 @@ bool EditorDocument::openImage(const QString& path) {
     const std::optional<imagepreview::Info> image = imagepreview::read(path);
     if (!image) return false;
     ++m_openGen;  // a remote read still in flight no longer applies
+    releaseRecovery();
     m_image = image;
     ++m_imageRevision;
     m_path = info.absoluteFilePath();
@@ -470,7 +493,95 @@ bool EditorDocument::reload() {
     doc->setModified(false);
     setExternalChange(false);
     emit reloaded();
+    findRecovery();
     return true;
+}
+
+// --- crash recovery ---------------------------------------------------------------------
+
+editorrecovery::Snapshot EditorDocument::currentSnapshot() {
+    if (m_recoveryFile.isEmpty()) m_recoveryFile = editorrecovery::claim(m_recoveryPath);
+    m_recoveryRevision = document()->revision();
+    return {m_recoveryFile, m_recoveryPath, m_stamp, QDateTime::currentDateTimeUtc(), text()};
+}
+
+// Writes the unsaved text, unless it's written already or was discarded.
+void EditorDocument::saveRecovery() {
+    m_recoveryTimer.stop();
+    if (m_recoveryPath.isEmpty() || !modified() || document()->revision() == m_recoveryRevision) return;
+    editorrecovery::write(currentSnapshot());
+}
+
+void EditorDocument::removeRecovery() {
+    m_recoveryTimer.stop();
+    m_recoveryRevision = -1;
+    if (m_recoveryFile.isEmpty()) return;
+    editorrecovery::remove(m_recoveryFile);
+    editorrecovery::release(std::exchange(m_recoveryFile, {}));
+}
+
+// This editor is done with its file. Unsaved edits that nobody discarded stay
+// on disk, for the next editor of it to offer.
+void EditorDocument::releaseRecovery() {
+    saveRecovery();
+    if (!m_recoveryFile.isEmpty()) editorrecovery::release(std::exchange(m_recoveryFile, {}));
+    m_recoveryPath.clear();
+    m_recoveryRevision = -1;
+    setOffered({});
+}
+
+void EditorDocument::setOffered(std::optional<editorrecovery::Snapshot> offered) {
+    if (!offered && !m_offered) return;
+    m_offered = std::move(offered);
+    emit recoveryChanged();
+}
+
+// Offers the newest edits left for this file. Those the file has by now are of
+// no use, and go.
+void EditorDocument::findRecovery() {
+    if (m_recoveryPath.isEmpty() || m_readOnly) return;
+    const QString now = text();
+    const bool clean = !modified();
+    for (const editorrecovery::Snapshot& s : editorrecovery::orphans(m_recoveryPath)) {
+        if (!clean || s.text != now) {
+            setOffered(s);
+            return;
+        }
+        editorrecovery::remove(s.file);
+    }
+    setOffered({});
+}
+
+bool EditorDocument::recover() {
+    if (!m_offered || m_readOnly || !document()) return false;
+    const editorrecovery::Snapshot found = *m_offered;
+    setOffered({});
+    emit aboutToReload();
+    replaceAll(found.text);
+    if (modified()) {
+        const bool changed = editorfile::changedSince(found.base, m_stamp);
+        if (changed) m_stamp = found.base;
+        // The one found goes only once this editor's own has the same text.
+        if (editorrecovery::writeNow(currentSnapshot())) editorrecovery::remove(found.file);
+        if (changed && m_liveReload) setExternalChange(true);
+    } else {
+        editorrecovery::remove(found.file);  // saved since, by hand
+    }
+    emit reloaded();
+    return true;
+}
+
+void EditorDocument::discardRecovery() {
+    if (!m_offered) return;
+    editorrecovery::remove(m_offered->file);
+    setOffered({});
+    findRecovery();  // an older one, from another window
+}
+
+void EditorDocument::discardUnsaved() {
+    if (!modified()) return;
+    removeRecovery();
+    m_recoveryRevision = document()->revision();
 }
 
 void EditorDocument::keepMine() {

@@ -128,6 +128,7 @@ HEADERS += \
     src/editor/formatter.h \
     src/editor/markdownreader.h \
     src/editor/editordocument.h \
+    src/editor/recovery.h \
     src/editor/linegutter.h \
     tools/telemetrycore.h
 
@@ -237,6 +238,7 @@ SOURCES += \
     src/editor/formatter.cpp \
     src/editor/markdownreader.cpp \
     src/editor/editordocument.cpp \
+    src/editor/recovery.cpp \
     src/editor/linegutter.cpp \
     tools/telemetrycore.cpp
 
