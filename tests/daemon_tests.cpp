@@ -14549,6 +14549,7 @@ private slots:
         r.q.rig.write(QStringLiteral("go"), "");
         QTRY_COMPARE_WITH_TIMEOUT(r.item(id)->verdict, QStringLiteral("needs_you"), 40000);
         QCOMPARE(r.item(id)->verdictText, QStringLiteral("The reviewer couldn't start: Tab limit (20) reached; close a tab first"));
+        QCOMPARE(r.item(id)->verdictGiven, QStringLiteral("none"));
         QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("review")), 5000);
     }
 
@@ -16970,7 +16971,21 @@ private slots:
     // A reviewer that changes what it reviews (here: commits on the branch
     // and leaves a new file) doesn't get its verdict acted on, even with
     // review: accept: the item is yours, and says why.
+    void queueReviewerChangesAreNotActedOn_data() {
+        QTest::addColumn<QByteArray>("does");  // the reviewer, in the item's worktree
+        QTest::addColumn<QString>("change");
+        QTest::addColumn<QString>("held");
+        QTest::newRow("commits and a file")
+            << QByteArray("echo fixed >\"$wt/fixed.txt\"\n"
+                          "git -C \"$wt\" add fixed.txt && git -C \"$wt\" -c user.name=t -c user.email=t@t commit -qm mine\n"
+                          "echo scratch >\"$wt/notes.txt\"\n")
+            << "1 new commit; modified: notes.txt" << "files_changed";
+        QTest::newRow("another checkout") << QByteArray("git -C \"$wt\" checkout -q --detach\n") << "modified: (HEAD)" << "other_checkout";
+    }
     void queueReviewerChangesAreNotActedOn() {
+        QFETCH(QByteArray, does);
+        QFETCH(QString, change);
+        QFETCH(QString, held);
         ReviewRig r;
         if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
         wire(r.q.rig);
@@ -16983,9 +16998,7 @@ private slots:
                       "wt=$(printf '%s' \"$show\" | grep -o '\"worktree\": *\"[^\"]*\"' | head -1 | sed 's/.*: *\"//; s/\"$//')\n"
                       "br=$(printf '%s' \"$show\" | grep -o '\"branch\": *\"[^\"]*\"' | head -1 | sed 's/.*: *\"//; s/\"$//')\n"
                       "[ -d \"$wt\" ] || git worktree add -q \"$wt\" \"$br\"\n"
-                      "echo fixed >\"$wt/fixed.txt\"\n"
-                      "git -C \"$wt\" add fixed.txt && git -C \"$wt\" -c user.name=t -c user.email=t@t commit -qm mine\n"
-                      "echo scratch >\"$wt/notes.txt\"\n"
+                      + does +
                       "\"$CTL\" queue verdict \"$id\" accept 'Looks right.' >>\"$d/verdict.out\" 2>&1\n"
                       "sleep 60\n");
         r.add(QStringLiteral("qrevc"));
@@ -16997,8 +17010,7 @@ private slots:
         QCOMPARE(it.state, queue::State::Review);  // not accepted
         QCOMPARE(it.verdict, QStringLiteral("needs_you"));
         QVERIFY2(it.verdictText.startsWith(
-                     QStringLiteral("The reviewer changed the worktree (1 new commit; modified: notes.txt), so its "
-                                    "verdict (approved) isn't acted on.")),
+                     QStringLiteral("The reviewer changed the worktree (%1), so its verdict (approved) isn't acted on.").arg(change)),
                  qPrintable(it.verdictText));
         // The daemon saves the verdict before the CLI writes its reply.
         QTRY_VERIFY_WITH_TIMEOUT(r.q.rig.read(QStringLiteral("verdict.out")).contains("for_you"), 5000);
@@ -17006,6 +17018,14 @@ private slots:
         QCOMPARE(last.value(QStringLiteral("action")).toString(), QStringLiteral("for_you"));
         QVERIFY(last.value(QStringLiteral("not_acted_on")).toBool());
         QVERIFY(last.value(QStringLiteral("text")).toString().endsWith(QStringLiteral("Looks right.")));
+        // Why, in fields, and what you're asked says so.
+        QCOMPARE(it.verdictGiven, QStringLiteral("accept"));
+        QCOMPARE(it.verdictHeld, held);
+        QCOMPARE(last.value(QStringLiteral("said")).toString(), QStringLiteral("Looks right."));
+        const QJsonObject ask = r.show(QStringLiteral("qrevc")).value(QStringLiteral("ask")).toObject();
+        QCOMPARE(ask.value(QStringLiteral("kind")).toString(), QStringLiteral("approved"));
+        QVERIFY(ask.value(QStringLiteral("why")).toString().contains(held == QLatin1String("files_changed") ? QStringLiteral("its files changed")
+                                                                                                            : QStringLiteral("switched to another version")));
         // The card says so, and so does the task file.
         const QJsonObject view = queue::panelView({queue::toJson(it)}, {}, 0);
         bool onCard = false;
@@ -17082,6 +17102,25 @@ private slots:
                  qPrintable(it.verdictText));
         QCOMPARE(last.value(QStringLiteral("action")).toString(), QStringLiteral("for_you"));
         QVERIFY(last.value(QStringLiteral("not_acted_on")).toBool());
+        // Why, in fields; and what you're asked, from the list, with the
+        // whole review and the pictures the worker left.
+        QCOMPARE(it.verdictGiven, QString::fromUtf8(verdict));
+        QCOMPARE(it.verdictHeld, found.startsWith(QLatin1String("Weakened")) ? QStringLiteral("tests_removed") : QStringLiteral("tests_unchecked"));
+        QVERIFY(QDir().mkpath(queue::evidenceDir(w.r.q.qdir, w.id)));
+        for (const char* name : {"a.png", "b.png", "c.txt"}) {
+            QFile f(queue::evidenceDir(w.r.q.qdir, w.id) + QLatin1Char('/') + QLatin1String(name));
+            QVERIFY(f.open(QIODevice::WriteOnly) && f.write("x") == 1);
+        }
+        const QJsonArray listed = w.r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_list")}, {QStringLiteral("cwd"), w.r.q.root}})
+                                      .value(QStringLiteral("result")).toObject().value(QStringLiteral("items")).toArray();
+        QJsonObject ask;
+        for (const QJsonValue& v : listed)
+            if (v[QStringLiteral("id")].toString() == w.id) ask = v[QStringLiteral("ask")].toObject();
+        QCOMPARE(ask, w.r.show(w.id).value(QStringLiteral("ask")).toObject());
+        QCOMPARE(ask.value(QStringLiteral("kind")).toString(), QStringLiteral("approved"));
+        QCOMPARE(ask.value(QStringLiteral("pictures")).toInt(), 2);
+        QCOMPARE(ask.value(QStringLiteral("full")), last.value(QStringLiteral("text")));
+        QVERIFY(ask.value(QStringLiteral("why")).toString().startsWith(QStringLiteral("Why you: ")));
         QTRY_VERIFY_WITH_TIMEOUT(w.r.needsYou(w.id, QStringLiteral("review")), 5000);
         for (const QString& f : it.followups) QCOMPARE(w.r.item(f)->state, queue::State::Draft);  // not acted on
         // Your own Accept always works.
@@ -17317,6 +17356,7 @@ private slots:
         turn();
         QTRY_VERIFY_WITH_TIMEOUT(r.item(QStringLiteral("qnuda"))->verdict == QLatin1String("needs_you"), 10000);
         QVERIFY(r.item(QStringLiteral("qnuda"))->verdictText.contains(QStringLiteral("turn ended twice")));
+        QCOMPARE(r.item(QStringLiteral("qnuda"))->verdictGiven, QStringLiteral("none"));
         QCOMPARE(r.taskFile(QStringLiteral("qnuda")).count(QStringLiteral("Your turn ended without a verdict.")), reminded);
     }
 
@@ -23673,6 +23713,12 @@ private slots:
                                        .toArray().first().toObject().value(QStringLiteral("pane_id")).toString();
         QCOMPARE(review.value(QStringLiteral("pane_id")).toString(), workerPane);
         QTRY_VERIFY_WITH_TIMEOUT(!r.item(it.id)->verdict.isEmpty(), 15000);
+        // Its reviewer left it to you: not a held approval, and what you're
+        // asked has its words.
+        QCOMPARE(r.item(it.id)->verdictGiven, QStringLiteral("needs_you"));
+        QVERIFY(r.item(it.id)->verdictHeld.isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(r.show(it.id).value(QStringLiteral("ask")).toObject().value(QStringLiteral("said")).toString(),
+                                  QStringLiteral("Look at it yourself."), 5000);
     }
 
     // Recorded as Cortland's only once settings.json is written: a write

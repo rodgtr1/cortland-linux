@@ -579,6 +579,11 @@ QString stepLine(const QJsonObject& now, qint64 nowMs) {
     return out;
 }
 
+QString waitingForYou(const QJsonObject& now, qint64 nowMs) {
+    const qint64 own = ownTime(now, nowMs);
+    return QStringLiteral("Waiting for you") + (own < 0 ? QString() : QStringLiteral(" · ") + stepTime(own));
+}
+
 QString stepHeadline(const QJsonObject& now, qint64 nowMs) {
     if (now.isEmpty()) return {};
     const qint64 began = msOf(str(now, "began"));

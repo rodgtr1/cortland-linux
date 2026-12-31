@@ -7991,6 +7991,127 @@ private slots:
         QCOMPARE(l["summary"].toString(), closed);
     }
 
+    // What the person is asked of a review that's theirs, from the fields.
+    void reviewAskSaysWhatToDo_data() {
+        QTest::addColumn<QJsonObject>("more");  // over an item in review, its checks passed
+        QTest::addColumn<int>("pictures");
+        QTest::addColumn<QString>("kind");      // empty: nothing is asked
+        QTest::addColumn<QString>("headline");
+        QTest::addColumn<QString>("todo");
+        QTest::addColumn<QString>("said");
+        QTest::addColumn<QString>("why");
+        const QString right = "Does this look right to you?", ok = "Is this OK to accept?";
+        const QString look = "The work is finished and the reviewer approved it. Look at the pictures, then accept it or say what to change.";
+        const QString over = "The work is finished and the reviewer approved it. Look over the changes, then accept it or say what to change.";
+        const QString plain = "The work is finished. Look it over, then accept it or say what to change.";
+        const QString decide = "The work is finished, but the reviewer wants you to decide:";
+        const auto left = [](const char* given, const char* held = "") {
+            QJsonObject o{{"verdict", "needs_you"}, {"verdict_text", "Its words."}};
+            if (*given) o["verdict_given"] = given;
+            if (*held) o["verdict_held"] = held;
+            return o;
+        };
+        const QString removed = "Why you: it removes some of the project's automatic tests, so an agent can't accept it alone.";
+        QTest::newRow("approved, pictures") << QJsonObject{{"verdict", "accept"}} << 4 << "approved" << right << look << "" << "";
+        QTest::newRow("approved") << QJsonObject{{"verdict", "accept"}} << 0 << "approved" << ok << over << "" << "";
+        QTest::newRow("approved with follow-ups") << QJsonObject{{"verdict", "follow_ups"}} << 0 << "approved" << ok << over << "" << "";
+        QTest::newRow("tests removed, pictures") << left("accept", "tests_removed") << 4 << "approved" << right << look << "" << removed;
+        QTest::newRow("tests removed") << left("follow_ups", "tests_removed") << 0 << "approved" << ok << over << "" << removed;
+        QTest::newRow("tests unchecked") << left("accept", "tests_unchecked") << 0 << "approved" << ok << over << ""
+            << "Why you: Cortland couldn't check whether it removes tests, so an agent can't accept it alone.";
+        QTest::newRow("files changed") << left("accept", "files_changed") << 0 << "approved" << ok << over << ""
+            << "Why you: its files changed while it was being reviewed, so an agent can't accept it alone.";
+        QTest::newRow("another checkout") << left("accept", "other_checkout") << 1 << "approved" << right << look << ""
+            << "Why you: its folder was switched to another version of the code during the review, so an agent can't accept it alone.";
+        QTest::newRow("left to you") << left("needs_you") << 0 << "asks" << ok << decide << "Its words." << "";
+        QTest::newRow("left to you, files changed") << left("needs_you", "files_changed") << 2 << "asks" << right << decide << "Its words." << "";
+        QTest::newRow("send back") << QJsonObject{{"verdict", "send_back"}, {"verdict_text", "Fix it."}} << 4 << "send_back"
+                                   << "Agent says send it back" << "" << "" << "";
+        QTest::newRow("send back, files changed") << left("send_back", "files_changed") << 0 << "send_back" << "Agent says send it back" << "" << "" << "";
+        QTest::newRow("no reviewer") << QJsonObject{} << 0 << "unreviewed" << ok << plain << "" << "";
+        QTest::newRow("no checks, no reviewer") << QJsonObject{{"checks", "none"}} << 3 << "unreviewed" << right << plain << "" << "";
+        QTest::newRow("its reviewer couldn't start") << left("none") << 0 << "unreviewed" << ok << plain << "" << "";
+        QTest::newRow("from before") << left("") << 0 << "before" << ok << plain << "" << "";
+        QTest::newRow("being reviewed") << QJsonObject{{"agent_review", "reviewing"}} << 0 << "" << "" << "" << "" << "";
+        QTest::newRow("its lead has it") << QJsonObject{{"verdict", "send_back"}, {"lead_asked", "2026-12-27T10:00:00Z"}} << 0 << "" << "" << "" << "" << "";
+        QTest::newRow("checks failed") << QJsonObject{{"checks", "fail"}} << 0 << "" << "" << "" << "" << "";
+        QTest::newRow("stopped at its limit") << QJsonObject{{"checks", ""}, {"timed_out", "2h"}} << 0 << "" << "" << "" << "" << "";
+        QTest::newRow("no report") << QJsonObject{{"checks", ""}} << 0 << "" << "" << "" << "" << "";
+        QTest::newRow("accepted") << QJsonObject{{"state", "done"}, {"verdict", "accept"}} << 0 << "" << "" << "" << "" << "";
+    }
+    void reviewAskSaysWhatToDo() {
+        QFETCH(QJsonObject, more);
+        QFETCH(int, pictures);
+        QJsonObject item{{"id", "qone1"}, {"state", "review"}, {"checks", "pass"}, {"review_round", 2}};
+        for (auto i = more.begin(); i != more.end(); ++i) item[i.key()] = i.value();
+        const QJsonObject ask = reviewAsk(item, {}, pictures);
+        for (const char* k : {"kind", "headline", "todo", "said", "why"}) {
+            QTEST(ask[k].toString(), k);
+        }
+        // Words nobody new to the queue would know.
+        static const QRegularExpression words("verdict|assertion|weaken|acted on|sign-?off|\\bspec\\b|the bar", QRegularExpression::CaseInsensitiveOption);
+        for (const char* k : {"headline", "todo", "why", "more"}) QVERIFY2(!ask[k].toString().contains(words), k);
+        QCOMPARE(ask["pictures"].toInt(), ask.isEmpty() || ask["kind"] == "send_back" ? 0 : pictures);
+        // The item's line, or its whole text once the reviews have this round's.
+        QCOMPARE(ask["full"].toString(), ask.isEmpty() ? QString() : item["verdict_text"].toString());
+        if (item["verdict"].toString().isEmpty() || ask.isEmpty()) return;
+        const auto entry = [&](int round, const QString& text) {
+            return QJsonObject{{"round", round}, {"verdict", item["verdict"]}, {"text", text}, {"said", "Its own."}};
+        };
+        const QJsonObject lead{{"round", 2}, {"verdict", ""}, {"by", "lead"}, {"text", "The lead's."}};
+        const QJsonObject whole = reviewAsk(item, {entry(1, "Old."), entry(2, "All.\n\nOf it."), lead}, pictures);
+        QCOMPARE(whole["full"].toString(), QString("All.\n\nOf it."));
+        QCOMPARE(whole["said"].toString(), ask["kind"] == "asks" ? QString("Its own.") : QString());
+        QCOMPARE(reviewAsk(item, {entry(1, "Old.")}, pictures)["full"].toString(), ask["full"].toString());
+    }
+    // The lead's note is kept cut short; the ask has all of it.
+    void reviewAskHasTheLeadsWholeNote() {
+        const QString text = QString("The cache wasn't in the plan. ").repeated(40).trimmed();
+        QJsonObject item{{"state", "review"}, {"checks", "pass"}, {"verdict", "send_back"},
+                         {"lead_note", "The lead escalated: " + shortReason(text, kLeadNoteMax)}};
+        const QJsonArray reviews{QJsonObject{{"round", 1}, {"verdict", ""}, {"by", "lead"}, {"action", "lead_escalated"}, {"text", text}}};
+        QCOMPARE(reviewAsk(item, reviews, 0)["lead"].toString(), "The lead escalated: " + text);
+        item["lead_note"] = "Not asked the lead: its pane is closed";
+        QCOMPARE(reviewAsk(item, reviews, 0)["lead"], item["lead_note"]);
+    }
+    // Why a review didn't count is kept on the item with what the reviewer
+    // said, and goes with that review.
+    void heldReviewIsKeptInFields() {
+        Item it = *parseItem(QStringLiteral("---\ntitle: X\nstate: review\n---\nDo it.\n"), QStringLiteral("q7k2m"));
+        QCOMPARE(heldBecause(it, false, {}), QString("tests_unchecked"));
+        recordWeakened(it, "abc", {"3 fewer assertions in a.cpp"}, "too big");
+        QCOMPARE(heldBecause(it, false, {}), QString("tests_removed"));
+        QCOMPARE(heldBecause(it, true, {"a.txt"}), QString("files_changed"));
+        QCOMPARE(heldBecause(it, true, {"a.txt", kOtherCheckout}), QString("other_checkout"));
+        it.verdict = "needs_you";
+        it.verdictGiven = "accept";
+        it.verdictHeld = "tests_removed";
+        const Item back = *parseItem(renderItem(it), it.id);
+        QCOMPARE(back.verdictGiven, it.verdictGiven);
+        QCOMPARE(back.verdictHeld, it.verdictHeld);
+        QCOMPARE(toJson(back)["verdict_held"].toString(), QString("tests_removed"));
+        for (const Event e : {Event::SendBack, Event::Recheck, Event::Retry}) {
+            Item next = back;
+            QVERIFY(apply(next, e));
+            QVERIFY(next.verdictGiven.isEmpty() && next.verdictHeld.isEmpty());
+        }
+    }
+    // The status under the title: how long it has waited for the person, not
+    // the whole run's time, and not what's still an agent's.
+    void aReviewWaitsForYou() {
+        const qint64 now = QDateTime::fromString("2026-12-30T12:00:00Z", Qt::ISODate).toMSecsSinceEpoch();
+        QJsonObject item{{"id", "qone1"}, {"title", "One"}, {"state", "review"}, {"checks", "pass"}, {"verdict", "accept"},
+                         {"step", QJsonObject{{"text", "Waiting for you to decide"}, {"round", 2},
+                                              {"since", "2026-12-30T11:48:00Z"}, {"began", "2026-12-30T09:00:00Z"}}}};
+        const auto card = [&] { return panelView({item}, {}, now)["needs"].toArray().first().toObject(); };
+        QCOMPARE(card()["headline"].toString(), QString("Waiting for you \u00b7 12m"));
+        QCOMPARE(card()["ask"].toObject()["kind"].toString(), QString("approved"));  // an older cortlandd's says it too
+        item["ask"] = QJsonObject{{"kind", "asks"}, {"headline", "cortlandd's"}};
+        QCOMPARE(card()["ask"], item["ask"]);
+        item.remove("step");
+        QCOMPARE(card()["headline"].toString(), QString("Waiting for you"));
+    }
+
     void modelNameIsItsShortOne() {
         QCOMPARE(modelName("gemini-4-neon-medium"), QString("Neon"));
         QCOMPARE(modelName("claude-opus-5-5"), QString("Opus"));

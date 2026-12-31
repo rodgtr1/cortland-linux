@@ -195,6 +195,8 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     it->reviewModel = queue::reviewerModel(argv);
     it->verdict.clear();
     it->verdictText.clear();
+    it->verdictGiven.clear();
+    it->verdictHeld.clear();
     it->followups.clear();
     queue::saveItem(qdir, *it);
     queue::noteTimelineEvent(qdir, id, {{QStringLiteral("event"), QStringLiteral("review_started")}});
@@ -276,6 +278,7 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
                 const QString why = resp.value(QStringLiteral("error")).toString();
                 fresh->verdict = queue::verdictName(queue::Verdict::NeedsYou);
                 fresh->verdictText = QStringLiteral("The reviewer couldn't start: %1").arg(why);
+                fresh->verdictGiven = QStringLiteral("none");
                 fresh->reviewModel.clear();  // no agent reviewed it
                 queue::saveItem(qdir, *fresh);
                 if (m_tasks.contains(taskId))
@@ -512,6 +515,8 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
                 held = queue::weakenedHold(*fresh, c.now.head);
             const QJsonObject list = claims ? claims->kept : QJsonObject();
             QJsonObject out;
+            fresh->verdictGiven = queue::verdictName(verdict);
+            if (!held.isEmpty() || !changed.isEmpty()) fresh->verdictHeld = queue::heldBecause(*fresh, !changed.isEmpty(), files);
             if (!held.isEmpty()) {
                 // The reviewer's words go in last, as they are ('%' and all).
                 const QString whole = (fresh->weakenedFound.isEmpty()
@@ -520,7 +525,7 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
                                       QStringLiteral(", so its verdict (%1) isn't acted on.\n\n")
                                           .arg(queue::verdictLabel(queue::verdictName(verdict))) +
                                       text + QStringLiteral("\n\n") + held;
-                out = queueApplyVerdict(root, *fresh, queue::Verdict::NeedsYou, whole, by, held, QString(), list);
+                out = queueApplyVerdict(root, *fresh, queue::Verdict::NeedsYou, whole, by, held, QString(), list, text);
             } else if (changed.isEmpty()) {
                 out = queueApplyVerdict(root, *fresh, verdict, text, by, QString(), c.now.head, list);
             } else {
@@ -528,7 +533,7 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
                 reason[0] = reason[0].toUpper();
                 const QString whole = QStringLiteral("%1, so its verdict (%2) isn't acted on.\n\n%3")
                                           .arg(reason, queue::verdictLabel(queue::verdictName(verdict)), text);
-                out = queueApplyVerdict(root, *fresh, queue::Verdict::NeedsYou, whole, by, changed, QString(), list);
+                out = queueApplyVerdict(root, *fresh, queue::Verdict::NeedsYou, whole, by, changed, QString(), list, text);
                 out[QStringLiteral("changed")] = changed;
             }
             if (claims) queue::noteClaims(out, *claims);
@@ -538,7 +543,7 @@ void DaemonServer::queueVerdict(IpcConnection* conn, const QJsonObject& r, const
 
 QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& item, queue::Verdict verdict,
                                             const QString& text, const QString& by, const QString& forYou,
-                                            const QString& head, const QJsonObject& claims) {
+                                            const QString& head, const QJsonObject& claims, const QString& said) {
     const QString qdir = queue::queueDir(root);
     const queue::ReviewMode mode = queue::reviewModeOf(item, m_config ? m_config->queueReview() : QString());
     const int maxRounds = m_config ? m_config->queueMaxReviewRounds() : 2;
@@ -546,6 +551,7 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
     const QList<queue::Item> items = queue::loadItems(qdir);
     item.verdict = queue::verdictName(verdict);
     item.verdictText = queue::shortReason(text, 2000);
+    if (item.verdictGiven.isEmpty()) item.verdictGiven = QStringLiteral("none");  // Cortland's own, not a reviewer's
     item.followups = queue::followupsOf(item, [&](const QString& fid) -> const queue::Item* {
         for (const queue::Item& x : items)
             if (x.id == fid) return &x;
@@ -610,7 +616,7 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
                                   : QStringLiteral("the lead sent it back %1 times already; the next round is yours").arg(leadSent);
             item.leadNote = (leadSent == 1 ? QStringLiteral("The lead sent it back once already. Its note: ")
                                            : QStringLiteral("The lead sent it back %1 times already. Its last note: ").arg(leadSent)) +
-                            queue::shortReason(queue::lastLeadNote(reviews), 300);
+                            queue::shortReason(queue::lastLeadNote(reviews), queue::kLeadNoteMax);
         }
         if (!item.leadNote.isEmpty()) queue::saveItem(qdir, item);
     }
@@ -659,6 +665,7 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
     if (!item.reviewModel.isEmpty()) entry[QStringLiteral("review_model")] = item.reviewModel;
     if (acted == QLatin1String("for_you")) entry[QStringLiteral("why")] = d.why;
     if (!forYou.isEmpty()) entry[QStringLiteral("not_acted_on")] = true;
+    if (!said.isEmpty()) entry[QStringLiteral("said")] = said;
     if (!item.followups.isEmpty()) entry[QStringLiteral("followups")] = QJsonArray::fromStringList(item.followups);
     if (!readied.isEmpty()) entry[QStringLiteral("readied")] = QJsonArray::fromStringList(readied);
     reviews << entry;
@@ -770,6 +777,7 @@ void DaemonServer::queueReviewerEvent(const QString& root, taskboard::Task& t, t
                 question = e->text.trimmed();
                 break;
             }
+        item->verdictGiven = queue::verdictName(queue::Verdict::NeedsYou);
         queueApplyVerdict(root, *item, queue::Verdict::NeedsYou,
                           QStringLiteral("The reviewer asks: %1").arg(question.isEmpty() ? QStringLiteral("(no text)") : question),
                           label);
@@ -1494,7 +1502,7 @@ void DaemonServer::queueLeadDecide(IpcConnection* conn, const QString& action, c
                                                : QStringLiteral("That key isn't for the verdict %1 waits on now: reply with the "
                                                                 "command that verdict's message gives").arg(id)));
     if (action == QLatin1String("queue_escalate")) {
-        queueLeadFallback(root, item, QStringLiteral("The lead escalated: %1").arg(queue::shortReason(text, 300)),
+        queueLeadFallback(root, item, QStringLiteral("The lead escalated: %1").arg(queue::shortReason(text, queue::kLeadNoteMax)),
                           QStringLiteral("escalate"), QStringLiteral("lead"), text, reply);
         return conn->reply(qOk({{QStringLiteral("id"), id}, {QStringLiteral("escalated"), true},
                                 {QStringLiteral("note"),
@@ -1662,7 +1670,7 @@ void DaemonServer::queueLeadReplyIn(IpcConnection* conn, const QString& action, 
         return item->reason;
     }() : item->reason;
     if (!answer) {
-        queueLeadFallback(root, *item, QStringLiteral("The lead escalated: %1").arg(queue::shortReason(text, 300)),
+        queueLeadFallback(root, *item, QStringLiteral("The lead escalated: %1").arg(queue::shortReason(text, queue::kLeadNoteMax)),
                           QStringLiteral("escalate"), QStringLiteral("lead"), text, reply);
         return conn->reply(qOk({{QStringLiteral("id"), id}, {QStringLiteral("escalated"), true},
                                 {QStringLiteral("note"),

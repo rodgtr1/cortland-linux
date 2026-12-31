@@ -74,6 +74,7 @@ Rectangle {
     // What verified it, open at `what` it links to: checks, review, evidence or
     // report (the review box's links, Check output).
     function scrollToVerified(what) {
+        if (goToPictures(what)) return
         openSections = Object.assign({}, openSections, { verified: true, [what]: true })
         Qt.callLater(() => {
             const group = what === "checks" ? ranGroup : what === "review" ? reviewerGroup : workerGroup
@@ -84,22 +85,43 @@ Rectangle {
     }
     // One of its links: opens what it names under its line, or closes it.
     function toggleVerified(what) {
+        if (goToPictures(what)) return
         if (what === "checks") showOutput = !isOpen("checks")
         toggle(what)
     }
     // A section just opened, at the top of the view.
     function scrollToFold(fold) {
-        fold.settle()
+        if (fold.settle) fold.settle()
         foldsCol.forceLayout()
         midCol.forceLayout()
+        land(fold)
+        landing = fold
+        landed.restart()
+    }
+    function land(fold) {
         const top = fold.mapToItem(col, 0, 0).y + col.y - drawer.v.px(16)
         flick.contentY = Math.max(0, Math.min(Math.max(0, flick.contentHeight - flick.height), top))
     }
+    // What was just opened gets its full height a frame or two later: until
+    // then the view may be too short to scroll that far, so it goes on.
+    property Item landing: null
+    function landAgain() { if (landing && !flick.moving) land(landing) }
+    Timer { id: landed; interval: 300; onTriggered: drawer.landing = null }
     readonly property var verification: v.verificationOf(it, d)
     // The verdict's text where it's in view (sent back, it fills the feedback
     // box instead), and the exceptions that doesn't say already.
     readonly property string verdictSays: state_ !== "review" || (it.verdict === "send_back" && !it.lead_asked) ? "" : v.verdictToAnswer(it, d)
-    readonly property var exceptions: v.exceptionsOf(it, d, verdictSays)
+    readonly property var exceptions: v.exceptionsOf(it, d, (state_ === "review" && (it.ask || {}).full) || verdictSays)
+    // What you're asked of it, with the worker's pictures; they aren't in How
+    // this was verified then.
+    readonly property var ask: deciding ? v.askOf(it) : null
+    readonly property bool picturesUp: !!ask && evidenceImages.length > 0
+    // The evidence is only those pictures: a link to it goes to them.
+    function goToPictures(what) {
+        if (what !== "evidence" || !picturesUp || evidenceFiles.length > 0) return false
+        Qt.callLater(() => drawer.scrollToFold(askStrip))
+        return true
+    }
     readonly property string checksWhy: deciding && v.checksUnclear(it) ? v.checksWhy(explain) : ""
     readonly property var opened: Object.keys(openSections).filter(k => openSections[k])
     readonly property var evidenceImages: v.evidenceImages(d)
@@ -541,6 +563,8 @@ Rectangle {
         anchors.leftMargin: 1
         contentWidth: width
         contentHeight: Math.max(height, col.implicitHeight + 2 * col.y)
+        onContentHeightChanged: if (drawer.landing) Qt.callLater(drawer.landAgain)
+        onMovementStarted: drawer.landing = null
         boundsBehavior: Flickable.StopAtBounds
         clip: true
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
@@ -1300,12 +1324,23 @@ Rectangle {
                     visible: drawer.state_ === "review" && (drawer.deciding || !!drawer.v.verdict(drawer.it))
                     width: parent.width
                     spacing: drawer.v.px(10)
+                    QueueAsk {
+                        id: askStrip
+                        objectName: "queueDrawerAsk"
+                        width: parent.width
+                        qv: drawer.v
+                        ask: drawer.ask
+                        pictures: drawer.picturesUp ? drawer.evidenceImages : []
+                        openKey: drawer.v.textKey("drawer", drawer.it)
+                    }
                     QueueVerdict {
                         objectName: "queueDrawerVerdictBanner"
                         width: parent.width
                         qv: drawer.v
-                        verdict: drawer.state_ === "review" ? drawer.v.verdict(drawer.it) : ""
+                        verdict: drawer.state_ !== "review" || drawer.ask ? "" : drawer.v.stripVerdict(drawer.it)
                         signoff: drawer.verdictSays
+                        more: qsTr("Read the full review")
+                        openKey: drawer.v.textKey("drawer", drawer.it)
                     }
                     // Its lead has the verdict; or what the lead said of it.
                     Text {
@@ -1325,6 +1360,8 @@ Rectangle {
                         tone: drawer.v.cBlocked
                         glyph: "→"
                         signoff: drawer.v.leadNote(drawer.it, drawer.d)
+                        more: qsTr("Read the full note")
+                        openKey: drawer.v.textKey("drawer-lead", drawer.it)
                     }
                 }
             }
@@ -1401,6 +1438,7 @@ Rectangle {
                                 width: parent ? parent.width : 0
                                 qv: drawer.v
                                 exceptions: drawer.exceptions
+                                whole: true
                                 alarm: drawer.v.checksAlarm(drawer.it, drawer.d)
                             },
                             // Why its checks failed or aren't cleared, and the next
@@ -1507,61 +1545,18 @@ Rectangle {
                             opened: drawer.opened
                             onAsked: (what) => drawer.toggleVerified(what)
                             onFileAsked: (name) => drawer.v.openEvidenceNamed(drawer.d, name)
-                            // Its evidence: pictures as thumbnails in a wrapping
-                            // row, other files as links; a tap opens one.
+                            // Its evidence: pictures as thumbnails (unless they're
+                            // up with what you're asked), other files as links;
+                            // a tap opens one.
                             Column {
                                 objectName: "queueEvidence"
-                                visible: drawer.isOpen("evidence") && drawer.evidenceImages.length + drawer.evidenceFiles.length > 0
+                                visible: drawer.isOpen("evidence") && (drawer.picturesUp ? 0 : drawer.evidenceImages.length) + drawer.evidenceFiles.length > 0
                                 width: parent.width
                                 spacing: drawer.v.px(8)
-                                Flow {
-                                    visible: drawer.evidenceImages.length > 0
+                                QueueThumbs {
                                     width: parent.width
-                                    spacing: drawer.v.px(8)
-                                    Repeater {
-                                        model: drawer.evidenceImages
-                                        delegate: Column {
-                                            id: thumb
-                                            required property var modelData
-                                            objectName: "queueEvidenceThumb:" + modelData.name
-                                            width: drawer.v.px(120)
-                                            spacing: drawer.v.px(4)
-                                            Rectangle {
-                                                width: parent.width
-                                                height: drawer.v.px(80)
-                                                radius: 6
-                                                color: drawer.v.cLine
-                                                border.width: 1
-                                                border.color: thumbHover.hovered ? drawer.v.cRunning : drawer.v.cLine
-                                                clip: true
-                                                Image {
-                                                    anchors.fill: parent
-                                                    anchors.margins: 1
-                                                    source: drawer.v.fileUrl(thumb.modelData.path)
-                                                    sourceSize.width: drawer.v.px(240)
-                                                    fillMode: Image.PreserveAspectCrop
-                                                    asynchronous: true
-                                                    cache: false
-                                                }
-                                            }
-                                            Text {
-                                                width: parent.width
-                                                text: thumb.modelData.name
-                                                color: drawer.v.cSub
-                                                elide: Text.ElideMiddle
-                                                font.pixelSize: drawer.v.px(11)
-                                            }
-                                            HoverHandler { id: thumbHover; cursorShape: Qt.PointingHandCursor }
-                                            TapHandler {
-                                                gesturePolicy: TapHandler.ReleaseWithinBounds
-                                                onPressedChanged: drawer.v.press(pressed)
-                                                onTapped: drawer.v.openEvidence(thumb.modelData)
-                                            }
-                                            ToolTip.visible: thumbHover.hovered
-                                            ToolTip.delay: 600
-                                            ToolTip.text: thumb.modelData.path
-                                        }
-                                    }
+                                    qv: drawer.v
+                                    pictures: drawer.picturesUp ? [] : drawer.evidenceImages
                                 }
                                 Repeater {
                                     model: drawer.evidenceFiles

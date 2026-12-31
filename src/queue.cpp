@@ -54,7 +54,7 @@ const QStringList kItemKeys = {
     QStringLiteral("sandbox_allow"), QStringLiteral("review_by"), QStringLiteral("review"), QStringLiteral("weakened_tests"), QStringLiteral("reviewer"),
     QStringLiteral("weakened_scanned"), QStringLiteral("weakened_found"), QStringLiteral("weakened_note"), QStringLiteral("report_claims"),
     QStringLiteral("review_model"), QStringLiteral("review_pending"), QStringLiteral("review_started"), QStringLiteral("review_round"), QStringLiteral("verdict"),
-    QStringLiteral("verdict_text"), QStringLiteral("followups"), QStringLiteral("review_head"),
+    QStringLiteral("verdict_text"), QStringLiteral("verdict_given"), QStringLiteral("verdict_held"), QStringLiteral("followups"), QStringLiteral("review_head"),
     QStringLiteral("review_tree"), QStringLiteral("accepted_by"), QStringLiteral("accepted_commit"), QStringLiteral("pr_dismissed"), QStringLiteral("pr_dismissed_commit"), QStringLiteral("pr_url"),
     QStringLiteral("pr_branch"), QStringLiteral("pr_pushed"), QStringLiteral("published_commit"), QStringLiteral("published_at"), QStringLiteral("lead"), QStringLiteral("lead_conversation"), QStringLiteral("lead_workspace"), QStringLiteral("lead_discussion"), QStringLiteral("lead_asked"), QStringLiteral("lead_note"),
     QStringLiteral("lead_delivered"), QStringLiteral("unsent"), QStringLiteral("unsent_pane"), QStringLiteral("unsent_note"),
@@ -364,6 +364,8 @@ bool setItemField(Item& it, const QString& key, const QString& value, QString* e
     else if (key == QLatin1String("review_round")) it.reviewRound = qMax(0, v.toInt());
     else if (key == QLatin1String("verdict")) it.verdict = v;
     else if (key == QLatin1String("verdict_text")) it.verdictText = v;
+    else if (key == QLatin1String("verdict_given")) it.verdictGiven = v;
+    else if (key == QLatin1String("verdict_held")) it.verdictHeld = v;
     else if (key == QLatin1String("followups")) it.followups = listOf(value);
     else if (key == QLatin1String("review_head")) it.reviewHead = v;
     else if (key == QLatin1String("review_tree")) it.reviewTree = v;
@@ -454,6 +456,8 @@ QString itemField(const Item& it, const QString& key) {
     if (key == QLatin1String("review_round")) return it.reviewRound ? QString::number(it.reviewRound) : QString();
     if (key == QLatin1String("verdict")) return formatString(it.verdict);
     if (key == QLatin1String("verdict_text")) return formatString(it.verdictText);
+    if (key == QLatin1String("verdict_given")) return formatString(it.verdictGiven);
+    if (key == QLatin1String("verdict_held")) return formatString(it.verdictHeld);
     if (key == QLatin1String("followups")) return formatList(it.followups);
     if (key == QLatin1String("review_head")) return formatString(it.reviewHead);
     if (key == QLatin1String("review_tree")) return formatString(it.reviewTree);
@@ -656,6 +660,7 @@ QStringList limitAgentItem(Item& it) {
                          !it.reportClaims.isEmpty() || !it.reviewer.isEmpty() || !it.reviewModel.isEmpty() ||
                          !it.reviewPending.isEmpty() || !it.reviewStarted.isEmpty() ||
                          it.reviewRound != 0 || !it.verdict.isEmpty() || !it.verdictText.isEmpty() ||
+                         !it.verdictGiven.isEmpty() || !it.verdictHeld.isEmpty() ||
                          !it.followups.isEmpty() || !it.reviewHead.isEmpty() || !it.reviewTree.isEmpty() ||
                          !it.acceptedBy.isEmpty() || !it.acceptedCommit.isEmpty() || !it.leadAsked.isEmpty() || !it.leadNote.isEmpty() ||
                          !it.leadDelivered.isEmpty() || !it.unsent.isEmpty() ||
@@ -1012,6 +1017,8 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.reviewStarted.clear();
         it.verdict.clear();
         it.verdictText.clear();
+        it.verdictGiven.clear();
+        it.verdictHeld.clear();
         it.followups.clear();
         it.reviewHead.clear();
         it.reviewTree.clear();
@@ -1033,6 +1040,8 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.reviewStarted.clear();
         it.verdict.clear();
         it.verdictText.clear();
+        it.verdictGiven.clear();
+        it.verdictHeld.clear();
         it.followups.clear();
         it.reviewHead.clear();
         it.reviewTree.clear();
@@ -1068,6 +1077,8 @@ bool apply(Item& it, Event e, QString* error, const QString& reason, const QDate
         it.reviewRound = 0;
         it.verdict.clear();
         it.verdictText.clear();
+        it.verdictGiven.clear();
+        it.verdictHeld.clear();
         it.followups.clear();
         it.reviewHead.clear();
         it.reviewTree.clear();
@@ -2706,6 +2717,8 @@ QJsonObject toJson(const Item& it, bool body) {
     put("verdict", it.verdict);
     put("verdict_label", verdictLabel(it.verdict));
     put("verdict_text", it.verdictText);
+    put("verdict_given", it.verdictGiven);
+    put("verdict_held", it.verdictHeld);
     if (!it.followups.isEmpty()) o[QStringLiteral("followups")] = QJsonArray::fromStringList(it.followups);
     put("accepted_by", it.acceptedBy);
     put("accepted_commit", it.acceptedCommit);
@@ -3000,6 +3013,12 @@ QString reviewerChange(const QString& headBefore, const QString& headNow, const 
         }
     }
     return QStringLiteral("the reviewer changed the worktree (%1)").arg(what.join(QStringLiteral("; ")));
+}
+
+QString heldBecause(const Item& it, bool changed, const QStringList& files) {
+    if (changed)  // snapTree's name for the worktree being on something else than the branch
+        return files.contains(QLatin1String(kOtherCheckout)) ? QStringLiteral("other_checkout") : QStringLiteral("files_changed");
+    return it.weakenedFound.isEmpty() ? QStringLiteral("tests_unchecked") : QStringLiteral("tests_removed");
 }
 
 QStringList followupsOf(const Item& it, const Lookup& lookup) {
@@ -4752,6 +4771,12 @@ QJsonObject panelView(const QJsonArray& items, const QJsonArray& stacks, qint64 
                                        : dotOf(r);
         s[QStringLiteral("status")] = statusOf(s);
         if (s.contains(QStringLiteral("step"))) s[QStringLiteral("headline")] = statusOf(s, true);
+        // cortlandd's; from an older one, what the item says of it.
+        if (!s.contains(QStringLiteral("ask")))
+            if (const QJsonObject ask = reviewAsk(s, s.value(QStringLiteral("reviews")).toArray(), 0); !ask.isEmpty())
+                s[QStringLiteral("ask")] = ask;
+        if (s.contains(QStringLiteral("ask")))
+            s[QStringLiteral("headline")] = waitingForYou(s.value(QStringLiteral("step")).toObject(), nowMs);
         s[QStringLiteral("where")] = str(s, "stack").isEmpty() ? QStringLiteral("Loose item") : stackTitle(str(s, "stack"));
         if (const QString pr = itemPrLabel(id); !pr.isEmpty()) s[QStringLiteral("pr_label")] = pr;
         s[QStringLiteral("worker_short")] = workerOf(s);

@@ -102,6 +102,9 @@ QString stepTime(qint64 ms);
 QString stepLine(const QJsonObject& now, qint64 nowMs);
 // "Fixing what the reviewer found · round 3 · 2h 19m so far".
 QString stepHeadline(const QJsonObject& now, qint64 nowMs);
+// An item that's yours to decide: "Waiting for you · 12m", the time it has
+// waited for you and not the whole item's.
+QString waitingForYou(const QJsonObject& now, qint64 nowMs);
 
 // queue_overview's answer as text for a terminal: each repository, then what
 // needs the person and what's at work, one entry per line or two.

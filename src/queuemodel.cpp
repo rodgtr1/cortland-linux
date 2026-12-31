@@ -68,7 +68,7 @@ QueueModel::QueueModel(QObject* parent) : QObject(parent) {
     connect(&m_slow, &QTimer::timeout, this, [this] {
         if (m_again) startRefresh(false);
     });
-    // Elapsed times on running items move once a minute.
+    // The times shown move once a minute.
     m_clock.setInterval(30000);
     connect(&m_clock, &QTimer::timeout, this, [this] {
         if (m_held) return;
@@ -465,9 +465,11 @@ void QueueModel::reshape() {
     v[QStringLiteral("folded")] = queue::foldedRows(v);
     m_view = v.toVariantMap();
     setAttention(m_error.isEmpty() ? queue::needsYou(v.value(QStringLiteral("counts")).toObject(), m_proposals.size()) : 0);
-    const bool running = v.value(QStringLiteral("counts")).toObject().value(QStringLiteral("running")).toInt() > 0;
-    if (running && !m_clock.isActive()) m_clock.start();
-    else if (!running) m_clock.stop();
+    // A running item's time moves, and how long one has waited for you.
+    const QJsonObject counts = v.value(QStringLiteral("counts")).toObject();
+    const bool timed = counts.value(QStringLiteral("running")).toInt() + counts.value(QStringLiteral("review")).toInt() > 0;
+    if (timed && !m_clock.isActive()) m_clock.start();
+    else if (!timed) m_clock.stop();
 }
 
 void QueueModel::call(const QJsonObject& request, const QJSValue& callback) {

@@ -200,6 +200,11 @@ sidebar shows the focused pane's.
 - **A section for each repository:** its runner and + Add, what stops things
   there (paused, no checks, files that couldn't be read), its tracks and its
   loose items. Dragging reorders within one repository.
+- **Panels:** with two or more repositories each section is a rounded panel in
+  the theme's `surface0`, folded or not, headed by a folder and the name as the
+  folder is written. A long name is cut short beside the runner and + Add; its
+  tooltip has the whole path. The cards, the legend and Past runs are on the
+  page itself. With one repository there's no panel.
 - **Folding:** a click on a repository's name, or its chevron, folds it to
   compact rows (below). **Fold all**, with two or more repositories, folds
   every one, and is **Open all** once all are.
@@ -2038,7 +2043,8 @@ stays yours.
   tests that came with the target hold it too. `after_mode: checks` is
   unchanged: the next phase starts once checks pass, before any accept.
   Kept on the item: `weakened_scanned` (the commit), `weakened_found`,
-  `weakened_note` (why not all of it was scanned).
+  `weakened_note` (why not all of it was scanned), and that it's why the
+  approval was held (`verdict_held`, What you're asked).
 - **Read-only, checked:** its sandbox is the item's worktree, which it could
   write to, so as the review starts Cortland records the branch's commit
   (`review_head`) and the worktree's state (`review_tree`: `clean`, or a
@@ -2051,6 +2057,34 @@ stays yours.
   on.", followed by what it said, and the task file says "For you: the
   reviewer changed the worktree (…)". Files git ignores (build output) don't
   count; anything else it leaves does.
+- **What you're asked:** a review that's yours starts, on its card, in the
+  review box and at the top of the drawer, with what to do, in words that
+  need nothing else of the queue (`ask` in `queue list` and `queue show`,
+  `queue::reviewAsk`):
+  - "Does this look right to you?" when its worker left pictures, else "Is
+    this OK to accept?".
+  - Then by what the reviewer said: it approved it (look at the pictures, or
+    look over the changes, then accept it or say what to change); it wants
+    you to decide, with its own words; or nobody reviewed it. A send back
+    keeps "Agent says send it back" and its feedback.
+  - The pictures. The drawer has them there, and then not in How this was
+    verified too; the card says "4 pictures to look at", which opens the
+    drawer.
+  - **Why you**, one line, only when an approval didn't count: it removes
+    some of the project's automatic tests; Cortland couldn't check whether it
+    does; its files changed while it was being reviewed; or its folder was
+    switched to another version of the code. It comes from the item's fields,
+    never from the text: `verdict_given` (what the reviewer said: `accept`,
+    `follow_ups`, `send_back`, `needs_you`, or `none` when it gave no
+    verdict) and `verdict_held` (`tests_removed`, `tests_unchecked`,
+    `files_changed`, `other_checkout`). What was found, with its file, is in
+    the full review.
+  - **Read the full review** opens all of it in place, and Show less closes
+    it. A lead's note that's cut short has a link of its own.
+
+  Its status is "Waiting for you" and for how long; the whole run's time is
+  in the timeline. An item reviewed before these fields says the work is
+  finished, with the text it has whole behind the link.
 - **A reviewer gone before its verdict** (it exited, its pane closed, or
   Cortland restarted: the first queue action for a repository after
   `cortlandd` starts finds reviews started before it whose reviewer's pane
@@ -2089,12 +2123,11 @@ stays yours.
 - **Shown:** the verdict is the reviewer's call, kept apart from what
   happens next, so it reads the same whether the item comes to you or not:
   "approved", "approved with follow-ups", "send it back" or "needs you"
-  ("accepted" is only ever an accept). The review card, the review box and
-  the drawer show it as a strip in its colour with a mark: green ✓ "Agent
-  approved it", red ✕ "Agent says send it back", "Agent left the call to
-  you"; under it, whole, the feedback of a send back or what a needs you leaves
-  you to decide, since you act on them (in the drawer a send back's feedback
-  fills the feedback box under it instead). An approval's
+  ("accepted" is only ever an accept). While it's yours, the review card,
+  the review box and the drawer say what to do about it instead (What you're
+  asked). A send back is a strip in its colour with a mark, red ✕ "Agent
+  says send it back", with its feedback under it, since you act on it (in
+  the drawer it fills the feedback box under the strip instead). An approval's
   sign-off is behind the reviewer's line in How this was verified, with
   every other verdict ("Review 1 (opus) · approved · left for you"). The
   button it recommends is the filled one (Send back for a send back, Accept

@@ -52,6 +52,8 @@ Rectangle {
     // In the page: folded to its name and a row for each piece of work, its
     // steps in columns (docs/queue.md, "Every repository on one page").
     property bool folded: false
+    // In the page, with other repositories: its section is a panel of its own.
+    property bool panel: false
     // In the page: a button is pressed in another section, so nothing moves.
     property bool hold: false
     property bool pressing: false
@@ -80,9 +82,14 @@ Rectangle {
         if (on) activated()
     }
 
-    color: part ? "transparent" : narrow ? appTheme.mantle : appTheme.background
+    color: panel ? appTheme.surface0 : part ? "transparent" : narrow ? appTheme.mantle : appTheme.background
+    radius: panel ? px(14) : 0
     clip: !part
-    implicitHeight: mainCol.implicitHeight
+    // Wide tracks end in room of their own, most of which a panel's edge gives.
+    implicitHeight: mainCol.implicitHeight + 2 * panelPad - (panel && !narrow && tracksSection.visible ? px(14) : 0)
+    readonly property real panelPad: panel ? px(narrow ? 12 : 18) : 0
+    // What's dragged shows over the sections after this one.
+    readonly property bool dragging: wideTracks.dragIndex >= 0 || looseRow.dragIndex >= 0 || narrowTracks.dragIndex >= 0
 
     QueueModel {
         id: qm
@@ -108,6 +115,10 @@ Rectangle {
     readonly property color cMuted: appTheme.overlay0
     readonly property color cLine: appTheme.surface0
     readonly property color cBorder: appTheme.surface1
+    // The lines and edges of a section's own tracks: a step up on a panel, whose
+    // surface is cLine's color.
+    readonly property color cRule: panel ? appTheme.surface1 : cLine
+    readonly property color cEdge: panel ? appTheme.surface2 : cBorder
     readonly property color cCard: narrow ? appTheme.background : appTheme.mantle
     // A quiet note's card: a step darker than the panel, as in the mock.
     readonly property color cNote: narrow ? appTheme.crust : appTheme.mantle
@@ -336,6 +347,10 @@ Rectangle {
         selected = id
         detail = ({})
         notice = ""
+        // What was open in the drawer or the box, of the last one, is closed again.
+        const cards = {}
+        for (const key in openTexts) if (key.startsWith("card")) cards[key] = openTexts[key]
+        openTexts = cards
         loadDetail()
     }
     // Opens the item (or accepted unit) `id` as its card or its line would, from
@@ -1190,11 +1205,31 @@ Rectangle {
     function checksAlarm(item, detail) {
         return item && item.checks === "fail" ? (verificationOf(item, detail).exceptions || [])[0] || "" : ""
     }
+    // What you're asked of a review that's yours (queueverification.h's
+    // reviewAsk), in place of its verdict; null for one that's sent back,
+    // whose feedback the verdict's strip has, or isn't yours.
+    function askOf(item) {
+        const a = item && item.state === "review" && item.ask
+        return a && a.kind !== "send_back" ? a : null
+    }
+    // The verdict its strip shows: none under what you're asked, and "send it
+    // back" also where Cortland couldn't act on that.
+    function stripVerdict(item) {
+        if (askOf(item)) return ""
+        return item && item.state === "review" && item.ask ? item.ask.kind : verdict(item)
+    }
+    // Long texts opened by their link, by surface, item and review: kept here
+    // as a refresh makes the cards again.
+    property var openTexts: ({})
+    function textKey(where, item) { return [where, item.id || "", item.review_round || 0].join(":") }
+    function isTextOpen(key) { return !!openTexts[key] }
+    function setTextOpen(key, on) { openTexts = withKey(openTexts, key, on) }
     // The verdict's text when it's to act on: feedback, or a call left to you.
     // An approval's sign-off is behind the reviewer's line.
     function verdictToAnswer(item, detail) {
         const v = verdict(item)
-        return v === "send_back" || v === "needs_you" ? verdictText(item, detail) : ""
+        if (askOf(item)) return ""
+        return v === "send_back" || v === "needs_you" ? verdictText(item, detail) || (item.ask || {}).full || "" : ""
     }
     // Why checks failed or aren't cleared, and the one next step (queueexplain.h).
     function checksWhy(e) {
@@ -1228,7 +1263,7 @@ Rectangle {
     function leadNote(item, detail) {
         if (!item || item.state !== "review" || item.lead_asked) return ""
         const a = leadAdvice(item, detail)
-        return String((a && a.text) || item.lead_note || "").trim()
+        return String((a && a.text) || (item.ask || {}).lead || item.lead_note || "").trim()
     }
     // What a review history entry's runner did, in words.
     function reviewActionText(entry) {
@@ -1480,6 +1515,7 @@ Rectangle {
         readonly property bool hold: item.state === "ready" && !!item.unready
         objectName: (hold ? "queueUnready:" : "queueReady:") + (item.id || "")
         qv: view
+        line: view.cRule; edge: view.cEdge
         shown: item.state === "draft" || hold
         size: 24
         pending: view.readyBusy(item)
@@ -1504,6 +1540,7 @@ Rectangle {
     component RunnerPill: QueueButton {
         objectName: "queueRunnerButton"
         qv: view
+        line: view.cRule; edge: view.cEdge
         anchors.verticalCenter: parent ? parent.verticalCenter : undefined
         primary: !view.runnerOn
         fill: view.cRunning
@@ -1868,6 +1905,10 @@ Rectangle {
             const drafted = view.draftReply(draft)
             return a && a.reply && !(drafted && drafted.text) ? a : null
         }
+        // What you're asked of it (a review that's yours to decide).
+        readonly property var ask: unsent ? null : view.askOf(n)
+        // A review's card: nothing on it is cut short without a link to all of it.
+        readonly property bool whole: n.role === "review" && !unsent && !!n.ask
         readonly property bool recheckable: n.role === "review" && !unsent && view.needsRecheck(n)
         function open() { view.openCard(n) }
         objectName: "queueNeedsCard:" + n.id
@@ -1901,8 +1942,8 @@ Rectangle {
                     width: parent.width - view.px(15)
                     elide: Text.ElideRight
                     // A held stack's says what waits for you, last: whole.
-                    wrapMode: card.n.role === "stack_held" ? Text.Wrap : Text.NoWrap
-                    maximumLineCount: card.n.role === "stack_held" ? 2 : 1
+                    wrapMode: card.n.role === "stack_held" || card.whole ? Text.Wrap : Text.NoWrap
+                    maximumLineCount: card.whole ? 100000 : card.n.role === "stack_held" ? 2 : 1
                     textFormat: Text.StyledText
                     text: (view.repoLabel ? view.esc(view.repoLabel) + " · " : "") + card.n.kind + "<font color='" + view.cSub + "'> · "
                           + String(card.n.where).replace(/&/g, "&amp;").replace(/</g, "&lt;") + "</font>"
@@ -1929,6 +1970,25 @@ Rectangle {
                 Tap { onTapped: card.open() }
             }
             Text {
+                objectName: "queueNeedsStatus:" + card.n.id
+                width: parent.width
+                visible: card.whole && text.length > 0
+                text: card.n.headline || ""
+                color: card.t
+                wrapMode: Text.Wrap
+                font.pixelSize: view.px(12)
+            }
+            // First what to do; how it was verified is under it.
+            QueueAsk {
+                objectName: "queueNeedsAsk:" + card.n.id
+                width: parent.width
+                qv: view
+                compact: true
+                ask: card.ask
+                openKey: view.textKey("card", card.n)
+                onPicturesTapped: view.select(card.n.id)
+            }
+            Text {
                 objectName: "queueNeedsMeta:" + card.n.id
                 width: parent.width
                 visible: text.length > 0
@@ -1939,7 +1999,7 @@ Rectangle {
                 text: told && meta.endsWith(told) ? meta.slice(0, -told.length) : meta
                 color: view.cSub
                 wrapMode: Text.Wrap
-                maximumLineCount: 3
+                maximumLineCount: card.whole ? 100000 : 3
                 elide: Text.ElideRight
                 lineHeight: 1.15
                 font.pixelSize: view.px(12)
@@ -1972,7 +2032,7 @@ Rectangle {
                 text: view.checksWhy(card.n.checks_explain)
                 color: view.cText
                 wrapMode: Text.WordWrap
-                maximumLineCount: 4
+                maximumLineCount: card.whole ? 100000 : 4
                 elide: Text.ElideRight
                 lineHeight: 1.15
                 font.pixelSize: view.px(12)
@@ -1982,8 +2042,9 @@ Rectangle {
                 objectName: "queueNeedsExceptions:" + card.n.id
                 width: parent.width
                 qv: view
+                whole: card.whole
                 exceptions: card.n.role === "review" && !card.unsent
-                            ? (card.n.exceptions || []).filter(e => !String(card.n.signoff || "").includes(e)) : []
+                            ? (card.n.exceptions || []).filter(e => !(String(card.n.signoff || "") + "\n" + ((card.n.ask || {}).full || "")).includes(e)) : []
             }
             // The reviewer's verdict, in its colour, with
             // its feedback or why it's yours.
@@ -1992,8 +2053,10 @@ Rectangle {
                 width: parent.width
                 qv: view
                 compact: true
-                verdict: card.n.verdict || ""
-                signoff: card.n.signoff || ""
+                verdict: card.ask ? "" : card.unsent ? card.n.verdict || "" : view.stripVerdict(card.n)
+                signoff: (card.n.ask || {}).full || card.n.signoff || ""
+                more: qsTr("Read the full review")
+                openKey: view.textKey("card", card.n)
             }
             // What its lead said of that verdict, or why the
             // lead didn't decide it.
@@ -2005,7 +2068,9 @@ Rectangle {
                 headline: card.n.role === "review" && card.n.lead_note ? qsTr("From its lead") : ""
                 tone: view.cBlocked
                 glyph: "→"
-                signoff: card.n.lead_note || ""
+                signoff: (card.n.ask || {}).lead || card.n.lead_note || ""
+                more: qsTr("Read the full note")
+                openKey: view.textKey("card-lead", card.n)
             }
             // Stack ready: the branch for one PR, each phase
             // with its exceptions, and the fix items with their state.
@@ -2556,7 +2621,7 @@ Rectangle {
                     x: (parent.width + stepDot.width) / 2
                     y: parent.height / 2 - 1
                     width: parent.width - stepDot.width; height: 2
-                    color: stepCol.index < steps.step ? view.cDone : view.cBorder
+                    color: stepCol.index < steps.step ? view.cDone : view.cEdge
                 }
                 Dot {
                     id: stepDot
@@ -2737,8 +2802,8 @@ Rectangle {
 
         Column {
             id: mainCol
-            x: view.part ? 0 : view.narrow ? view.px(12) : view.px(40)
-            y: view.part ? 0 : view.narrow ? view.px(12) : view.px(32)
+            x: view.part ? view.panelPad : view.narrow ? view.px(12) : view.px(40)
+            y: view.part ? view.panelPad : view.narrow ? view.px(12) : view.px(32)
             width: mainFlick.width - 2 * x
             spacing: view.part ? view.px(14) : view.narrow ? view.px(20) : view.px(36)
 
@@ -2757,7 +2822,11 @@ Rectangle {
                 // The steps' names over the rows: on this line where nothing
                 // comes between, else right above them.
                 readonly property bool namesSteps: view.foldedRows.length > 0 && view.stepsBeside && !notesCol.visible
-                readonly property real nameRoom: (namesSteps ? view.stepsX : width)
+                readonly property real besideRunner: width - headRight.width - view.px(16)
+                // On a panel a long name gives way to the runner and + Add beside
+                // it, unless that leaves it next to nothing.
+                readonly property real nameRoom: (namesSteps ? view.stepsX
+                                                  : view.panel && headRight.visible && besideRunner >= view.px(160) ? besideRunner : width)
                                                  - (foldedCount.visible ? foldedCount.implicitWidth + headLeft.spacing : 0)
                 readonly property bool stacked: !view.narrow && headRight.visible
                                                 && headLeft.width + headRight.width + view.px(16) > width
@@ -2772,19 +2841,20 @@ Rectangle {
                     spacing: view.px(14)
                     Text {
                         id: headTitle
-                        leftPadding: view.part ? view.rowIndent : 0  // the chevron's
+                        // The chevron's, and on a panel the folder's.
+                        leftPadding: view.part ? view.rowIndent + (view.panel ? view.px(27) : 0) : 0
                         objectName: view.part ? "queueSectionName" : ""
                         text: view.part ? view.repoLabel : qsTr("Queue")
                         textFormat: Text.PlainText
                         width: view.part ? Math.min(implicitWidth, Math.max(view.px(80), header.nameRoom)) : implicitWidth
                         elide: Text.ElideMiddle
                         color: view.cText
-                        HoverHandler { id: headTitleHover; enabled: view.part }
-                        ToolTip.visible: headTitleHover.hovered
+                        // The fold area is over it, and takes the hover.
+                        ToolTip.visible: foldHover.hovered
                         ToolTip.delay: 600
                         ToolTip.text: (qm.root || view.directory) + (qm.defaultBranch ? " · " + qm.defaultBranch : "")
-                        font.pixelSize: view.px(view.part ? 16 : 22)
-                        font.weight: Font.DemiBold
+                        font.pixelSize: view.px(view.panel ? 20 : view.part ? 16 : 22)
+                        font.weight: view.panel ? Font.Bold : Font.DemiBold
                         font.letterSpacing: -0.2
                     }
                     // Folded, what runs there; open, that's by its runner.
@@ -2829,6 +2899,15 @@ Rectangle {
                         font.pixelSize: view.px(17)
                         font.weight: Font.DemiBold
                         Accessible.ignored: true
+                    }
+                    VectorIcon {
+                        objectName: "queueSectionFolder"
+                        visible: view.panel
+                        x: view.rowIndent
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: view.px(19); height: width
+                        svg: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'
+                        color: view.cSub
                     }
                     HoverHandler { id: foldHover; cursorShape: Qt.PointingHandCursor }
                     Tap { onTapped: view.foldToggled() }
@@ -2885,6 +2964,7 @@ Rectangle {
                         id: narrowAdd
                         objectName: "queueNarrowAdd"
                         qv: view
+                        line: view.cRule; edge: view.cEdge
                         size: 34
                         maxWidth: narrowHead.width
                         x: narrowHead.stacked ? 0 : narrowHead.width - width
@@ -3030,6 +3110,7 @@ Rectangle {
                             item: modelData
                             last: index === parent.stations.length - 1
                             colWidth: view.px(view.narrow ? 170 : 230)
+                            edge: view.cBorder  // on the plan's card, not the panel
                         }
                     }
                 }
@@ -3151,7 +3232,7 @@ Rectangle {
                             height: trackFlow.implicitHeight + view.px(36)
                             z: trackDrag.active ? 10 : 0
                             transform: Translate { y: trackDrag.active ? trackDrag.translation.y : 0 }
-                            Rectangle { width: parent.width; height: 1; color: view.cLine }
+                            Rectangle { width: parent.width; height: 1; color: view.cRule }
                             Rectangle {  // where a dragged track lands
                                 visible: wideTracks.dropIndex === track.index && wideTracks.dragIndex !== track.index
                                 width: parent.width; height: 2; color: view.cNeeds
@@ -3189,7 +3270,7 @@ Rectangle {
                                     TrackLead { of: track.t; width: parent.width }
                                     Rectangle {
                                         width: view.px(120); height: 3; radius: 2
-                                        color: view.cLine
+                                        color: view.cRule
                                         clip: true
                                         Rectangle {
                                             height: 3; radius: 2
@@ -3202,6 +3283,7 @@ Rectangle {
                                     QueueButton {
                                         objectName: "queueTrackReady:" + track.t.stack
                                         qv: view
+                                        line: view.cRule; edge: view.cEdge
                                         shown: view.trackHasDrafts(track.t)
                                         size: 26
                                         pending: !!view.readying[track.t.stack]
@@ -3265,7 +3347,7 @@ Rectangle {
                         visible: view.loose.length > 0
                         width: wideTracks.width
                         height: visible ? looseFlow.implicitHeight + view.px(36) : 0
-                        Rectangle { width: parent.width; height: 1; color: view.cLine }
+                        Rectangle { width: parent.width; height: 1; color: view.cRule }
                         Flow {
                             id: looseFlow
                             y: view.px(18)
@@ -3291,7 +3373,7 @@ Rectangle {
                                     color: view.cSub
                                     font.pixelSize: view.px(12)
                                 }
-                                Rectangle { width: view.px(120); height: 3; radius: 2; color: view.cLine }
+                                Rectangle { width: view.px(120); height: 3; radius: 2; color: view.cRule }
                             }
                             // Loose items wrap onto more rows rather than run off the edge.
                             Flow {
@@ -3434,7 +3516,7 @@ Rectangle {
                             height: head.height + (phases.visible ? phases.height : 0)
                             z: lineDrag.active ? 10 : 0
                             transform: Translate { y: lineDrag.active ? lineDrag.translation.y : 0 }
-                            Rectangle { width: parent.width; height: 1; color: view.cLine }
+                            Rectangle { width: parent.width; height: 1; color: view.cRule }
                             Rectangle {
                                 visible: narrowTracks.dropIndex === line.index && narrowTracks.dragIndex !== line.index
                                 width: parent.width; height: 2; color: view.cNeeds
@@ -3530,7 +3612,7 @@ Rectangle {
                                                     x: stDot.width
                                                     y: stDot.height / 2 - 1
                                                     width: stn.width - stDot.width; height: 2
-                                                    color: stn.modelData.role === "done" ? view.cDone : view.cBorder
+                                                    color: stn.modelData.role === "done" ? view.cDone : view.cEdge
                                                 }
                                                 Dot {
                                                     id: stDot
@@ -3583,6 +3665,7 @@ Rectangle {
                                         id: trackReady
                                         objectName: line.isStack ? "queueTrackReady:" + line.r.t.stack : ""
                                         qv: view
+                                        line: view.cRule; edge: view.cEdge
                                         shown: line.isStack && view.trackHasDrafts(line.r.t)
                                         size: 24
                                         anchors.right: parent.right
@@ -3757,7 +3840,7 @@ Rectangle {
                 // The legend, under a rule.
                 Rectangle {
                     visible: legend.visible
-                    width: parent.width; height: 1; color: view.cLine
+                    width: parent.width; height: 1; color: view.cRule
                 }
                 Legend {
                     id: legend
@@ -4186,6 +4269,7 @@ Rectangle {
         property var item: ({})
         property bool last: true
         property real colWidth: 230
+        property color edge: view.cEdge
         property bool showDrop: false
         width: colWidth
         height: stationCol.implicitHeight
@@ -4228,7 +4312,7 @@ Rectangle {
                     y: 10
                     width: parent.width - 22 - 12
                     height: 2
-                    color: station.item.role === "done" ? view.cDone : view.cBorder
+                    color: station.item.role === "done" ? view.cDone : station.edge
                 }
             }
             Column {

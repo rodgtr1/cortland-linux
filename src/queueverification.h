@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
@@ -33,6 +34,24 @@ namespace queue {
 // again what an exception says. Empty with nothing to say.
 // exceptions: always shown, each said once.
 QJsonObject verification(const QJsonObject& item, const QJsonObject& last, const QString& reviewMode, bool whole);
+
+// What the person is asked of an item in review that's theirs to decide, in
+// words for someone who has never seen the queue; {} while it isn't theirs
+// (an agent or its lead has it), or its work isn't finished (stopped, or its
+// checks failed with no review). On queue_list's and queue_show's items as
+// `ask`. `reviews`: its reviews file, for the reviewer's whole text;
+// `pictures`: how many pictures its worker left.
+//
+// Returns {kind, headline, todo?, said?, why?, full?, more?, pictures?, lead?}:
+//   kind      approved, asks (the reviewer left it to the person), send_back,
+//             unreviewed, or before (kept from before verdict_given was, so
+//             what the reviewer said isn't known)
+//   todo      what to do; send_back has none, its feedback is `full`
+//   said      asks: the reviewer's own words, after `todo`
+//   why       "Why you: …", only when an approval was kept from counting
+//   full      the review's whole text, and `more`, what opens it
+//   lead      what its lead said of the review, whole
+QJsonObject reviewAsk(const QJsonObject& item, const QJsonArray& reviews, int pictures);
 
 // The exception about its checks (failed, not cleared, none in the
 // repository); empty without one. It's the first of `exceptions`.

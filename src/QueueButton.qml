@@ -11,6 +11,9 @@ Rectangle {
     property bool primary: false
     property bool danger: false
     property color fill: qv.cNeeds
+    // Its outline, and its fill when hovered.
+    property color edge: qv.cBorder
+    property color line: qv.cLine
     property bool shown: true
     // A glyph before the text: "play" or "pause" (the runner's button).
     property string glyph: ""
@@ -41,9 +44,9 @@ Rectangle {
     Text { id: reserve; visible: false; font: label.font; text: pill.reserveText }
     implicitHeight: qv.px(size)
     radius: height / 2
-    color: primary ? fill : (hover.hovered ? qv.cLine : "transparent")
+    color: primary ? fill : (hover.hovered ? line : "transparent")
     border.width: primary ? 0 : 1
-    border.color: qv.cBorder
+    border.color: edge
     opacity: enabled && !pending ? (tap.pressed ? 0.8 : 1) : 0.5
     Row {
         id: content

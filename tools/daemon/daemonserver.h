@@ -1266,7 +1266,7 @@ private:
     // `claims`: the reviewer's list with it (queue::parseClaims), kept in its entry.
     QJsonObject queueApplyVerdict(const QString& root, queue::Item& item, queue::Verdict verdict, const QString& text,
                                   const QString& by, const QString& forYou = QString(), const QString& head = QString(),
-                                  const QJsonObject& claims = {});
+                                  const QJsonObject& claims = {}, const QString& said = {});
     // What the item's reviewer sends its lead: a report or question isn't a
     // verdict, an exit or a second turn without one hands it to you.
     // The host refused by its sandbox that stopped the pane's turn, just over

@@ -29,6 +29,9 @@
         <file alias="AgentColors.js">AgentColors.js</file>
         <file alias="RefusedHosts.qml">RefusedHosts.qml</file>
         <file alias="QueueVerdict.qml">QueueVerdict.qml</file>
+        <file alias="QueueAsk.qml">QueueAsk.qml</file>
+        <file alias="QueueThumbs.qml">QueueThumbs.qml</file>
+        <file alias="QueueTextLink.qml">QueueTextLink.qml</file>
         <file alias="QueueVerified.qml">QueueVerified.qml</file>
         <file alias="QueueExceptions.qml">QueueExceptions.qml</file>
         <file alias="QueueNext.qml">QueueNext.qml</file>
