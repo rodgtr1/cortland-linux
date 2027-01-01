@@ -1480,7 +1480,10 @@ Exposed in three places:
    --session-count`). If `> 0`, warn the user with the count of running
    sessions and require explicit confirmation before stopping them.
 3. Stop the managed daemon (`~/.local/share/cortland/remote/current/cortlandd
-   --stop`), remove **only** `~/.local/share/cortland/remote/` (`rm -rf --
+   --stop`) and check that no `cortlandd` from that folder still runs. While one
+   does, nothing is deleted: after a few seconds the removal fails with
+   "cortlandd didn't stop, so nothing was deleted." Otherwise remove **only**
+   `~/.local/share/cortland/remote/` (`rm -rf --
    "$HOME/.local/share/cortland/remote"`), and `rmdir` the parent
    `~/.local/share/cortland` only if empty.
 4. Record the removal in the local audit log.
