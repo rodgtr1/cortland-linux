@@ -683,7 +683,15 @@ RemoteInstaller::ActionResult RemoteInstaller::installOrUpdate(const RemoteHostS
                                       "TMP_TAR=\"$BASE/.upload.$$.tar.gz\"\n"
                                       "TMP_DIR=\"$BASE/.extract.$$\"\n"
                                       "TMP_LINK=\"$BASE/.current.$$\"\n"
-                                      "cleanup() { rm -rf -- \"$TMP_TAR\" \"$TMP_DIR\" \"$TMP_LINK\"; }\n"
+                                      // Set before the trap: an OLD in the host's own environment must not
+                                      // name a folder to delete.
+                                      "OLD=\"\"\n"
+                                      "cleanup() {\n"
+                                      "  rm -rf -- \"$TMP_TAR\" \"$TMP_DIR\" \"$TMP_LINK\"\n"
+                                      "  if [ -n \"$OLD\" ] && [ -e \"$OLD\" ]; then\n"
+                                      "    if [ -e \"$DEST\" ]; then rm -rf -- \"$OLD\"; else mv -- \"$OLD\" \"$DEST\"; fi\n"
+                                      "  fi\n"
+                                      "}\n"
                                       "trap cleanup EXIT INT TERM\n"
                                       "cat > \"$TMP_TAR\"\n"
                                       "ACTUAL=\"$($HASH_CMD \"$TMP_TAR\" | awk '{print tolower($1)}')\"\n"
@@ -701,7 +709,6 @@ RemoteInstaller::ActionResult RemoteInstaller::installOrUpdate(const RemoteHostS
                                       "  [ -f \"$TMP_DIR/$bin\" ] && chmod 0755 \"$TMP_DIR/$bin\"\n"
                                       "done\n"
                                       "DEST=\"$BASE/\"%1\n"
-                                      "OLD=\"\"\n"
                                       "if [ -e \"$DEST\" ]; then\n"
                                       "  OLD=\"$BASE/.old.$$\"\n"
                                       "  mv -- \"$DEST\" \"$OLD\"\n"
@@ -839,12 +846,40 @@ RemoteInstaller::ActionResult RemoteInstaller::uninstall(const RemoteHostSpec& s
         "set -eu\n"
         "[ -n \"${HOME:-}\" ] && [ \"$HOME\" != \"/\" ] || { echo 'Refusing to run with empty or root HOME' >&2; exit 11; }\n"
         "BASE=\"$HOME/.local/share/cortland/remote\"\n"
+        // --stop succeeds even when it reached no cortlandd (the running one may have
+        // another socket), so look for the process itself. A window's --bridge isn't
+        // the daemon and ends by itself. An update can have deleted a running
+        // version's file: /proc then says "cortlandd (deleted)".
+        "REAL=\"$(cd \"$BASE\" && pwd -P)\"\n"
+        "is_running() {\n"
+        "  for exe in /proc/[0-9]*/exe; do\n"
+        "    case \"$(readlink \"$exe\" 2>/dev/null || true)\" in\n"
+        "      \"$REAL\"/*/cortlandd*) ;;\n"
+        "      *) continue ;;\n"
+        "    esac\n"
+        "    case \"$(tr '\\0' ' ' 2>/dev/null <\"${exe%exe}cmdline\" || true)\" in\n"
+        "      *' --bridge '*) ;;\n"
+        "      *) return 0 ;;\n"
+        "    esac\n"
+        "  done\n"
+        "  return 1\n"
+        "}\n"
         "if [ -x \"$BASE/current/cortlandd\" ]; then\n"
-        "  \"$BASE/current/cortlandd\" --stop || true\n"
+        "  \"$BASE/current/cortlandd\" --stop </dev/null || true\n"
         "fi\n"
+        "tries=0\n"
+        "while is_running; do\n"
+        "  tries=$((tries + 1))\n"
+        "  if [ \"$tries\" -gt 5 ]; then\n"
+        "    echo \"cortlandd didn't stop, so nothing was deleted.\" >&2\n"
+        "    exit 17\n"
+        "  fi\n"
+        "  sleep 1\n"
+        "done\n"
         "rm -rf -- \"$BASE\"\n"
         "rmdir -- \"$HOME/.local/share/cortland\" 2>/dev/null || true\n");
-    const SshExecResult rm = runSsh(spec.host, uninstallScript, {}, 15000);
+    // --stop alone can take about 11 seconds, and the wait after it 5 more.
+    const SshExecResult rm = runSsh(spec.host, uninstallScript, {}, 60000);
     if (!rm.started || rm.exitCode != 0) {
         res.error = rm.error.isEmpty() ? QStringLiteral("Failed to remove cortlandd from %1").arg(hostLabel) : rm.error;
         appendAuditLog(QStringLiteral("uninstall"), hostLabel, pr.remoteVersion, pr.remoteBuildId, {}, {},

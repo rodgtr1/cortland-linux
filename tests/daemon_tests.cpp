@@ -32324,6 +32324,144 @@ while True:
         QVERIFY(last.value(QStringLiteral("ok")).toBool());
     }
 
+    void remoteReinstallThatCannotMoveInKeepsTheOldCopy() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        FakeRemote host;
+        const QString setUpError = host.setUp(daemonBin);
+        QVERIFY2(setUpError.isEmpty(), qPrintable(setUpError));
+        QVERIFY(QFile::copy(host.auditLog, host.remote + QStringLiteral("/0.1.0/marker")));
+        const QStringList before = host.entries();
+
+        QVERIFY(host.failTool(QStringLiteral("mv"), QStringLiteral("*/.extract.*")));
+        const auto res = host.install();
+        QVERIFY(!res.ok);
+        QVERIFY2(res.error.contains(QStringLiteral("fake mv failure")), qPrintable(res.error));
+        QCOMPARE(host.entries(), before);
+        QVERIFY(host.currentWorks());
+    }
+
+    void remoteInstallThatFailsLateLeavesNothingBehind() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        FakeRemote host;
+        const QString setUpError = host.setUp(daemonBin);
+        QVERIFY2(setUpError.isEmpty(), qPrintable(setUpError));
+        const QString current = host.remote + QStringLiteral("/current");
+        const QString target = QFile::symLinkTarget(current);
+        const QStringList before = host.entries();
+
+        const QList<QPair<QString, QString>> failures{{QStringLiteral("ln"), QStringLiteral("*")},
+                                                      {QStringLiteral("mv"), QStringLiteral("*/current")}};
+        for (const auto& [tool, pattern] : failures) {
+            host.healTools();
+            QVERIFY(host.failTool(tool, pattern));
+            for (int i = 0; i < 2; ++i) {
+                const auto res = host.install();
+                QVERIFY(!res.ok);
+                QVERIFY2(res.error.contains(QStringLiteral("fake %1 failure").arg(tool)), qPrintable(res.error));
+                QCOMPARE(QFile::symLinkTarget(current), target);
+                QVERIFY(host.currentWorks());
+                QCOMPARE(host.entries(), before);  // no .old.*, .extract.*, .upload.* or .current.*
+            }
+        }
+
+        host.healTools();
+        const auto res = host.install();
+        QVERIFY2(res.ok, qPrintable(res.error));
+        QCOMPARE(host.entries(), before);
+        QVERIFY(host.currentWorks());
+    }
+
+    // The host's own environment can have an OLD and a DEST. A failed install
+    // must not take them for its own.
+    void remoteFailedInstallIgnoresTheHostsOldAndDest() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        FakeRemote host;
+        const QString setUpError = host.setUp(daemonBin);
+        QVERIFY2(setUpError.isEmpty(), qPrintable(setUpError));
+        const QString oldDir = host.dir.filePath(QStringLiteral("persons-old"));
+        const QString destDir = host.dir.filePath(QStringLiteral("persons-dest"));
+        for (const QString& d : {oldDir, destDir}) {
+            QVERIFY(QDir().mkpath(d));
+            QVERIFY(QFile::copy(host.auditLog, d + QStringLiteral("/keep")));
+        }
+
+        const auto ssh = makeFakeSsh(host.home, host.runtime, {}, [](const QByteArray& in) {
+            QByteArray corrupted = in;
+            if (!corrupted.isEmpty()) corrupted[corrupted.size() - 1] ^= 0xFF;
+            return corrupted;
+        });
+        host.installer.setSshExec([&](const QString& h, const QString& cmd, const QByteArray& in, int t) {
+            return ssh(h, QStringLiteral("export OLD='%1' DEST='%2'\n").arg(oldDir, destDir) + cmd, in, t);
+        });
+        const auto res = host.install();
+        QVERIFY(!res.ok);
+        QVERIFY2(res.error.contains(QStringLiteral("SHA-256")), qPrintable(res.error));
+        for (const QString& d : {oldDir, destDir}) {
+            QCOMPARE(QDir(d).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot),
+                     QStringList{QStringLiteral("keep")});
+        }
+    }
+
+    void remoteUninstallDeletesNothingWhileCortlanddRuns() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        FakeRemote host;
+        const QString setUpError = host.setUp(daemonBin, /*realBinary=*/true);
+        QVERIFY2(setUpError.isEmpty(), qPrintable(setUpError));
+
+        QProcess daemon;
+        host.startOnOwnSocket(daemon, host.installedBin);
+        QTRY_VERIFY_WITH_TIMEOUT(DaemonPty::probeDaemon(host.ownSocket()).running, 10000);
+        const QStringList before = host.entries();
+
+        const auto refused = host.installer.uninstall(host.spec, /*forceStopSessions=*/true);
+        QVERIFY(!refused.ok);
+        QCOMPARE(refused.error, QStringLiteral("cortlandd didn't stop, so nothing was deleted."));
+        QCOMPARE(host.entries(), before);
+        QVERIFY(DaemonPty::probeDaemon(host.ownSocket()).running);
+        QCOMPARE(daemon.state(), QProcess::Running);
+        QCOMPARE(host.lastAudit().value(QStringLiteral("action")).toString(), QStringLiteral("uninstall"));
+        QCOMPARE(host.lastAudit().value(QStringLiteral("ok")), QJsonValue(false));
+
+        QCOMPARE(::kill(pid_t(daemon.processId()), SIGTERM), 0);
+        QVERIFY(daemon.waitForFinished(10000));
+        const auto done = host.installer.uninstall(host.spec, /*forceStopSessions=*/true);
+        QVERIFY2(done.ok, qPrintable(done.error));
+        QVERIFY(!QFileInfo::exists(host.remote));
+    }
+
+    void remoteUninstallIgnoresAWindowsBridge() {
+        const QString daemonBin = findBuiltCortlanddBin();
+        QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
+        FakeRemote host;
+        const QString setUpError = host.setUp(daemonBin, /*realBinary=*/true);
+        QVERIFY2(setUpError.isEmpty(), qPrintable(setUpError));
+
+        // The bridge runs from the installed folder, its cortlandd from the build.
+        QProcess daemon;
+        host.startOnOwnSocket(daemon, daemonBin);
+        QTRY_VERIFY_WITH_TIMEOUT(DaemonPty::probeDaemon(host.ownSocket()).running, 10000);
+        QProcess bridge;
+        host.startOnOwnSocket(bridge, host.installedBin,
+                              {QStringLiteral("--bridge"), QStringLiteral("--no-linger-check")});
+        QVERIFY(bridge.waitForStarted(5000));
+        const QString exe = QStringLiteral("/proc/%1/exe").arg(bridge.processId());
+        QTRY_COMPARE_WITH_TIMEOUT(QFile::symLinkTarget(exe), host.remote + QStringLiteral("/0.1.0/cortlandd"), 5000);
+
+        const auto done = host.installer.uninstall(host.spec, /*forceStopSessions=*/true);
+        QVERIFY2(done.ok, qPrintable(done.error));
+        QVERIFY(!QFileInfo::exists(host.remote));
+        QCOMPARE(bridge.state(), QProcess::Running);  // it was there all along
+
+        for (QProcess* p : {&bridge, &daemon}) {
+            QCOMPARE(::kill(pid_t(p->processId()), SIGTERM), 0);
+            QVERIFY(p->waitForFinished(10000));
+        }
+    }
+
     void remoteInstallChecksumMismatchRefusesToRun() {
         const QString daemonBin = findBuiltCortlanddBin();
         QVERIFY2(!daemonBin.isEmpty(), "built cortlandd binary not found");
@@ -32496,6 +32634,92 @@ while True:
     }
 
 private:
+    // A scratch host with cortlandd's remote folder, for the tests below that
+    // make an install or a removal fail.
+    struct FakeRemote {
+        QTemporaryDir dir{QStringLiteral("/tmp/cd-3c-keep-XXXXXX")};
+        QString home = dir.filePath(QStringLiteral("home"));
+        QString runtime = dir.filePath(QStringLiteral("run"));
+        QString failingBin = dir.filePath(QStringLiteral("failing"));
+        QString auditLog = dir.filePath(QStringLiteral("remote-install.log"));
+        QString remote = home + QStringLiteral("/.local/share/cortland/remote");
+        QString installedBin = remote + QStringLiteral("/current/cortlandd");
+        RemoteHostSpec spec;
+        RemoteInstaller installer;
+        RemoteInstaller::ResolvedTarball tarball;
+
+        // Empty, or what went wrong.
+        QString setUp(const QString& daemonBin, bool realBinary = false) {
+            const QString buildId = QStringLiteral("0.1.0-3c-keep");
+            const QString bundle = dir.filePath(QStringLiteral("bundle"));
+            if (!dir.isValid() || !QDir().mkpath(home) || !QDir().mkpath(runtime) || !QDir().mkpath(failingBin) ||
+                !createTestBundle(bundle, daemonBin, hostUnameArch(), QStringLiteral("0.1.0"), buildId, nullptr,
+                                  nullptr, realBinary)) {
+                return QStringLiteral("could not make the scratch host");
+            }
+            spec.name = spec.host = QStringLiteral("simhost");
+            spec.transport = QStringLiteral("ssh");
+            installer.setSshExec(makeFakeSsh(home, runtime));
+            installer.setBundleDirOverride(bundle);
+            installer.setAuditLogPathOverride(auditLog);
+            installer.setLocalBuildIdOverride(buildId);
+            tarball = installer.probe(spec, QStringLiteral("0.1.0"), buildId).tarball;
+            return install().error;
+        }
+        RemoteInstaller::ActionResult install() { return installer.installOrUpdate(spec, tarball, /*isUpdate=*/false); }
+        // Puts a `tool` first on the host's PATH that fails when its arguments
+        // match `pattern`, and is the real one otherwise.
+        bool failTool(const QString& tool, const QString& pattern) {
+            QFile f(failingBin + QLatin1Char('/') + tool);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+            f.write(QStringLiteral("#!/bin/sh\ncase \"$*\" in %1) echo 'fake %2 failure' >&2; exit 1 ;; esac\n"
+                                   "exec '%3' \"$@\"\n")
+                        .arg(pattern, tool, QStandardPaths::findExecutable(tool))
+                        .toUtf8());
+            f.close();
+            installer.setSshExec(makeFakeSsh(home, runtime, failingBin));
+            return f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        }
+        void healTools() {
+            QDir(failingBin).removeRecursively();
+            QDir().mkpath(failingBin);
+            installer.setSshExec(makeFakeSsh(home, runtime));
+        }
+        // Everything in the remote folder, hidden entries included.
+        QStringList entries() const {
+            QStringList out;
+            QDirIterator it(remote, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+                            QDirIterator::Subdirectories);
+            while (it.hasNext()) out << it.next().mid(remote.size() + 1);
+            out.sort();
+            return out;
+        }
+        bool currentWorks() const {
+            QProcess p;
+            p.start(installedBin, {QStringLiteral("--version")});
+            return p.waitForFinished(10000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+        }
+        QJsonObject lastAudit() const {
+            QFile f(auditLog);
+            if (!f.open(QIODevice::ReadOnly)) return {};
+            return QJsonDocument::fromJson(f.readAll().trimmed().split('\n').last()).object();
+        }
+        // A cortlandd or bridge on a socket that --stop doesn't look at.
+        void startOnOwnSocket(QProcess& proc, const QString& bin, const QStringList& extraArgs = {}) const {
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("HOME"), home);
+            env.insert(QStringLiteral("XDG_RUNTIME_DIR"), runtime);
+            env.insert(QStringLiteral("XDG_CONFIG_HOME"), home + QStringLiteral("/.config"));
+            env.insert(QStringLiteral("XDG_STATE_HOME"), home + QStringLiteral("/.local/state"));
+            env.remove(QStringLiteral("CORTLAND_SOCKET_PATH"));
+            env.remove(QStringLiteral("CORTLAND_DAEMON_SOCKET"));
+            proc.setProcessEnvironment(env);
+            proc.start(bin, extraArgs + QStringList{QStringLiteral("--socket"), ownSocket(),
+                                                    QStringLiteral("--no-control-socket")});
+        }
+        QString ownSocket() const { return dir.filePath(QStringLiteral("own.sock")); }
+    };
+
     static RemoteInstaller::SshExecFn makeFakeSsh(const QString& fakeHome, const QString& fakeRuntime,
                                                   const QString& extraPath = {},
                                                   std::function<QByteArray(const QByteArray&)> stdinTransform = {}) {
@@ -32505,7 +32729,8 @@ private:
         const QString cleanBin = fakeHome + QStringLiteral("/.fake-usr-bin");
         QDir().mkpath(cleanBin);
         for (const char* tool : {"sh", "uname", "mkdir", "rm", "rmdir", "mv", "ln", "cat", "tar", "gzip", "sha256sum",
-                                 "awk", "chmod", "head", "basename", "printf", "sleep", "env", "base64"}) {
+                                 "awk", "chmod", "head", "basename", "printf", "sleep", "env", "base64", "readlink",
+                                 "tr"}) {
             const QString dst = cleanBin + QLatin1Char('/') + QString::fromLatin1(tool);
             if (!QFileInfo::exists(dst)) {
                 const QString src = QStandardPaths::findExecutable(QString::fromLatin1(tool));
@@ -32553,21 +32778,27 @@ private:
 
     static bool createTestBundle(const QString& bundleDir, const QString& realDaemonBin, const QString& arch,
                                  const QString& version, const QString& buildId, QString* outTarPath = nullptr,
-                                 QString* outSha256 = nullptr) {
+                                 QString* outSha256 = nullptr, bool realBinary = false) {
         QDir().mkpath(bundleDir);
         QTemporaryDir stage(QStringLiteral("/tmp/cd-bundle-stage-XXXXXX"));
         if (!stage.isValid()) return false;
 
+        // The wrapper sets the build id, but a cortlandd it starts runs from the
+        // build folder. realBinary packs cortlandd itself, which then runs from
+        // where it's installed.
         const QString wrapperPath = stage.filePath(QStringLiteral("cortlandd"));
+        if (realBinary && !QFile::copy(realDaemonBin, wrapperPath)) return false;
         QFile w(wrapperPath);
-        if (!w.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+        if (!realBinary && !w.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
         const QString script = QStringLiteral(
                                    "#!/bin/sh\n"
                                    "export CORTLAND_DAEMON_BUILD_ID='%1'\n"
                                    "exec '%2' \"$@\"\n")
                                    .arg(buildId, realDaemonBin);
-        w.write(script.toUtf8());
-        w.close();
+        if (!realBinary) {
+            w.write(script.toUtf8());
+            w.close();
+        }
         QFile::setPermissions(wrapperPath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
                                                QFileDevice::ReadGroup | QFileDevice::ExeGroup |
                                                QFileDevice::ReadOther | QFileDevice::ExeOther);
