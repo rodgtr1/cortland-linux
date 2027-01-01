@@ -11,6 +11,7 @@
 #include "panenames.h"
 #include "proofdir.h"
 #include "ptyprocess.h"
+#include "queuecandidate.h"
 #include "riskalarm.h"
 #include "agysandbox.h"
 #include "codexsandbox.h"
@@ -406,6 +407,14 @@ QStringList DaemonSession::launchArgv() const {
     QStringList argv;
     for (const QJsonValue& v : meta.value(QStringLiteral("argv")).toArray()) argv << v.toString();
     return argv;
+}
+
+bool DaemonSession::startedFix(const QString& unit) const {
+    QStringList argv = launchArgv();
+    // The window runs a command line this way (terminalview.cpp).
+    if (const QString line = meta.value(QStringLiteral("command")).toString(); argv.isEmpty() && !line.isEmpty())
+        argv = {QStringLiteral("/bin/sh"), QStringLiteral("-c"), line};
+    return queue::startsFix(argv, unit);
 }
 
 QString DaemonSession::repoRoot() const { return meta.value(QStringLiteral("repoRoot")).toString(); }

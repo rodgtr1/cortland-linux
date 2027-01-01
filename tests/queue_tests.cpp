@@ -2862,6 +2862,23 @@ private slots:
         QVERIFY(!startsFix(argv, "q3333"));
         QVERIFY(!startsFix({"claude", "Fix the header with me: it's wrong"}));
         QVERIFY(!startsFix({}));
+        // The phone's command line, each argument in single quotes.
+        const auto line = [](const QStringList& args) {
+            QStringList quoted;
+            for (QString a : args) quoted << "'" + a.replace("'", "'\\''") + "'";
+            return QStringList{"/bin/sh", "-c", "cd '/r/it'\\''s here' && exec " + quoted.join(' ')};
+        };
+        // A log in the brief may hold how another's starts, quoted or not.
+        const QString log = text + "\n'Fix q4444 with me: ' and Fix q4444 with me: ";
+        const QStringList phone = line({"claude", "--model", "opus", log});
+        QVERIFY(startsFix(phone) && startsFix(phone, "q2222"));
+        QVERIFY(!startsFix(phone, "q3333") && !startsFix(phone, "q4444"));
+        for (const QString& other : {QString("Fix the header with me: it's wrong"), QString("Look: Fix q2222 with me: "),
+                                     QString("Look: 'Fix q2222 with me: '")}) {
+            const QStringList argv = line({"claude", other});
+            QVERIFY2(!startsFix(argv) && !startsFix(argv, "q2222"), qPrintable(argv.last()));
+        }
+        QVERIFY(!startsFix({"/bin/sh", "-c", "echo Fix q2222 with me: "}));
         QCOMPARE(agentArgv("claude --model opus", text), (QStringList{"claude", "--model", "opus", text}));
         QCOMPARE(agentArgv({}, text), argv);
 
