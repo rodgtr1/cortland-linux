@@ -168,6 +168,7 @@ TimelineRecords timelineRecords(const QString& dir, const Item& it, const QList<
 // ---- Its words ----
 
 QString checksRunText() { return QStringLiteral("Running the checks"); }
+QString ownChecksRunText() { return QStringLiteral("Working · running its checks"); }
 QString checksWaitText() { return QStringLiteral("Waiting for a checks slot"); }
 
 QString firstSentence(const QString& text, int max) {
@@ -765,11 +766,11 @@ void Builder::running(qsizetype i) {
         if (m_live.ownRunMs) {
             // Its own checks are part of its turn: the words and the time are
             // theirs while they run, the step stays the worker's.
-            m_nowText = checksRunText();
+            m_nowText = ownChecksRunText();
             m_since = m_live.ownRunMs;
             m_less = 0;
             m_progress = m_live.progress;
-            now[QStringLiteral("doing")] = QJsonObject{{QStringLiteral("text"), m_nowText}, {QStringLiteral("since"), isoOf(m_since)}};
+            now[QStringLiteral("doing")] = QJsonObject{{QStringLiteral("text"), checksRunText()}, {QStringLiteral("since"), isoOf(m_since)}};
         } else if (!m_live.doing.isEmpty()) {
             now[QStringLiteral("doing")] = m_live.doing;
             if (const qint64 since = msOf(str(m_live.doing, "since")); m_live.doingOnRow && since) {

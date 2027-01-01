@@ -1111,6 +1111,15 @@ private slots:
             QTRY_COMPARE(p.text("queueStepText:0"), QString("Worker is working on it"));
             QCOMPARE(line(0), QString());
             QCOMPARE(p.text("queueDrawerHeadline"), QString("Working · 38m so far"));
+            // Its row's words, which the open drawer may hide: the sidebar's
+            // compact row has no times, the full page's station has them.
+            const bool compact = width == 360;
+            const auto row = [&] {
+                QQuickItem* i = p.find(compact ? "queueLooseStatus:qlos1" : "queueStationStatus:qlos1");
+                return i ? i->property("text").toString() : QString();
+            };
+            const auto rowSays = [&](const QString& words, const QString& times) { return "qlos1 · " + words + (compact ? QString() : times); };
+            QTRY_COMPARE(row(), rowSays("Working", " · 38m"));
 
             queue::TimelineLive own;
             own.ownRunMs = at(4).toMSecsSinceEpoch();
@@ -1118,7 +1127,8 @@ private slots:
             show(own, records);
             shot("own-checks");
             QTRY_COMPARE(line(0), QString("Running the checks · 3 of 5 passed · 4m"));
-            QCOMPARE(p.text("queueDrawerHeadline"), QString("Running the checks · 38m so far"));
+            QCOMPARE(p.text("queueDrawerHeadline"), QString("Working · running its checks · 38m so far"));
+            QTRY_COMPARE(row(), rowSays("Working · running its checks", " · 4m (38m in all)"));
             own.progress["failed"] = 1;
             show(own, records);
             QTRY_COMPARE(line(0), QString("Running the checks · 3 of 5 passed · 1 failed · 4m"));
@@ -1136,6 +1146,7 @@ private slots:
             show(queues, later);
             shot("checks");
             QTRY_COMPARE(p.text("queueStepText:1"), QString("Running the checks"));
+            QTRY_COMPARE(row(), rowSays("Running the checks", " · 4m (38m in all)"));
             QCOMPARE(line(1), QString("3 of 5 passed · 1 failed"));
             show({}, later);
             QTRY_COMPARE(line(1), QString());  // not known

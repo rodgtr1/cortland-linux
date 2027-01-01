@@ -4188,7 +4188,7 @@ private slots:
         row("ready", {{"state", "ready"}}, WorkStep::None, "waiting", "ring");
         row("waiting", {{"state", "ready"}, {"waiting", "waits for qbase"}}, WorkStep::None, "waiting", "ring");
         row("running", {{"state", "running"}}, WorkStep::Work, "running", "filled");
-        row("running its own checks", {{"state", "running"}, {"step", QJsonObject{{"text", "Running the checks"}, {"round", 1}}}},
+        row("running its own checks", {{"state", "running"}, {"step", QJsonObject{{"text", "Working · running its checks"}, {"round", 1}}}},
             WorkStep::Work, "running", "filled");
         row("question", {{"state", "blocked"}, {"blocked_kind", "question"}}, WorkStep::Work, "blocked", "halo");
         row("question with its lead", {{"state", "blocked"}, {"blocked_kind", "question"}, {"lead_asked", "2026-12-30T10:00:00Z"}},
@@ -9429,8 +9429,8 @@ private slots:
         t.live.doing = QJsonObject{{"text", "Running tests"}, {"since", Told::iso(11)}};
         t.live.ownRunMs = Told::at(12).toMSecsSinceEpoch();
         t.live.progress = far;
-        QCOMPARE(says(t, 16), QString("Running the checks · 4m (16m in all)"));
-        QCOMPARE(t.tell(16)["headline"].toString(), QString("Running the checks · 16m so far"));
+        QCOMPARE(says(t, 16), QString("Working · running its checks · 4m (16m in all)"));
+        QCOMPARE(t.tell(16)["headline"].toString(), QString("Working · running its checks · 16m so far"));
         QCOMPARE(t.tell(16)["now"].toObject()["progress"].toObject(), far);
         QCOMPARE(t.lines(16), (QStringList{"now Worker is working on it", "next Checks", "next Review"}));
         QCOMPARE(step(t, 16)["since"].toString(), Told::iso(0));
@@ -9469,7 +9469,8 @@ private slots:
         t.it.reviewStarted.clear();
         QCOMPARE(says(t, 72), QString("Fixing what the reviewer found · round 2 · 31m (1h 12m in all)"));
         t.live.ownRunMs = Told::at(72).toMSecsSinceEpoch();
-        QCOMPARE(says(t, 76), QString("Running the checks · round 2 · 4m (1h 16m in all)"));
+        QCOMPARE(says(t, 76), QString("Working · running its checks · round 2 · 4m (1h 16m in all)"));
+        QCOMPARE(t.tell(76)["headline"].toString(), QString("Working · running its checks · round 2 · 1h 16m so far"));
         QVERIFY(t.lines(76).contains("now Worker is fixing it"));
         t.live.ownRunMs = 0;
         QCOMPARE(says(t, 80), QString("Fixing what the reviewer found · round 2 · 39m (1h 20m in all)"));
