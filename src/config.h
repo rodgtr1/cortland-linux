@@ -115,7 +115,7 @@ public:
         const QString m = str("approval", "mode", "ask");
         return QStringList{"ask", "auto", "review", "bypass"}.contains(m) ? m : "ask";
     }
-    // [sandbox] (Linux only): panes run inside bwrap (sandbox.h).
+    // [sandbox]: panes run inside bwrap (sandbox.h).
     // enabled: new panes start sandboxed. auto_approve: agent edits inside a
     // sandboxed pane's workspace need no review. allow_network: sandboxed
     // panes keep the network. extra_rw / extra_ro: more paths to mount.
@@ -189,7 +189,7 @@ public:
     // [[sandbox.profile]]: per-repository settings (Sandbox::parseProfiles).
     QStringList sandboxEnv() const { return stringList("sandbox", "env"); }
     QVariantList sandboxProfiles() const { return value("sandbox", "profile").toList(); }
-    // [remote] (Linux only): cortland-api HTTP server over Tailscale Serve.
+    // [remote]: cortland-api HTTP server over Tailscale Serve.
     bool remoteEnabled() const { return flag("remote", "enabled", false); }
     QStringList remoteAllowedLogins() const { return stringList("remote", "allowed_logins"); }
     QStringList remoteAllowedOrigins() const { return stringList("remote", "allowed_origins"); }

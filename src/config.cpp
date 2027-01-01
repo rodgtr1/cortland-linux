@@ -297,7 +297,7 @@ always_ask = []
 worktree_auto_approve = false
 
 [sandbox]
-# Sandboxed panes (Linux only; needs bubblewrap, the `bwrap` command). A
+# Sandboxed panes (on Linux this needs bubblewrap, the `bwrap` command). A
 # sandboxed pane's shell and agents see the system read-only, the pane's
 # repository or worktree read-write, and a home holding only what shells and
 # agents need: not ~/.ssh, ~/.aws, ~/.gnupg, or your other files, unless you
@@ -384,7 +384,7 @@ long_running_threshold_seconds = 30
 background_grace_seconds = 0
 
 [remote]
-# Remote HTTP API (cortland-api, Linux only), published through Tailscale Serve.
+# Remote HTTP API (cortland-api), published through Tailscale Serve.
 # Off by default. allowed_logins empty = the desktop's own Tailscale login.
 # allowed_origins: browser origins (e.g. "https://homelab.example.ts.net").
 enabled = false
