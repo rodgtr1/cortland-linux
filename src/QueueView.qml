@@ -1281,8 +1281,9 @@ Rectangle {
     // The item's evidence (queue_show's evidence): what its worker saved in
     // its evidence folder to show the work. A sandboxed agent wrote them, so
     // nothing but a video goes to the system's own app (xdg-open would run a
-    // .desktop or a script outside the sandbox): the rest opens in the editor,
-    // which shows pictures too. One that looks like a video (the daemon's kind
+    // .desktop or a script outside the sandbox): a picture opens in the viewer
+    // (QueuePictureViewer.qml) with the item's others a key away, the rest in
+    // the editor. One that looks like a video (the daemon's kind
     // and the extension) is checked again as it's opened (qm.openEvidenceVideo:
     // not a link, in its folder, a video by its content), else the editor.
     function evidenceImages(detail) { return ((detail && detail.evidence) || []).filter(e => e.kind === "image") }
@@ -1293,6 +1294,11 @@ Rectangle {
     }
     function openEvidence(e) {
         if (!e || !e.path) return
+        if (e.kind === "image") {
+            const pictures = evidenceImages(detail), at = pictures.findIndex(p => p.path === e.path)
+            if (at >= 0) pictureViewer.show(pictures, at)
+            return
+        }
         if (isVideo(e) && sel && qm.openEvidenceVideo(sel.id, e.path)) return
         view.openFile(e.path)
     }
@@ -4591,4 +4597,13 @@ Rectangle {
         queueView: view
         anchors.fill: parent
     }
+
+    // --- its pictures, over the whole window --------------------------------------------------------
+    QueuePictureViewer {
+        id: pictureViewer
+        qv: view
+    }
+    onDetailChanged: if (detail.id === selected) pictureViewer.update(evidenceImages(detail))
+    onSelectedChanged: pictureViewer.close()
+    onVisibleChanged: if (!visible) pictureViewer.close()
 }

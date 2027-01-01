@@ -31,6 +31,7 @@
         <file alias="QueueVerdict.qml">QueueVerdict.qml</file>
         <file alias="QueueAsk.qml">QueueAsk.qml</file>
         <file alias="QueueThumbs.qml">QueueThumbs.qml</file>
+        <file alias="QueuePictureViewer.qml">QueuePictureViewer.qml</file>
         <file alias="QueueTextLink.qml">QueueTextLink.qml</file>
         <file alias="QueueVerified.qml">QueueVerified.qml</file>
         <file alias="QueueExceptions.qml">QueueExceptions.qml</file>

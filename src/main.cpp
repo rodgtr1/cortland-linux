@@ -71,6 +71,7 @@
 #include "notifier.h"
 #include "palette.h"
 #include "queuemodel.h"
+#include "queuepictures.h"
 #include "markdowntext.h"
 #include "panelayout.h"
 #include "scriptrunner.h"
@@ -1311,6 +1312,7 @@ int main(int argc, char* argv[]) {
                      [&proofCard](const QString&, const QString& path) { proofCard.worktreeMerged(path); });
 
     QQmlApplicationEngine engine;
+    engine.addImageProvider(QString::fromLatin1(QueuePictures::kName), new QueuePictures);
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     engine.rootContext()->setContextProperty("translator", &translator);
     engine.rootContext()->setContextProperty("proofCard", &proofCard);

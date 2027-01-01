@@ -93,6 +93,7 @@ HEADERS += \
     src/queueexplain.h \
     src/queueverification.h \
     src/queuemodel.h \
+    src/queuepictures.h \
     src/markdowntext.h \
     src/sessionstore.h \
     src/sandbox.h \
@@ -204,6 +205,7 @@ SOURCES += \
     src/queueexplain.cpp \
     src/queueverification.cpp \
     src/queuemodel.cpp \
+    src/queuepictures.cpp \
     src/markdowntext.cpp \
     src/sessionstore.cpp \
     src/sandbox.cpp \

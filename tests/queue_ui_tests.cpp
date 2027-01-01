@@ -9,6 +9,7 @@
 #include "queuecandidate.h"
 #include "queuererun.h"
 #include "queuemodel.h"
+#include "queuepictures.h"
 #include "queuetimeline.h"
 #include "queueverification.h"
 #include "theme.h"
@@ -18,6 +19,7 @@
 #include <QDesktopServices>
 #include <QElapsedTimer>
 #include <QImage>
+#include <QImageReader>
 #include <QPainter>
 #include <QQmlContext>
 #include <QQmlPropertyMap>
@@ -261,6 +263,7 @@ struct Panel {
         config.insert("queueEnabled", true);
         config.insert("queueMaxRunning", 2);
         config.insert("queueRetainDays", 14);
+        window.engine()->addImageProvider(QueuePictures::kName, new QueuePictures);
         window.rootContext()->setContextProperty("appTheme", &theme);
         window.rootContext()->setContextProperty("config", &config);
         window.rootContext()->setContextProperty("desktop", &desktop);
@@ -823,6 +826,7 @@ struct Everywhere {
             QueueModel::setSocketPath(daemon.path());
         }
         window = std::make_unique<QQuickView>();
+        window->engine()->addImageProvider(QueuePictures::kName, new QueuePictures);
         QQmlContext* ctx = window->rootContext();
         for (const char* name : {"automation", "approvals", "gitModel", "fileTree", "searchModel", "worktreeModel",
                                  "changesSelection", "prModel", "verifyModel", "paletteHelper", "queueEvents"})
@@ -923,6 +927,119 @@ static const QString kFix = QStringLiteral("Fix with an agent");
 static const QString kOpenPr = QStringLiteral("Open PR");
 static const QString kOpening = QStringLiteral("Opening PR…");
 static const QString kChecking = QStringLiteral("Checking…");
+
+// An item's pictures, and the viewer over the whole window (QueuePictureViewer.qml).
+namespace Pictures {
+// A page of `width` by `height`, with lines like text and its edges marked.
+QJsonObject picture(const QString& dir, const QString& name, int width, int height, const QColor& color = QColor(0, 150, 160)) {
+    QImage image(width, height, QImage::Format_RGB32);
+    image.fill(Qt::white);
+    QPainter paint(&image);
+    paint.fillRect(0, 0, width, 60, color);
+    paint.fillRect(0, height - 20, width, 20, color);
+    QFont font = paint.font();
+    font.setPixelSize(18);
+    paint.setFont(font);
+    for (int y = 100, n = 1; y < height - 40; y += 28, ++n) paint.drawText(24, y, QString("Line %1 of %2").arg(n).arg(name));
+    paint.end();
+    image.save(dir + "/" + name);
+    return {{"name", name}, {"path", dir + "/" + name}, {"kind", "image"}};
+}
+QJsonArray some(const QString& dir, int n) {
+    QJsonArray all;
+    for (int i = 1; i <= n; ++i) all << picture(dir, QString("shot-%1.png").arg(i), 240, 160);
+    return all;
+}
+QJsonObject file(const QString& path, const char* kind, const QByteArray& data) {
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly) || f.write(data) != data.size()) qFatal("can't write a file");
+    return {{"name", QFileInfo(path).fileName()}, {"path", path}, {"kind", kind}};
+}
+// A review that's yours, whose worker left `evidence` and names `claims` of it.
+QJsonObject item(const QJsonArray& evidence, const QStringList& claims = {}) {
+    QJsonObject o = Asks::item({}, Asks::held("accept", ""), 0);
+    o["evidence"] = evidence;
+    QJsonArray list;
+    for (const QString& c : claims) list << QJsonObject{{"what", "Looked at " + c}, {"result", "fine"}, {"file", c}};
+    o["report_claims"] = QJsonObject{{"claims", list}, {"not_shown", QJsonArray{}}};
+    return o;
+}
+struct Viewer {
+    QQuickWindow& window;
+    QQuickItem* find(const QString& name, QQuickItem* in = nullptr) const {
+        if (!in) in = window.contentItem();
+        if (!in->isVisible()) return nullptr;
+        if (in->objectName() == name) return in;
+        for (QQuickItem* c : in->childItems())
+            if (QQuickItem* hit = find(name, c)) return hit;
+        return nullptr;
+    }
+    bool isOpen() const { return find("queuePictureBackdrop"); }
+    // What it says it shows: "shot-3.png, 3 of 6".
+    QString said() const {
+        QStringList all;
+        for (const char* name : {"queuePictureName", "queuePictureCount"})
+            if (QQuickItem* i = find(name)) all << i->property("text").toString();
+        return all.join(", ");
+    }
+    QList<QQuickItem*> images() const {
+        QQuickItem* flick = find("queuePictureFlick");
+        return flick ? flick->property("contentItem").value<QQuickItem*>()->childItems() : QList<QQuickItem*>();
+    }
+    // The picture that's drawn, or none.
+    QQuickItem* picture() const {
+        const QList<QQuickItem*> all = images();
+        for (QQuickItem* i : all)
+            if (i->isVisible() && i->objectName().startsWith("queuePicture:")) return i;
+        return nullptr;
+    }
+    // The name of the picture that's drawn.
+    QString drawn() const {
+        QQuickItem* i = picture();
+        return i ? i->objectName().mid(13) : QString();
+    }
+    // How many pictures are in memory, or on their way there.
+    int held() const {
+        int n = 0;
+        const QList<QQuickItem*> all = images();
+        for (QQuickItem* i : all) n += i->objectName().startsWith("queuePicture:") && !i->property("source").toUrl().isEmpty();
+        return n;
+    }
+    QRectF rect() const {
+        QQuickItem* i = picture();
+        return i ? i->mapRectToScene({0, 0, i->width(), i->height()}) : QRectF();
+    }
+    QRectF room() const {
+        QQuickItem* i = find("queuePictureFlick");
+        return i->mapRectToScene({0, 0, i->width(), i->height()});
+    }
+    void key(Qt::Key k, Qt::KeyboardModifiers m = {}) const { QTest::keyClick(&window, k, m); }
+    void click(const QPointF& at) const { QTest::mouseClick(&window, Qt::LeftButton, {}, at.toPoint()); }
+    void tap(const QString& name) const {
+        QQuickItem* i = find(name);
+        QVERIFY2(i, qPrintable(name));
+        click(i->mapToScene(QPointF(i->width() / 2, i->height() / 2)));
+    }
+};
+// The item's drawer, open.
+void drawer(Panel& p, const QString& id = "qrev1") {
+    QMetaObject::invokeMethod(p.view, "select", Q_ARG(QVariant, id));
+    QTRY_COMPARE(p.find("queueDrawer")->property("opacity").toReal(), 1.0);
+    p.settle();
+}
+// A click on it, scrolled into view first.
+void click(QQuickWindow& window, QQuickItem* i) {
+    QVERIFY(i && i->isVisible());
+    QQuickItem* flick = i;
+    while (flick && !flick->inherits("QQuickFlickable")) flick = flick->parentItem();
+    QVERIFY(flick);
+    const qreal most = qMax(0.0, flick->property("contentHeight").toReal() - flick->height());
+    const qreal y = flick->property("contentY").toReal() + i->mapToItem(flick, QPointF(0, 0)).y() - flick->height() / 2;
+    flick->setProperty("contentY", qBound(0.0, y, most));
+    QVERIFY(QQuickTest::qWaitForPolish(&window));
+    QTest::mouseClick(&window, Qt::LeftButton, {}, i->mapToScene(QPointF(i->width() / 2, i->height() / 2)).toPoint());
+}
+}  // namespace Pictures
 
 class QueueUiTests : public QObject {
     Q_OBJECT
@@ -1459,7 +1576,8 @@ private slots:
             if (!why.isEmpty()) QVERIFY(y("queueEvidenceThumb:shot-1.png") < y("queueDrawerAskWhy"));
             QSignalSpy opened(p.view, SIGNAL(openFile(QString)));
             p.tap("queueEvidenceThumb:shot-1.png");
-            QTRY_COMPARE(opened.count(), 1);
+            QTRY_VERIFY(p.find("queuePictureBackdrop", p.window.contentItem()));
+            QCOMPARE(opened.count(), 0);
         }
     }
 
@@ -1836,6 +1954,389 @@ private slots:
             QVERIFY(p.text("queueNeedsMeta:sone1").startsWith("3 phases accepted"));
             p.shot(QString("case-stack-two-exceptions-%1").arg(width));
         }
+    }
+
+    // A click opens that picture among all of the item's, over the whole
+    // window; a claim's link opens the same viewer at the one it names.
+    void aPictureOpensAmongAllOfTheItems() {
+        Panel p;
+        QJsonArray evidence = Pictures::some(p.dir.path(), 6);
+        evidence.insert(2, Pictures::file(p.dir.path() + "/a.log", "text", "ok\n"));
+        p.daemon.extra["qrev1"] = Pictures::item(evidence, {"shot-5.png"});
+        p.open(1100, 900);
+        QSignalSpy opened(p.view, SIGNAL(openFile(QString)));
+        Pictures::drawer(p);
+        const Pictures::Viewer v{p.window};
+        QVERIFY(!v.isOpen());
+        p.tap("queueEvidenceThumb:shot-3.png");
+        QTRY_VERIFY(v.isOpen());
+        QCOMPARE(v.said(), QString("shot-3.png, 3 of 6"));
+        QTRY_COMPARE(v.drawn(), QString("shot-3.png"));
+        QCOMPARE(v.picture()->size(), QSizeF(240, 160));  // never enlarged
+        // Nor does the thumbnail's tooltip (its path) come up over it.
+        QTest::qWait(800);
+        QVERIFY(!Asks::says(p.window.contentItem(), "/shot-3.png"));
+        QQuickItem* backdrop = v.find("queuePictureBackdrop");
+        QCOMPARE(backdrop->mapRectToScene({0, 0, backdrop->width(), backdrop->height()}), QRectF(0, 0, 1100, 900));
+        QCOMPARE(backdrop->property("color").value<QColor>(), QColor::fromRgbF(0, 0, 0, 0.88f));
+        for (const auto& [name, says] : {std::pair{"queuePicturePrevious", "Previous picture"}, {"queuePictureNext", "Next picture"}, {"queuePictureClose", "Close"}}) {
+            QQuickItem* b = v.find(name);
+            QVERIFY2(b, name);
+            QAccessibleInterface* a = QAccessible::queryAccessibleInterface(b);
+            QVERIFY2(a, name);
+            QCOMPARE(a->text(QAccessible::Name), QString(says));
+            QCOMPARE(a->role(), QAccessible::Button);
+            // Its tooltip, which every item in a window shares.
+            QTest::mouseMove(&p.window, b->mapToScene({20, 20}).toPoint());
+            QTRY_VERIFY(Asks::says(p.window.contentItem(), says));
+        }
+        v.key(Qt::Key_Escape);
+        QTRY_VERIFY(!v.isOpen());
+
+        QMetaObject::invokeMethod(p.find("queueDrawer"), "setOpen", Q_ARG(QVariant, "verified"), Q_ARG(QVariant, true));
+        p.settle();
+        Pictures::click(p.window, p.find("queueVerifiedOpen:file:shot-5.png", p.find("queueDrawer")));
+        QTRY_COMPARE(v.said(), QString("shot-5.png, 5 of 6"));
+        QTRY_COMPARE(v.drawn(), QString("shot-5.png"));
+        QCOMPARE(opened.count(), 0);
+    }
+
+    void picturesGoRoundByKeysAndButtons() {
+        Panel p;
+        p.daemon.extra["qrev1"] = Pictures::item(Pictures::some(p.dir.path(), 3));
+        p.open(1100, 900);
+        Pictures::drawer(p);
+        const Pictures::Viewer v{p.window};
+        p.tap("queueEvidenceThumb:shot-1.png");
+        QTRY_VERIFY(v.isOpen());
+        const auto shows = [&](int n) {
+            QCOMPARE(v.said(), QString("shot-%1.png, %1 of 3").arg(n));
+            QTRY_COMPARE(v.drawn(), QString("shot-%1.png").arg(n));
+        };
+        shows(1);
+        for (const int n : {2, 3, 1}) { v.key(Qt::Key_Right); shows(n); }
+        for (const int n : {3, 2, 1}) { v.key(Qt::Key_Left); shows(n); }
+        for (const int n : {2, 3, 1}) { v.tap("queuePictureNext"); shows(n); }
+        for (const int n : {3, 2, 1}) { v.tap("queuePicturePrevious"); shows(n); }
+    }
+
+    void onePictureHasNoArrowsNorCount() {
+        Panel p;
+        p.daemon.extra["qrev1"] = Pictures::item(Pictures::some(p.dir.path(), 1));
+        p.open(1100, 900);
+        Pictures::drawer(p);
+        const Pictures::Viewer v{p.window};
+        p.tap("queueEvidenceThumb:shot-1.png");
+        QTRY_COMPARE(v.drawn(), QString("shot-1.png"));
+        QCOMPARE(v.said(), QString("shot-1.png"));
+        QVERIFY(!v.find("queuePicturePrevious") && !v.find("queuePictureNext") && !v.find("queuePictureCount"));
+        QVERIFY(v.find("queuePictureClose"));
+        v.key(Qt::Key_Right);
+        QCOMPARE(v.said(), QString("shot-1.png"));
+        QCOMPARE(v.drawn(), QString("shot-1.png"));
+    }
+
+    // Each way closes the viewer and nothing else, and leaves the keyboard and
+    // the drawer where they were. Until then no key gets behind it.
+    void closingPicturesLeavesTheDrawer() {
+        Panel p;
+        p.daemon.extra["qrev1"] = Pictures::item(Pictures::some(p.dir.path(), 2));
+        p.open(1100, 420);
+        QQmlComponent c(p.window.engine());
+        c.setData("import QtQuick\nItem { id: top; property int n: 0\n"
+                  "Shortcut { sequence: \"Ctrl+Shift+W\"; context: Qt.ApplicationShortcut; onActivated: top.n++ } }", {});
+        std::unique_ptr<QObject> shortcut(c.create());
+        QVERIFY2(shortcut, qPrintable(c.errorString()));
+        qobject_cast<QQuickItem*>(shortcut.get())->setParentItem(p.view);
+        p.window.requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(&p.window));
+        Pictures::drawer(p);
+        QMetaObject::invokeMethod(p.find("queueDrawer"), "focusFeedback");
+        p.settle();
+        QQuickItem* had = p.window.activeFocusItem();
+        QVERIFY(had && had->inherits("QQuickTextEdit"));
+        const QString typed = had->property("text").toString();
+        QTest::keyClick(&p.window, Qt::Key_W, Qt::ControlModifier | Qt::ShiftModifier);
+        QCOMPARE(shortcut->property("n").toInt(), 1);
+
+        QQuickItem* flick = p.find("queueEvidenceThumb:shot-1.png");
+        while (flick && !flick->inherits("QQuickFlickable")) flick = flick->parentItem();
+        QVERIFY(flick);
+        // The top half of the thumbnail in view, and not the drawer's top.
+        QQuickItem* thumb = p.find("queueEvidenceThumb:shot-1.png");
+        flick->setProperty("contentY", flick->property("contentY").toReal() + thumb->mapToItem(flick, QPointF(0, 0)).y() - 100);
+        flick->setProperty("contentY", qRound(flick->property("contentY").toReal()));
+        p.settle();
+        const qreal at = flick->property("contentY").toReal();
+        QVERIFY(at > 0);
+
+        const Pictures::Viewer v{p.window};
+        const QList<std::pair<const char*, std::function<void()>>> ways{
+            {"Esc", [&] { v.key(Qt::Key_Escape); }},
+            {"the button", [&] { v.tap("queuePictureClose"); }},
+            {"beside the picture", [&] { v.click(v.room().topLeft() + QPointF(5, 5)); }},
+            {"the edge", [&] { v.click({8, 8}); }},
+        };
+        for (const auto& [way, close] : ways) {
+            p.tap("queueEvidenceThumb:shot-1.png");
+            QTRY_COMPARE(v.drawn(), QString("shot-1.png"));
+            QVERIFY(p.window.activeFocusItem() != had);
+            p.type("ab");
+            v.key(Qt::Key_Tab);
+            v.key(Qt::Key_W, Qt::ControlModifier | Qt::ShiftModifier);
+            QCOMPARE(shortcut->property("n").toInt(), 1);
+            // Something behind asks for the keyboard: it stays here.
+            p.view->forceActiveFocus();
+            QTRY_VERIFY(!p.window.activeFocusItem()->property("text").isValid() && p.window.activeFocusItem() != p.view);
+            had->forceActiveFocus();
+            QTRY_VERIFY(p.window.activeFocusItem() != had);
+            QTest::wheelEvent(&p.window, QPointF(900, 200), QPoint(0, -120));
+            QVERIFY2(v.isOpen(), way);
+            close();
+            QTRY_VERIFY2(!v.isOpen(), way);
+            QVERIFY2(p.view->property("drawerOpen").toBool(), way);
+            QTRY_VERIFY2(p.window.activeFocusItem() == had, way);
+            QCOMPARE(had->property("text").toString(), typed);
+            QCOMPARE(flick->property("contentY").toReal(), at);
+        }
+        v.key(Qt::Key_Escape);  // now it's the drawer's
+        QTRY_VERIFY(!p.view->property("drawerOpen").toBool());
+    }
+
+    // From the review box too: the first Esc leaves it open.
+    void aClaimsPictureOpensOverTheReviewBox() {
+        Panel p;
+        p.daemon.extra["qrev1"] = Pictures::item(Pictures::some(p.dir.path(), 3), {"shot-2.png"});
+        p.open(1100, 900);
+        QMetaObject::invokeMethod(p.view, "openReview", Q_ARG(QVariant, "qrev1"), Q_ARG(QVariant, false));
+        p.settle();
+        p.tap("queueReviewVerified");
+        p.settle();
+        Pictures::click(p.window, p.find("queueVerifiedOpen:file:shot-2.png", p.find("queueReviewBox")));
+        const Pictures::Viewer v{p.window};
+        QTRY_COMPARE(v.drawn(), QString("shot-2.png"));
+        QCOMPARE(v.said(), QString("shot-2.png, 2 of 3"));
+        v.key(Qt::Key_Escape);
+        QTRY_VERIFY(!v.isOpen());
+        QVERIFY(p.view->property("reviewOpen").toBool());
+    }
+
+    void aPictureThatCantBeReadSaysSo() {
+        Panel p;
+        const QString dir = p.dir.path();
+        const QJsonObject gone{{"name", "gone.png"}, {"path", dir + "/gone.png"}, {"kind", "image"}};
+        p.daemon.extra["qrev1"] = Pictures::item({Pictures::picture(dir, "shot-1.png", 240, 160), Pictures::file(dir + "/bad.png", "image", "not a picture"),
+                                                  gone, Pictures::picture(dir, "50% of #2?.png", 240, 160)});
+        p.open(1100, 900);
+        Pictures::drawer(p);
+        const Pictures::Viewer v{p.window};
+        p.tap("queueEvidenceThumb:shot-1.png");
+        QTRY_COMPARE(v.drawn(), QString("shot-1.png"));
+        QVERIFY(!v.find("queuePictureProblem"));
+        for (const char* name : {"bad.png", "gone.png"}) {
+            v.key(Qt::Key_Right);
+            QTRY_VERIFY(v.find("queuePictureProblem"));
+            QVERIFY(v.said().startsWith(name));
+            QCOMPARE(v.find("queuePictureProblem")->property("text").toString(), QString("This picture can't be shown."));
+            QVERIFY(!v.picture());
+        }
+        v.key(Qt::Key_Right);
+        QCOMPARE(v.said(), QString("50% of #2?.png, 4 of 4"));
+        QTRY_COMPARE(v.drawn(), QString("50% of #2?.png"));
+        QVERIFY(!v.find("queuePictureProblem"));
+    }
+
+    void onlyPicturesOpenInTheViewer() {
+        Everywhere e;
+        e.web = e.daemon.add("cortland-linux", {});
+        // A video plays only from the item's own evidence folder.
+        const QString folder = queue::evidenceDir(queue::queueDir(e.web), "qpica");
+        QVERIFY(QDir().mkpath(folder));
+        QByteArray mp4("\0\0\0\x18" "ftypmp42" "\0\0\0\0" "mp42isom", 24);
+        mp4 += QByteArray(64, '\0');
+        QJsonArray evidence{Pictures::file(folder + "/run.log", "text", "ok\n"), Pictures::file(folder + "/real.mp4", "video", mp4)};
+        for (const QJsonValue& x : Pictures::some(folder, 2)) evidence << x;
+        QJsonObject item = Pictures::item(evidence, {"run.log", "real.mp4", "shot-2.png"});
+        item["ask"] = queue::reviewAsk(item, item["reviews"].toArray(), 2);
+        item["verification"] = queue::verification(item, {}, "suggest", true);
+        e.daemon.items[e.web] = {ManyRepos::item("qpica", "Flip through the pictures", "review", item)};
+        UrlCatcher files;
+        QDesktopServices::setUrlHandler("file", &files, "open");
+        const auto unset = qScopeGuard([] { QDesktopServices::unsetUrlHandler("file"); });
+        e.openPage(1100, 1100);
+        QSignalSpy opened(e.panel, SIGNAL(openFile(QString)));
+        QVERIFY(opened.isValid());
+        e.openItem(e.web, "qpica");
+        QTRY_VERIFY(e.find("queueEvidenceThumb:shot-1.png"));
+        QMetaObject::invokeMethod(e.find("queueDrawer"), "setOpen", Q_ARG(QVariant, "verified"), Q_ARG(QVariant, true));
+        e.settle();
+        const Pictures::Viewer v{*e.window};
+        const auto link = [&](const QString& name) { Pictures::click(*e.window, e.find("queueVerifiedOpen:file:" + name)); };
+        link("run.log");
+        QTRY_COMPARE(opened.count(), 1);
+        QCOMPARE(opened[0][0].toString(), folder + "/run.log");
+        link("real.mp4");
+        QTRY_COMPARE(files.urls, QStringList{QUrl::fromLocalFile(QFileInfo(folder + "/real.mp4").canonicalFilePath()).toString()});
+        QVERIFY(!v.isOpen());
+
+        link("shot-2.png");
+        QTRY_COMPARE(v.drawn(), QString("shot-2.png"));
+        v.key(Qt::Key_Escape);
+        QTRY_VERIFY(!v.isOpen());
+        Pictures::click(*e.window, e.find("queueEvidenceThumb:shot-1.png"));
+        QTRY_COMPARE(v.drawn(), QString("shot-1.png"));
+        QCOMPARE(opened.count(), 1);      // no picture in the editor
+        QCOMPARE(files.urls.size(), 1);   // nor in another app
+    }
+
+    void aRefreshKeepsThePicture() {
+        Panel p;
+        const QJsonArray all = Pictures::some(p.dir.path(), 4);
+        QJsonArray three = all;
+        three.removeFirst();
+        p.daemon.extra["qrev1"] = Pictures::item(three);
+        p.daemon.state["qlos1"] = "review";
+        p.daemon.extra["qlos1"] = Pictures::item({Pictures::picture(p.dir.path(), "other.png", 100, 100)});
+        p.open(1100, 900);
+        Pictures::drawer(p);
+        const Pictures::Viewer v{p.window};
+        p.tap("queueEvidenceThumb:shot-3.png");
+        QTRY_COMPARE(v.drawn(), QString("shot-3.png"));
+        QCOMPARE(v.said(), QString("shot-3.png, 2 of 3"));
+        v.click(v.rect().center());
+        QQuickItem* before = v.picture();
+        p.daemon.changed();
+        p.settle();
+        QCOMPARE(v.picture(), before);  // nothing new: it isn't even read again
+        // The worker left one more.
+        p.daemon.extra["qrev1"] = Pictures::item(all);
+        p.daemon.changed();
+        QTRY_COMPARE(v.said(), QString("shot-3.png, 3 of 4"));
+        QTRY_COMPARE(v.drawn(), QString("shot-3.png"));
+        // Its picture isn't listed any more: it stays.
+        p.daemon.extra["qrev1"] = Pictures::item({all[0]});
+        p.daemon.changed();
+        p.settle();
+        QCOMPARE(v.said(), QString("shot-3.png, 3 of 4"));
+        QCOMPARE(v.drawn(), QString("shot-3.png"));
+
+        QMetaObject::invokeMethod(p.view, "select", Q_ARG(QVariant, "qlos1"));
+        QTRY_VERIFY(!v.isOpen());
+        p.settle();
+        p.tap("queueEvidenceThumb:other.png");
+        QTRY_COMPARE(v.drawn(), QString("other.png"));
+        QCOMPARE(v.said(), QString("other.png"));
+        QMetaObject::invokeMethod(p.view, "closeDrawer");
+        QTRY_VERIFY(!v.isOpen());
+    }
+
+    // However fast, a picture never shows under another's name, and only it
+    // and its neighbours are in memory.
+    void goingFastShowsNoOtherPicture() {
+        Panel p;
+        QJsonArray all;
+        for (int i = 1; i <= 9; ++i) all << Pictures::picture(p.dir.path(), QString("wide-%1.png").arg(i), 1000 + i, 1500);
+        p.daemon.extra["qrev1"] = Pictures::item(all);
+        p.open(1100, 900);
+        Pictures::drawer(p);
+        const Pictures::Viewer v{p.window};
+        p.tap("queueEvidenceThumb:wide-1.png");
+        QTRY_COMPARE(v.drawn(), QString("wide-1.png"));
+        const auto look = [&] {
+            QCOMPARE(v.held(), 3);
+            if (QQuickItem* i = v.picture()) QVERIFY(v.said().startsWith(QString("wide-%1.png,").arg(i->implicitWidth() - 1000)));
+        };
+        for (int i = 0; i < 60; ++i) {
+            v.key(i % 7 == 0 ? Qt::Key_Left : Qt::Key_Right);
+            look();
+            QTest::qWait(i % 4 * 4);
+            look();
+        }
+        QTRY_VERIFY(v.picture());
+        look();
+    }
+
+    // One with too many pixels is scaled down as it's read, and keeps its size.
+    void aHugePictureIsScaledDown() {
+        QTemporaryDir dir;
+        QImage image(3000, 1000, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        QVERIFY(image.save(dir.filePath("huge.png")));
+        QSize own;
+        const QImage read = QueuePictures::read(dir.filePath("huge.png"), &own, 750'000);
+        QCOMPARE(own, QSize(3000, 1000));
+        QCOMPARE(read.size(), QSize(1500, 500));
+        QCOMPARE(read.pixelColor(700, 200), QColor(Qt::red));
+        QCOMPARE(QueuePictures::read(dir.filePath("huge.png"), &own).size(), QSize(3000, 1000));
+        // One that Qt's own limit would refuse (here 4 MB) is read, and the limit is back after.
+        const int limit = QImageReader::allocationLimit();
+        const auto back = qScopeGuard([limit] { QImageReader::setAllocationLimit(limit); });
+        QImageReader::setAllocationLimit(4);
+        QVERIFY(QImageReader(dir.filePath("huge.png")).read().isNull());
+        QCOMPARE(QueuePictures::read(dir.filePath("huge.png"), &own, 750'000).size(), QSize(1500, 500));
+        QCOMPARE(QImageReader::allocationLimit(), 4);
+        QVERIFY(QueuePictures::read(dir.path(), &own).isNull());
+    }
+
+    // Fitted, then at its own size from its top left, in both themes, on the
+    // page too. The tall one is taller than the window.
+    void picturesFitAndShowAtFullSize_data() {
+        QTest::addColumn<bool>("light");
+        QTest::newRow("dark") << false;
+        QTest::newRow("light") << true;
+    }
+    void picturesFitAndShowAtFullSize() {
+        QFETCH(bool, light);
+        Everywhere e;
+        const QString tag = light ? "light" : "dark";
+        const QJsonArray all{Pictures::picture(e.dir.path(), "wide.png", 2400, 900, QColor(140, 70, 200)),
+                             Pictures::picture(e.dir.path(), "tall.png", 900, 5000, QColor(230, 130, 30))};
+        QJsonObject item = Pictures::item(all);
+        item["ask"] = queue::reviewAsk(item, item["reviews"].toArray(), 2);
+        e.web = e.daemon.add("cortland-linux", {ManyRepos::item("qpic1", "Flip through the pictures", "review", item)});
+        e.daemon.add("handbook", {ManyRepos::item("qdra1", "Outline", "draft")});
+        if (light) e.lightTheme();
+        e.openPage(1100, 800);
+        e.openItem(e.web, "qpic1");
+        QTRY_VERIFY(e.find("queueEvidenceThumb:wide.png"));
+        e.settle();
+        e.tap("queueEvidenceThumb:wide.png");
+        const Pictures::Viewer v{*e.window};
+        QTRY_COMPARE(v.drawn(), QString("wide.png"));
+        QCOMPARE(v.said(), QString("wide.png, 1 of 2"));
+        const QRectF room = v.room();
+        QCOMPARE(v.rect().width(), room.width());
+        QVERIFY(qAbs(v.rect().width() / v.rect().height() - 2400.0 / 900) < 0.01);
+        e.shot("wide-fitted-" + tag);
+
+        v.key(Qt::Key_Right);
+        QTRY_COMPARE(v.drawn(), QString("tall.png"));
+        QCOMPARE(v.rect().height(), room.height());
+        QVERIFY(qAbs(v.rect().width() / v.rect().height() - 900.0 / 5000) < 0.01);
+        e.shot("tall-fitted-" + tag);
+
+        v.click(v.rect().center());
+        QCOMPARE(v.rect().size(), QSizeF(900, 5000));
+        QCOMPARE(v.rect().top(), room.top());
+        e.shot("tall-full-size-" + tag);
+        // A Flickable drops a wheel event made up too close to the last one.
+        for (int i = 0; i < 20 && v.rect().top() >= room.top(); ++i) {
+            QTest::wheelEvent(e.window.get(), room.center(), QPoint(0, -240));
+            QTest::qWait(50);
+        }
+        QVERIFY(v.rect().top() < room.top());
+        QTRY_VERIFY(!v.find("queuePictureFlick")->property("moving").toBool());  // a click while it moves only stops it
+        v.click(room.center());
+        QCOMPARE(v.rect().height(), room.height());  // fitted again
+
+        // Each starts fitted; a wide one at its own size starts at its left.
+        v.click(v.rect().center());
+        v.key(Qt::Key_Left);
+        QTRY_COMPARE(v.drawn(), QString("wide.png"));
+        QCOMPARE(v.rect().width(), room.width());
+        v.click(v.rect().center());
+        QCOMPARE(v.rect().size(), QSizeF(2400, 900));
+        QCOMPARE(v.rect().topLeft(), room.topLeft());
     }
 
     // Every surface that says how work was verified, at both widths, dark and
