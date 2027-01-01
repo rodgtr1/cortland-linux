@@ -111,7 +111,6 @@ QJsonArray pendingApprovalsJson(const ApprovalDesk* desk) {
 
 QString normalizeApprovalMode(const QString& raw) {
     const QString m = raw.trimmed();
-    if (m == QLatin1String("claude-auto")) return QStringLiteral("review");
     if (m == QLatin1String("ask") || m == QLatin1String("auto") ||
         m == QLatin1String("review") || m == QLatin1String("bypass")) {
         return m;
@@ -2037,8 +2036,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         QStringLiteral("queue_merge_check"), QStringLiteral("queue_merge_output"), QStringLiteral("queue_audit"),
         QStringLiteral("queue_overview"),
         QStringLiteral("queue_item_diff"), QStringLiteral("queue_evidence_read"),
-        QStringLiteral("queue_fix_conflicts"),
-        QStringLiteral("queue_repair_pr"), QStringLiteral("queue_start_fix"), QStringLiteral("queue_rerun_ci"),
+        QStringLiteral("queue_start_fix"), QStringLiteral("queue_rerun_ci"),
         QStringLiteral("queue_update_branch"),
     };
     if (kQueueActions.contains(action)) {

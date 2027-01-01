@@ -1186,10 +1186,6 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         return reply(qOk(queueCandidateOutput(root, unit)));
     }
 
-    // Buttons a window from before Fix with an agent still has.
-    if (action == QLatin1String("queue_fix_conflicts") || action == QLatin1String("queue_repair_pr"))
-        return fail(QStringLiteral("Nothing was added: Fix with an agent replaced %1. Restart Cortland to get the new button")
-                        .arg(action == QLatin1String("queue_repair_pr") ? QStringLiteral("Repair PR") : QStringLiteral("Fix conflicts")));
     // Start a fix: the worktree, command and brief of its agent (daemonqueue_fix.cpp).
     if (action == QLatin1String("queue_start_fix"))
         return queueStartFix(conn, root, r.value(QStringLiteral("id")).toString().trimmed().toLower());

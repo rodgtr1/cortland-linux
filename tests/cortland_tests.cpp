@@ -287,17 +287,6 @@ private:
     bool m_counting = false;
 };
 
-// Preferences' Ollama model list, empty: the dialog loads without a server.
-class FakeOllamaModels : public QObject {
-    Q_OBJECT
-    Q_PROPERTY(bool available READ available CONSTANT)
-    Q_PROPERTY(QStringList models READ models CONSTANT)
-public:
-    bool available() const { return false; }
-    QStringList models() const { return {}; }
-    Q_INVOKABLE void refresh() {}
-};
-
 // First run's `integrations`: no desktop pieces here, so no Desktop step.
 class FakeIntegrations : public QObject {
     Q_OBJECT
@@ -536,7 +525,6 @@ struct MainWindowRig {
             qmlRegisterType<MarkdownText>("Cortland", 1, 0, "MarkdownText");
             qmlRegisterType<EditorDocument>("Cortland", 1, 0, "EditorDocument");
             qmlRegisterType<LineGutter>("Cortland", 1, 0, "LineGutter");
-            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
             return true;
         }();
         Q_UNUSED(registered);
@@ -626,9 +614,9 @@ struct MainWindowRig {
         ctx->setContextProperty("desktop", &desktop);
         ctx->setContextProperty("proofCard", &card);
         ctx->setContextProperty("paletteHelper", &palette);
-        // legacyDaemon: no looking for a cortlandd's sessions.
+        // versionMismatch: no looking for a cortlandd's sessions.
         ctx->setContextProperty("launch", QVariantMap{{"scripted", true}, {"command", ""}, {"directory", "/tmp"},
-                                                      {"daemonCheck", QVariantMap{{"legacyDaemon", true}}}});
+                                                      {"daemonCheck", QVariantMap{{"versionMismatch", true}}}});
         // What the empty stand-ins lack, said a hundred times over.
         engine.setOutputWarningsToStandardError(false);
         QLoggingCategory::setFilterRules("qt.qml.connections=false");
@@ -813,9 +801,7 @@ struct RecallHome {
     RecallHome() {
         qputenv("HOME", QFile::encodeName(dir.path()));
         write("bin/codex", "#!/bin/sh\necho \"$@\" >> \"" + QFile::encodeName(dir.path()) + "/started\"\nexec cat\n");
-        write("bin/ollama", "#!/bin/sh\nexit 1\n");  // no titles from the real one
-        for (const char* name : {"bin/codex", "bin/ollama"})
-            QFile::setPermissions(dir.filePath(name), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QFile::setPermissions(dir.filePath("bin/codex"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
         qputenv("PATH", QFile::encodeName(dir.filePath("bin")) + ":" + path);
         for (const QString& name : {QStringLiteral("alpha"), QStringLiteral("beta"), QStringLiteral("gamma")}) {
             const auto line = [](const QJsonObject& o) { return QJsonDocument(o).toJson(QJsonDocument::Compact) + "\n"; };
@@ -9866,19 +9852,6 @@ private slots:
         QCOMPARE(config.uiScale(), 0.75);
     }
 
-    void configAgentAvatarsDefaultOffAndToggles() {
-        QTemporaryDir dir;
-        const QString path = dir.path() + "/config.toml";
-        write(path, "[window]\npadding = 14\n");
-        Config config(path);
-        QVERIFY(!config.agentAvatars());
-        QVERIFY(config.setBool("window", "agent_avatars", true));
-        QVERIFY(config.agentAvatars());
-        QVERIFY(config.setBool("window", "agent_avatars", false));
-        QVERIFY(!config.agentAvatars());
-        QVERIFY(Config::defaultText().contains("agent_avatars = false"));
-    }
-
     void sessionAutoApproveRaisesOnlyAsk() {
         QCOMPARE(ApprovalDesk::effectiveMode("ask", true), QString("auto"));
         QCOMPARE(ApprovalDesk::effectiveMode("ask", false), QString("ask"));
@@ -11341,7 +11314,6 @@ private slots:
         QDir().mkpath(helpers);
         for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
             write(helpers + "/" + h, "#!/bin/sh\n");
-        write(home + "/.claude/skills/sidekick-panes/SKILL.md", "old");
         const QString elsewhere = dir.path() + "/mine";
         QDir().mkpath(elsewhere);
         QDir().mkpath(home + "/.codex/skills");
@@ -11354,7 +11326,6 @@ private slots:
         QVERIFY(skill.open(QIODevice::ReadOnly));
         QVERIFY(skill.readAll().contains("name: cortland-panes"));
         QVERIFY(QFileInfo::exists(home + "/.claude/skills/cortland-panes/agents/openai.yaml"));
-        QVERIFY(!QFileInfo::exists(home + "/.claude/skills/sidekick-panes"));
         // The queue's skill goes beside it.
         QFile queueSkill(home + "/.claude/skills/cortland-queue/SKILL.md");
         QVERIFY(queueSkill.open(QIODevice::ReadOnly));
@@ -12028,7 +11999,6 @@ private slots:
     // QT_QUICK_CONTROLS_MATERIAL_THEME=Dark, as the app runs).
     void agentSetupShowsCliSettingsAndHooks() {
         static const bool registered = [] {
-            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
             return true;
         }();
         Q_UNUSED(registered);
@@ -12562,7 +12532,6 @@ private slots:
     // is never shown. CORTLAND_REMOTE_SHOT_DIR saves a screenshot.
     void remotePreferencesShowHowToPair() {
         static const bool registered = [] {
-            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
             return true;
         }();
         Q_UNUSED(registered);
@@ -12651,7 +12620,6 @@ private slots:
     // offers nothing to confirm. CORTLAND_AGENT_SHOT_DIR saves screenshots.
     void preferencesPreviewsAgentRemoval() {
         static const bool registered = [] {
-            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
             return true;
         }();
         Q_UNUSED(registered);
@@ -17669,7 +17637,6 @@ private slots:
     // CORTLAND_TERMINAL_SHOT_DIR saves screenshots.
     void preferencesRestoresTheDefaultTerminal() {
         static const bool registered = [] {
-            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
             return true;
         }();
         Q_UNUSED(registered);
@@ -17968,6 +17935,98 @@ private slots:
         QVERIFY(!agentquestion::parse(noPrompt).has_value());
     }
 
+    // What the Agents panel calls a session: the pane's name, a worker's role,
+    // the agent's own title, else the tab's. Never a prompt, and never a title a
+    // local model once cached. An old [session_titles] section does nothing.
+    void agentsPanelNamesSessionsFromTheAgentsOwnTitle() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QByteArray oldCache = qgetenv("XDG_CACHE_HOME");
+        qputenv("XDG_CACHE_HOME", QFile::encodeName(dir.path()));
+        const auto restoreCache = qScopeGuard([&] {
+            if (oldCache.isNull()) qunsetenv("XDG_CACHE_HOME");
+            else qputenv("XDG_CACHE_HOME", oldCache);
+        });
+        write(dir.path() + "/config.toml", "[session_titles]\nenabled = false\nollama_model = \"llama3:8b\"\n");
+        Config config(dir.path() + "/config.toml");
+        QVERIFY2(config.error().isEmpty(), qPrintable(config.error()));
+
+        const auto line = [](const QJsonObject& o) { return QJsonDocument(o).toJson(QJsonDocument::Compact) + "\n"; };
+        const auto claudeLog = [&](const QString& title) {
+            QByteArray log = line({{"type", "user"}, {"message", QJsonObject{{"role", "user"}, {"content", "continue"}}}});
+            if (!title.isEmpty()) log += line({{"type", "ai-title"}, {"aiTitle", title}});
+            return log;
+        };
+        const QString titledLog = dir.path() + "/titled.jsonl", lateLog = dir.path() + "/late.jsonl",
+                      codexLog = dir.path() + "/codex.jsonl";
+        write(titledLog, claudeLog("Fix the login redirect"));
+        write(lateLog, claudeLog({}));
+        write(codexLog, line({{"type", "event_msg"},
+                              {"payload", QJsonObject{{"type", "user_message"}, {"message", "Fix the beta bug"}}}}));
+        // As an earlier version cached a title it had a local model make.
+        write(sessionrecall::defaultCachePath(),
+              line({{"version", 2},
+                    {"entries", QJsonArray{QJsonObject{
+                        {"path", codexLog}, {"mtimeNs", "0"}, {"generatedTitle", "Old Model Title"},
+                        {"record", QJsonObject{{"agent", "codex"}, {"sessionID", "s"}, {"resumeID", "s"},
+                                               {"title", "Fix the beta bug"}, {"resumeCommand", "codex resume s"},
+                                               {"logPath", codexLog}, {"generatedTitle", "Old Model Title"}}}}}}}));
+
+        Automation automation;
+        sessionrecall::LiveTitleQueue titles;
+        automation.setSessionTitles(&titles);
+        taskboard::Task task;
+        task.id = "ttitle";
+        task.leadPane = "lead";
+        task.workers << taskboard::Worker{"ttitle.1", "worker", "reviewer", "part", {}, "claude", "working"};
+        automation.applyDaemonStateEvent({{"kind", "tasks"}, {"task", taskboard::toJson(task)}});
+
+        std::vector<std::unique_ptr<TerminalView>> views;
+        const auto turn = [&](const QString& pane, const char* agent, const QString& log) {
+            automation.applyDaemonStateEvent({{"kind", "telemetry"}, {"paneId", pane}, {"agent", agent},
+                                              {"logPath", log}, {"telemetry", QJsonObject{{"inputTokens", 1}}}});
+            QVERIFY(titles.waitForDone(5000));
+            QCoreApplication::processEvents();
+        };
+        const auto open = [&](const QString& pane, const QString& name, const char* agent, const QString& log) {
+            auto view = std::make_unique<TerminalView>();
+            view->setPaneId(pane);
+            view->setTabId("tab-" + pane);
+            view->setPaneName(name);
+            view->reportAgentStatus("done", 2);
+            automation.registerPane(view.get());
+            automation.tabTitleChanged("tab-" + pane, "Tab " + pane);
+            views.push_back(std::move(view));
+            turn(pane, agent, log);
+        };
+        open("own", {}, "claude", titledLog);
+        open("late", {}, "claude", lateLog);
+        open("codex", {}, "codex", codexLog);
+        open("named", "impl", "claude", titledLog);
+        open("worker", {}, "claude", titledLog);
+
+        const auto title = [&](const QString& pane) { return automation.inboxRow(pane).value("title").toString(); };
+        const auto tabSession = [&](const QString& pane) {
+            for (const QVariant& v : automation.agentTabs())
+                if (v.toMap().value("tabId") == "tab-" + pane) return v.toMap().value("sessionTitle").toString();
+            return QString("no row");
+        };
+        QCOMPARE(title("own"), QString("Fix the login redirect"));
+        QCOMPARE(tabSession("own"), QString("Fix the login redirect"));
+        QCOMPARE(title("late"), QString("Tab late"));
+        QCOMPARE(tabSession("late"), QString());
+        QCOMPARE(title("codex"), QString("Tab codex"));
+        QCOMPARE(tabSession("codex"), QString());
+        QCOMPARE(title("named"), QString("impl"));
+        QCOMPARE(title("worker"), QString("reviewer"));
+
+        // Claude writes its title on a later turn.
+        write(lateLog, claudeLog("Fix the retry backoff"));
+        turn("late", "claude", lateLog);
+        QCOMPARE(title("late"), QString("Fix the retry backoff"));
+        QCOMPARE(tabSession("late"), QString("Fix the retry backoff"));
+    }
+
     void agentSummarySocketAction() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -18011,6 +18070,9 @@ private slots:
                               {"message", QJsonObject{{"role", "assistant"},
                                                       {"content", "Fixed the retry backoff and all tests pass."}}}})
                 .toJson(QJsonDocument::Compact) +
+            "\n" +
+            QJsonDocument(QJsonObject{{"type", "ai-title"}, {"aiTitle", "Fix flaky retry test"}})
+                .toJson(QJsonDocument::Compact) +
             "\n";
         write(claudeLog, claudeLines);
 
@@ -18037,9 +18099,7 @@ private slots:
         QVERIFY(sandboxServer.listen());
 
         Automation automation;
-        sessionrecall::LiveTitleQueue titles(
-            dir.path() + "/titles.json",
-            sessionrecall::Titler([](const QString&) { return std::optional<QString>("Fix flaky retry test"); }));
+        sessionrecall::LiveTitleQueue titles;
         automation.setSessionTitles(&titles);
         connect(&server, &IpcServer::request, &automation, &Automation::handle);
         connect(&sandboxServer, &IpcServer::request, &automation, &Automation::handle);
@@ -18156,6 +18216,7 @@ private slots:
         QCOMPARE(b.value("cwd").toString(), plainDir);
         QCOMPARE(b.value("repo").toString(), QString("plain-dir"));
         QVERIFY(!b.contains("branch"));
+        QVERIFY(!b.contains("title"));  // Codex writes none, and its prompt isn't one
         QCOMPARE(b.value("last_message").toString().size(), 8000);
         QVERIFY(!b.contains("question"));
 
@@ -20366,7 +20427,6 @@ private slots:
         // In progress, whatever its state; then one that waits on the lead.
         leads({ledItem("q1", "running", me, {{"pane", "w1"}}), ledItem("q2", "ready", me)});
         QCOMPARE(tag()["status"].toString(), QString("1 worker"));
-        QCOMPARE(tag()["busyWorkers"].toInt(), 1);
         QCOMPARE(lines(), QStringList{"Item q1 · working"});
         QCOMPARE(tag()["leads"].toList()[0].toMap()["pane"].toString(), QString("w1"));
         QCOMPARE(tag()["leads"].toList()[0].toMap()["item"].toString(), QString("q1"));
@@ -20407,7 +20467,6 @@ private slots:
         QCOMPARE(tag()["title"].toString(), QString("tboth"));
         QCOMPARE(tag()["role"].toString(), QString("lead · Fix it"));
         QCOMPARE(tag()["status"].toString(), QString("2 workers"));
-        QCOMPARE(tag()["busyWorkers"].toInt(), 2);
         QCOMPARE(lines(), (QStringList{"tboth.1 impl · working", "Item q1 · working"}));
         task.workers[0].status = "reported";
         setTask();
@@ -22603,7 +22662,6 @@ private slots:
     // and writes it; an edit to the file by hand shows in it too.
     void preferencesQueueCheckboxWritesQueueEnabled() {
         static const bool registered = [] {
-            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
             return true;
         }();
         Q_UNUSED(registered);
@@ -28286,7 +28344,6 @@ private slots:
     // installer takes. CORTLAND_ABOUT_SHOT_DIR saves screenshots.
     void preferencesAboutShowsAndCopiesDiagnostics() {
         static const bool registered = [] {
-            qmlRegisterType<FakeOllamaModels>("Cortland", 1, 0, "OllamaModels");
             return true;
         }();
         Q_UNUSED(registered);

@@ -6501,7 +6501,6 @@ private slots:
         QCOMPARE(s->name, QString("stage-and-commit"));
         QCOMPARE(s->title, QString("Stage And Commit"));
         QVERIFY(s->submit);
-        QVERIFY(parse("---\nsidekick-palette: true\nname: old\n---\n", "x"));
         QVERIFY(!parse("---\nname: plain\n---\n", "x"));
         QVERIFY(!parse("no frontmatter\n---\ncortland-palette: true\n---\n", "x"));
         QVERIFY(!parse("---\n  cortland-palette: true\n---\n", "x"));  // nested, not top level

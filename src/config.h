@@ -33,7 +33,6 @@ class Config : public QObject {
     Q_PROPERTY(bool shellIntegration READ shellIntegration NOTIFY changed)
     Q_PROPERTY(QString approvalMode READ approvalMode NOTIFY changed)
     Q_PROPERTY(qreal uiScale READ uiScale NOTIFY changed)
-    Q_PROPERTY(bool agentAvatars READ agentAvatars NOTIFY changed)
     Q_PROPERTY(qreal editorFontSize READ editorFontSize NOTIFY changed)
     Q_PROPERTY(qreal sidebarFontSize READ sidebarFontSize NOTIFY changed)
     Q_PROPERTY(qreal sidebarTextScale READ sidebarTextScale NOTIFY changed)
@@ -78,9 +77,6 @@ public:
     // `[window] ui_scale` (Linux only): the size of everything but the
     // terminal's text: the rail, sidebar, tabs, dialogs, and changes pane.
     qreal uiScale() const { return std::clamp(num("window", "ui_scale", 1.0), 0.75, 2.0); }
-    // `[window] agent_avatars`: a small character at the start of each pane
-    // header that shows the pane's agent state.
-    bool agentAvatars() const { return flag("window", "agent_avatars", false); }
     // `[sidebar] font_size` (Linux only): the panels' main text, in points;
     // their smaller text and their rows follow in proportion.
     qreal sidebarFontSize() const { return std::clamp(num("sidebar", "font_size", 13), 10.0, 24.0); }
@@ -114,11 +110,9 @@ public:
     QStringList shellArgs() const;
     QString defaultCwd() const { return str("shell", "default_cwd", "~"); }
     bool shellIntegration() const { return flag("shell", "integration", true); }
-    // ask | auto | review | bypass; the legacy "claude-auto" means review and
-    // anything unrecognized means ask.
+    // ask | auto | review | bypass; anything unrecognized means ask.
     QString approvalMode() const {
         const QString m = str("approval", "mode", "ask");
-        if (m == "claude-auto") return "review";
         return QStringList{"ask", "auto", "review", "bypass"}.contains(m) ? m : "ask";
     }
     // [sandbox] (Linux only): panes run inside bwrap (sandbox.h).
@@ -130,9 +124,9 @@ public:
     bool alarmEnabled() const { return flag("alarm", "enabled", true); }
     // [tasks] headless_workers: task workers start with no pane (Agents inbox).
     bool headlessWorkers() const { return flag("tasks", "headless_workers", false); }
-    // [queue] (experimental, docs/queue.md): a per-repository backlog of specs
-    // that Cortland runs as tasks. enabled: off by default; nothing of the
-    // queue is reachable without it. max_running: workers at once per repo.
+    // [queue] (docs/queue.md): a per-repository backlog of specs that Cortland
+    // runs as tasks. enabled: on by default; false leaves nothing of the queue
+    // reachable. max_running: workers at once per repo.
     bool queueEnabled() const { return flag("queue", "enabled", true); }
     int queueMaxRunning() const { return qBound(1, int(num("queue", "max_running", 2)), 16); }
     // [queue] heavy_checks: the checks (cortland-ctl verify, and the queue's
@@ -195,12 +189,6 @@ public:
     // [[sandbox.profile]]: per-repository settings (Sandbox::parseProfiles).
     QStringList sandboxEnv() const { return stringList("sandbox", "env"); }
     QVariantList sandboxProfiles() const { return value("sandbox", "profile").toList(); }
-    // [session_titles]: the Agents panel titles each agent session in a few
-    // words, from the agent's own title or the local Ollama (never a cloud
-    // model). ollama_model: the model to ask for first; empty means gemma4:12b,
-    // else the first one installed.
-    bool sessionTitlesEnabled() const { return flag("session_titles", "enabled", true); }
-    QString sessionTitlesOllamaModel() const { return str("session_titles", "ollama_model", ""); }
     // [remote] (Linux only): cortland-api HTTP server over Tailscale Serve.
     bool remoteEnabled() const { return flag("remote", "enabled", false); }
     QStringList remoteAllowedLogins() const { return stringList("remote", "allowed_logins"); }

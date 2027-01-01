@@ -338,7 +338,6 @@ struct HandshakeInfo {
     bool ok = false;
     uint32_t serverVersion = 0;
     QString serverBuildId;
-    bool legacyDaemon = false;
     bool versionMismatch = false;
     QString error;
 };
@@ -362,17 +361,11 @@ HandshakeInfo performHandshake(int fd, QByteArray& inbuf, uint32_t clientVersion
         return info;
     }
     if (!ackOk) {
-        if (info.serverVersion == 1 && clientVersion >= 2) {
-            info.legacyDaemon = true;
-            info.error = err.isEmpty() ? QStringLiteral("legacy cortlandd v1 running") : err;
-        } else {
-            info.versionMismatch = true;
-            info.error = err.isEmpty()
-                             ? QStringLiteral("cortlandd protocol version mismatch: client v%1, daemon v%2")
-                                   .arg(clientVersion)
-                                   .arg(info.serverVersion)
-                             : err;
-        }
+        info.versionMismatch = true;
+        info.error = err.isEmpty() ? QStringLiteral("cortlandd protocol version mismatch: client v%1, daemon v%2")
+                                         .arg(clientVersion)
+                                         .arg(info.serverVersion)
+                                   : err;
         return info;
     }
     if (info.serverVersion < cortlandd::kMinProtocolVersion) {
@@ -494,7 +487,6 @@ struct ConnectResult {
     bool ok = false;
     OwnedFd fd;
     QByteArray inbuf;
-    bool legacyDaemon = false;
     bool versionMismatch = false;
     QString error;
 };
@@ -536,7 +528,6 @@ ConnectResult connectAndHandshakeWorker(const QString& sock, const QString& ctrl
     QByteArray inbuf;
     HandshakeInfo hs = performHandshake(owned.get(), inbuf, protocolVersion, ioTimeoutMs, cancel);
     if (!hs.ok) {
-        res.legacyDaemon = hs.legacyDaemon;
         res.versionMismatch = hs.versionMismatch;
         res.error = hs.error;
         return res;
@@ -568,7 +559,6 @@ ConnectResult connectAndHandshakeWorker(const QString& sock, const QString& ctrl
                     res.inbuf = std::move(inbuf2);
                     return res;
                 }
-                res.legacyDaemon = hs2.legacyDaemon;
                 res.versionMismatch = hs2.versionMismatch;
                 res.error = hs2.error;
                 return res;
@@ -616,7 +606,6 @@ struct AsyncOpResult {
     bool attachedExited = false;
     qint64 replayBytes = -1;
     QJsonObject attachedAgentState;
-    bool legacyDaemon = false;
     bool versionMismatch = false;
     bool displaced = false;
     QString error;
@@ -642,27 +631,6 @@ struct ReconnectResult {
 qint64 attachedReplayBytes(const QJsonObject& attached) {
     const QJsonValue v = attached.value(QStringLiteral("replayBytes"));
     return v.isDouble() ? std::max<qint64>(0, v.toInteger()) : -1;
-}
-
-int queryLegacyV1SessionCount(const QString& sock) {
-    int err = 0;
-    const int fd = connectUnixSocket(sock, err);
-    if (fd < 0) return 0;
-    QByteArray inbuf;
-    const HandshakeInfo hs = performHandshake(fd, inbuf, 1);
-    if (!hs.ok) {
-        ::close(fd);
-        return 0;
-    }
-    if (!writeAllSyncFd(fd, cortlandd::encodeFrame(cortlandd::FrameType::List), 2000)) {
-        ::close(fd);
-        return 0;
-    }
-    cortlandd::Frame reply;
-    const bool ok = readFrameSyncFd(fd, inbuf, reply, 2000) && reply.type == cortlandd::FrameType::SessionList;
-    ::close(fd);
-    if (!ok) return 0;
-    return int(QJsonDocument::fromJson(reply.payload).object().value(QStringLiteral("sessions")).toArray().size());
 }
 
 } // namespace
@@ -790,7 +758,7 @@ QString DaemonPty::daemonBinaryPath() {
     return QStandardPaths::findExecutable(QStringLiteral("cortlandd"));
 }
 
-DaemonProbeResult DaemonPty::probeDaemon(const QString& socketPathOverride, bool quiet) {
+DaemonProbeResult DaemonPty::probeDaemon(const QString& socketPathOverride) {
     DaemonProbeResult res;
     const bool remote = isRemoteMode();
     const QString sock = socketPathOverride.isEmpty() ? socketPath() : socketPathOverride;
@@ -812,17 +780,7 @@ DaemonProbeResult DaemonPty::probeDaemon(const QString& socketPathOverride, bool
     ::close(fd);
     res.protocolVersion = hs.serverVersion;
     res.buildId = hs.serverBuildId;
-    res.legacyV1 = hs.legacyDaemon;
     res.error = hs.error;
-    if (hs.legacyDaemon) {
-        if (quiet) return res;
-        if (!remote) res.legacySessionCount = queryLegacyV1SessionCount(sock);
-        cortlandd::logMessage(QStringLiteral("cortland"),
-                              QStringLiteral("detected legacy v1 cortlandd on %1 with %2 sessions")
-                                  .arg(sock)
-                                  .arg(res.legacySessionCount));
-        return res;
-    }
     if (hs.ok && hs.serverVersion >= 2 && !hs.serverBuildId.isEmpty() && hs.serverBuildId != cortlandd::buildId()) {
         res.buildMismatch = true;
     }
@@ -989,14 +947,12 @@ DaemonPty::~DaemonPty() {
 bool DaemonPty::connectAndHandshake(bool allowAutoStart) {
     closeSocket();
     m_versionMismatch = false;
-    m_legacyDaemon = false;
     m_lastError.clear();
     const QString sock = socketPath();
     ConnectResult cr = connectAndHandshakeWorker(sock, g_controlSocketPathOverride, daemonBinaryPath(), allowAutoStart,
                                                  g_autoStartEnabled, cortlandd::buildId(), m_protocolVersion,
                                                  ioTimeoutMs(), nullptr);
     if (!cr.ok) {
-        m_legacyDaemon = cr.legacyDaemon;
         m_versionMismatch = cr.versionMismatch;
         m_lastError = cr.error;
         return false;
@@ -1151,7 +1107,6 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
 
     closeSocket();
     m_versionMismatch = false;
-    m_legacyDaemon = false;
     m_attachedExited = false;
     m_attachedAgentState = {};
     m_lastError.clear();
@@ -1227,7 +1182,6 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
                 m_respawnOnResume = true;
                 return;
             }
-            m_legacyDaemon = res.legacyDaemon;
             m_versionMismatch = res.versionMismatch;
             m_lastError = res.error;
             emit startFailed(m_lastError);
@@ -1264,7 +1218,6 @@ void DaemonPty::startAsync(const QString& program, const QStringList& args, cons
         ConnectResult cr = connectAndHandshakeWorker(sock, ctrlSock, bin, /*allowAutoStart=*/true, autoStart, wantBuild,
                                                      protoVer, timeoutMs, cancel.get());
         if (!cr.ok) {
-            out.legacyDaemon = cr.legacyDaemon;
             out.versionMismatch = cr.versionMismatch;
             out.error = cr.error;
             return out;
@@ -1316,7 +1269,6 @@ void DaemonPty::attachAsync(const QString& sessionId, int cols, int rows, int pi
 
     closeSocket();
     m_versionMismatch = false;
-    m_legacyDaemon = false;
     m_attachedExited = false;
     m_attachedAgentState = {};
     m_lastError.clear();
@@ -1372,7 +1324,6 @@ void DaemonPty::attachAsync(const QString& sessionId, int cols, int rows, int pi
                 pauseForDisplacement();
                 return;
             }
-            m_legacyDaemon = res.legacyDaemon;
             m_versionMismatch = res.versionMismatch;
             m_lastError = res.error;
             emit attachFailed(m_lastError);
@@ -1411,7 +1362,6 @@ void DaemonPty::attachAsync(const QString& sessionId, int cols, int rows, int pi
         ConnectResult cr = connectAndHandshakeWorker(sock, ctrlSock, bin, /*allowAutoStart=*/false, autoStart,
                                                      wantBuild, protoVer, timeoutMs, cancel.get());
         if (!cr.ok) {
-            out.legacyDaemon = cr.legacyDaemon;
             out.versionMismatch = cr.versionMismatch;
             out.error = cr.error;
             return out;

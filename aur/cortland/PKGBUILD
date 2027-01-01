@@ -16,8 +16,7 @@ optdepends=('qt6-svg: preview changed SVG images in the changes pane'
             'ripgrep: faster Search panel (falls back to grep)'
             'fd: faster quick open'
             'bubblewrap: sandboxed panes'
-            'github-cli: pull requests from the Changes panel'
-            'ollama: local session titles (Agents panel, Session Recall) when the agent has none of its own')
+            'github-cli: pull requests from the Changes panel')
 makedepends=('gcc' 'make' 'git' 'tomlplusplus' 'zig' 'minisign')
 install=cortland.install
 _ghostty_ver=1.0.2

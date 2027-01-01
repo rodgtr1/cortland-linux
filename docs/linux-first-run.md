@@ -18,7 +18,7 @@ don't see the setup dialog, follow the Preferences path in [§1.3](#13-connect-a
 | `curl` | Required for the command below | The AppImage path also needs `sha256sum` or `shasum`. |
 | Arch: `git`, `base-devel` | Required on Arch | The one-line install builds the package with `makepkg`. Omarchy already has these. Anywhere else: `sudo pacman -S --needed base-devel git`. |
 | An agent CLI: `claude`, `codex`, `pi` or `agy` | Required for an agent result | You install it and sign in to it yourself. Cortland never installs one. Without one, Cortland is a plain terminal. |
-| `bubblewrap`, `ripgrep`, `fd`, `github-cli`, `ollama`, `qt6-svg`, `qt6-imageformats`, formatters | Optional | See "Optional extras" in the README's [Shipped skills](../README.md#shipped-skills) section and the PKGBUILD's `optdepends`. Nothing on the first run needs them. |
+| `bubblewrap`, `ripgrep`, `fd`, `github-cli`, `qt6-svg`, `qt6-imageformats`, formatters | Optional | See "Optional extras" in the README's [Shipped skills](../README.md#shipped-skills) section and the PKGBUILD's `optdepends`. Nothing on the first run needs them. |
 | Omarchy bar, Waybar, Hyprland, `xdg-terminal-exec` | Optional | Only for the desktop extras ([§1.5](#15-desktop-extras-optional-skippable)). |
 
 **Cost.** Cortland is free (Apache-2.0) and has no account. Each agent uses
@@ -26,8 +26,9 @@ its own subscription or API key, and Cortland shows the cost the agent reports
 once hooks are installed. Some features start extra agent sessions, and each
 of those uses tokens: the delegate and second-opinion skills (on by default,
 but they only run when you ask for them), tasks, and the work queue (its reviewer is
-another model). Session titles are the agent's own or, when it has none,
-made by a local Ollama, never by a cloud model. The remote API is off by default.
+another model). Session titles are the agent's own, so they use no extra
+tokens; a session without one shows the tab's title in the Agents panel and
+its first prompt in Session Recall. The remote API is off by default.
 
 ### 1.1 Install
 

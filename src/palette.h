@@ -37,8 +37,7 @@ struct Skill {
     bool operator==(const Skill&) const = default;
 };
 
-// The skill a SKILL.md describes when it carries the tag (or the former
-// `sidekick-palette` spelling); nothing otherwise.
+// The skill a SKILL.md describes when it carries the tag; nothing otherwise.
 std::optional<Skill> parse(const QString& contents, const QString& fallbackName);
 // Letters, digits, and `_ : . -` only: the name is typed into a pane that
 // may be a shell, so `;` or `$(` can't ride in on it.

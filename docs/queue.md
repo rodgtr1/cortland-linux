@@ -843,9 +843,7 @@ until the fix's commits are accepted.
 
 It replaced Fix conflicts and Repair PR, which each added a fix item. Items
 they made (`merge_target:`, the commit to merge in, or `pr_repair:`) still
-run, and are accepted and published like any fix. A window from before that
-still sends `queue_fix_conflicts` or `queue_repair_pr` is told so, and
-nothing is added.
+run, and are accepted and published like any fix.
 
 **Dismiss** hides the card (the stack stays); the stack file records the
 branch it was dismissed for (`dismissed:`), so it stays gone after a

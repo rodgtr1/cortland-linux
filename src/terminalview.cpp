@@ -728,7 +728,6 @@ void TerminalView::onDaemonStarted(DaemonPty* daemon) {
 void TerminalView::onDaemonStartFailed(DaemonPty* daemon, QString err) {
     if (m_pty != daemon) return;
     m_connecting = false;
-    const bool isLegacy = daemon->legacyDaemon();
     const bool isVersionMismatch = daemon->versionMismatch();
     const QByteArray queuedInput = daemon->takePendingInput();
     const PendingLaunch pending = m_pendingLaunch.value_or(PendingLaunch{});
@@ -762,17 +761,9 @@ void TerminalView::onDaemonStartFailed(DaemonPty* daemon, QString err) {
         return;
     }
 
-    if (isLegacy) {
-        // Legacy v1 daemon cannot be taken over and must not be killed;
-        // fall back silently to an in-process PTY (the window shows one banner).
-        qWarning("cortlandd: legacy v1 daemon running (%s); falling back to in-process PTY", qPrintable(err));
-        cortlandd::logMessage(QStringLiteral("terminalview"),
-                              QStringLiteral("legacy v1 daemon; falling back to in-process PTY (%1)").arg(err));
-    } else {
-        qWarning("cortlandd unavailable (%s); falling back to in-process PTY", qPrintable(err));
-        cortlandd::logMessage(QStringLiteral("terminalview"),
-                              QStringLiteral("cortlandd unavailable (%1); falling back to in-process PTY").arg(err));
-    }
+    qWarning("cortlandd unavailable (%s); falling back to in-process PTY", qPrintable(err));
+    cortlandd::logMessage(QStringLiteral("terminalview"),
+                          QStringLiteral("cortlandd unavailable (%1); falling back to in-process PTY").arg(err));
 
     const int pxW = int(m_viewCols * m_cellW * m_dpr);
     const int pxH = int(m_viewRows * m_cellH * m_dpr);

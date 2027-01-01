@@ -33,9 +33,9 @@ public:
     // Then kills them: "ended", "unreachable" (nothing was stopped) or
     // "unconfirmed" (cortlandd didn't answer, so they may still be running).
     Q_INVOKABLE QString endAllDaemonSessions();
-    // Probes cortlandd on startup: if a legacy v1 daemon is running, returns
-    // legacyDaemon=true and a user-facing notice without touching it; if a v2+
-    // daemon has a different build id, triggers live takeover via --takeover.
+    // Probes cortlandd on startup: a remote one that can't complete the
+    // handshake returns versionMismatch=true and a user-facing notice; a local
+    // one with a different build id is taken over live via --takeover.
     Q_INVOKABLE QVariantMap checkDaemonOnStartup(const QString& socketPathOverride = {});
     // Lists unattached cortlandd sessions not in `claimedSessionIds` and
     // returns descriptors for every one of them (live or exited, bare shell or
@@ -61,7 +61,6 @@ public:
     static QVariantList groupReopenedTabs(const QVariantList& sessions, const QJsonArray& tabLayouts,
                                           QStringList taken = {});
     static QString reopenedNoticeText(int count);
-    static QString legacyDaemonNoticeText(int sessionCount);
     // What the quit dialog says is running: `needsYou`, `working` and
     // `idle` agents (`headless` of them with no pane), `programs` in other sessions, `local`
     // programs outside cortlandd (which can't be kept), `unsaved` files, and

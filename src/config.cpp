@@ -157,11 +157,6 @@ QString Config::defaultText() {
 # macOS, so the same file works on both; keys that only apply to one
 # platform are ignored on the other.
 
-[theme]
-# name: "omarchy" follows the current Omarchy theme live (colors.toml).
-#   Without Omarchy, Cortland uses Tokyo Night.
-name = "omarchy"
-
 [font]
 # family: any monospace font; "" uses the system monospace font (Omarchy
 #   points it at the font picked with omarchy-font-set).
@@ -187,12 +182,6 @@ opacity = 1.0
 #   changes pane, leaving the terminal's text as [font] size sets it.
 #   Linux only (macOS has its own text size setting).
 ui_scale = 1.0
-# agent_avatars: true | false. Off by default. A small character at the
-#   start of each pane header (task panes and panes in split tabs) that shows
-#   the agent's state: working, needs you, done, failed, or idle, and pops
-#   out over the pane for a moment when it turns to needs you, done, or
-#   failed. It moves only while the window is active.
-agent_avatars = false
 
 [sidebar]
 # font_size: points for the text in the sidebar panels (Files, Search, Git,

@@ -3,7 +3,6 @@
 // own temp tree; the golden fixtures under fixtures/sessionrecall are read only.
 
 #include "sessionrecall.h"
-#include "ollamamodels.h"
 #include "sessionrecallmodel.h"
 
 #include <QDir>
@@ -652,14 +651,13 @@ private slots:
         }
     }
 
-    void cacheFromAnOlderVersionIsReparsedAndKeepsItsTitles() {
+    void cacheFromAnOlderVersionIsReparsed() {
         const QString log = writeCodexLog("11111111-2222-3333-4444-555555555555", "/repo", "Fix the beta bug");
         QFile f(log);
         QVERIFY(f.open(QIODevice::Append));
         f.write(jsonl({codexUser("now add a changelog entry", "2026-07-06T12:00:00Z")}));
         f.close();
         refresh();
-        cache::storeGeneratedTitle("Beta Bug Fix", log, cachePath());
 
         // As v0.1.4 wrote it: version 1, without the new fields.
         auto edit = [&](const std::function<void(QJsonObject&)>& change) {
@@ -680,12 +678,11 @@ private slots:
             root["entries"] = QJsonArray{entry};
             root["version"] = 1;
         });
-        // Storing a title rewrites the file, which mustn't pass the old entry off as new.
-        cache::storeGeneratedTitle("Beta Bug Fixed", log, cachePath());
+        // Rewriting the file mustn't pass the old entry off as new.
+        QVERIFY(cache::save(cache::load(cachePath()), cachePath()));
         const Record r = refresh().value(0);
         QCOMPARE(r.lastPrompt, QStringLiteral("now add a changelog entry"));
         QCOMPARE(r.lastActivity, scanner::parseTimestamp("2026-07-06T12:00:00Z"));
-        QCOMPARE(r.generatedTitle, QStringLiteral("Beta Bug Fixed"));
         // And from then on it is cached like any other, the new fields included.
         edit([](QJsonObject& root) { QCOMPARE(root["version"].toInt(), 2); });
         QCOMPARE(refresh().value(0), r);
@@ -1194,7 +1191,6 @@ private slots:
         for (const transcript::Turn& t : transcript::tail(path, Agent::Pi)) said << t.text;
         QCOMPARE(said, QStringList({"why does   the\napp crash", "Checking crash logs.", "now write a test for it",
                                     "Test written.", "thanks"}));
-        QCOMPARE(transcript::opening(path).reply, QString("Checking crash logs."));
     }
 
     void piPreviewAndSearchSkipToolOutputAndThinking() {
@@ -1221,25 +1217,19 @@ private slots:
         QVERIFY(ledger::agentNameForCommand({"pip"}).isEmpty());
     }
 
-    // A Pi session nobody named gets a local title; a named one keeps its name.
-    void piLocalTitles() {
+    // A Pi session's name is its title; one nobody named has none yet.
+    void piLiveTitles() {
         const QString named = writePiLog("a_named.jsonl", jsonl(piSession()));
         const QString plain = writePiLog("a_plain.jsonl", jsonl(piSession().mid(0, 5)));
-        int asked = 0;
-        LiveTitleQueue live(cachePath(), Titler([&asked](const QString&) -> std::optional<QString> {
-                                ++asked;
-                                return QStringLiteral("Find the crash");
-                            }));
-        QHash<QString, QString> titles;
-        connect(&live, &LiveTitleQueue::titled, this, [&](const QString& log, const QString& t) { titles.insert(log, t); });
+        LiveTitleQueue live;
+        QSignalSpy spy(&live, &LiveTitleQueue::titled);
         live.request(named, Agent::Pi);
         live.request(plain, Agent::Pi);
-        QTRY_COMPARE(titles.size(), 2);
-        QCOMPARE(titles.value(named), QString("Crash hunt"));
-        QCOMPARE(titles.value(plain), QString("Find the crash"));
-        QCOMPARE(asked, 1);
-        for (const Record& r : refresh())
-            if (r.logPath == plain) QCOMPARE(r.displayTitle(), QString("Find the crash"));
+        QVERIFY(live.waitForDone(5000));
+        QCoreApplication::processEvents();
+        QCOMPARE(spy.size(), 1);
+        QCOMPARE(live.title(named), QString("Crash hunt"));
+        QVERIFY(live.title(plain).isEmpty());
     }
 
     void codexResumeArgv() {
@@ -1711,188 +1701,68 @@ private slots:
         QVERIFY(transcript::turns(tmp("does-not-exist.jsonl")).isEmpty());
     }
 
-    // MARK: - Titler
-
-    void titlerCleansQuotesAndTrailingPeriod() {
-        const Titler t([](const QString&) { return std::optional<QString>("  \"Fix Login Bug.\"  \n"); });
-        QCOMPARE(t.title("please fix the login bug"), std::optional<QString>("Fix Login Bug"));
-    }
-
-    void titlerRejectsEmptyOutput() {
-        const Titler t([](const QString&) { return std::optional<QString>("   \n"); });
-        QVERIFY(!t.title("some request"));
-    }
-
-    void titlerRejectsEchoOfPrompt() {
-        const Titler t([](const QString&) { return std::optional<QString>("Refactor the parser"); });
-        QVERIFY(!t.title("Refactor the parser"));
-    }
-
-    void titlerStripsThinkingTraceAndTakesTitle() {
-        const Titler t([](const QString&) {
-            return std::optional<QString>("Thinking...\nThe user wants to fix the login bug, so a good title is "
-                                          "short.\n...done thinking.\n\nFix Login Bug");
-        });
-        QCOMPARE(t.title("please fix the login bug"), std::optional<QString>("Fix Login Bug"));
-    }
-
-    void titlerStripsAnsiEscapeSequences() {
-        const Titler t([](const QString&) {
-            return std::optional<QString>("\x1b[3D\x1b[KFix \x1b[KLogin Bug\x1b[K\n");
-        });
-        QCOMPARE(t.title("fix the login flow"), std::optional<QString>("Fix Login Bug"));
-    }
-
-    void titlerCapsLength() {
-        const Titler t([](const QString&) { return std::optional<QString>(QString("word ").repeated(30)); });
-        const auto title = t.title("anything");
-        QVERIFY(title);
-        QVERIFY(title->size() <= Titler::kMaxTitleChars);
-        QVERIFY(!title->endsWith(' '));
-    }
-
-    void titlerReturnsNothingWhenRunnerFails() {
-        const Titler t([](const QString&) { return std::optional<QString>(); });
-        QVERIFY(!t.title("anything"));
-    }
-
-    void titlerSkipsBlankInputWithoutCallingRunner() {
-        bool hit = false;
-        const Titler t([&hit](const QString&) {
-            hit = true;
-            return std::optional<QString>("X");
-        });
-        QVERIFY(!t.title("   \n  "));
-        QVERIFY(!hit);
-    }
-
-    void promptBuilderTruncatesLongInput() {
-        const QString prompt = Titler::buildPrompt(QString(5000, 'a'));
-        QVERIFY(prompt.contains(QString(Titler::kMaxPromptChars, 'a')));
-        QVERIFY(!prompt.contains(QString(Titler::kMaxPromptChars + 1, 'a')));
-        QVERIFY(prompt.endsWith("\n\nTitle:"));
-    }
-
-    void ollamaRunnerFailsQuietlyWithoutTheBinary() {
-        QVERIFY(!Titler::runOllama("prompt", tmp("no-such-ollama"), Titler::defaultModel(), 1000));
-    }
-
-    void ollamaRunnerPassesThePromptOnStdin() {
-        // A stand-in binary that echoes its argv and stdin proves the call shape
-        // without Ollama: the prompt never appears in argv.
-        const QString fake = tmp("ollama");
-        QVERIFY(writeFile(fake, "#!/bin/sh\nprintf '%s|' \"$@\"\ncat\n"));
-        QFile::setPermissions(fake, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
-        const auto out = Titler::runOllama("-a b; rm -rf x", fake, "m", 5000);
-        QCOMPARE(out, std::optional<QString>("run|m|--think=false|-a b; rm -rf x"));
-    }
-
-    void ollamaRunnerStopsWhenCancelled() {
-        const QString fake = tmp("ollama");
-        QVERIFY(writeFile(fake, "#!/bin/sh\nsleep 30\n"));
-        QFile::setPermissions(fake, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
-        std::atomic<bool> cancelled{false};
-        std::thread canceller([&cancelled] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            cancelled = true;
-        });
-        QElapsedTimer clock;
-        clock.start();
-        const auto out = Titler::runOllama("p", fake, "m", 30'000, &cancelled);
-        canceller.join();
-        QVERIFY(!out);
-        QVERIFY(clock.elapsed() < 5000);
-    }
-
-    void modelListParsesNames() {
-        const QString out = "NAME              ID            SIZE      MODIFIED\n"
-                            "gemma4:12b        abc123        8.1 GB    2 days ago\n"
-                            "qwen3:latest      def456        4.0 GB    3 weeks ago\n\n";
-        QCOMPARE(Titler::parseModelList(out), QStringList({"gemma4:12b", "qwen3:latest"}));
-        QCOMPARE(Titler::parseModelList("NAME ID SIZE MODIFIED\n"), QStringList());
-    }
-
-    void pickerListsOnlyTextModels() {
-        const QString out = "NAME                     ID       SIZE      MODIFIED\n"
-                            "gemma4:12b               abc123   8.1 GB    2 days ago\n"
-                            "nomic-embed-text:latest  def456   274 MB    3 weeks ago\n"
-                            "qwen3:latest             fed789   4.0 GB    3 weeks ago\n";
-        QCOMPARE(OllamaModels::textModels(out), QStringList({"gemma4:12b", "qwen3:latest"}));
-    }
-
-    void pickerReadsTheInstalledOllama() {
-        QTemporaryDir bin;
-        QVERIFY(bin.isValid());
-        QFile fake(bin.filePath("ollama"));
-        QVERIFY(fake.open(QIODevice::WriteOnly));
-        fake.write("#!/bin/sh\nprintf 'NAME ID SIZE MODIFIED\\nllama3:8b x 4 GB now\\nmxbai-embed-large y 1 GB now\\n'\n");
-        fake.close();
-        fake.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
-        const QByteArray oldPath = qgetenv("PATH");
-        qputenv("PATH", bin.path().toUtf8() + ":" + oldPath);
-        OllamaModels models;
-        qputenv("PATH", oldPath);
-        QVERIFY(models.available());
-        QTRY_COMPARE(models.models(), QStringList({"llama3:8b"}));
-    }
-
-    void modelResolutionNeverNamesAnUninstalledModel() {
-        const QString fake = tmp("ollama");
-        QVERIFY(writeFile(fake, "#!/bin/sh\nprintf 'NAME ID\\nqwen3:latest x\\nllama3:8b y\\n'\n"));
-        QFile::setPermissions(fake, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
-        QCOMPARE(Titler::resolveModel(fake, "llama3:8b"), QStringLiteral("llama3:8b"));
-        QCOMPARE(Titler::resolveModel(fake, "qwen3"), QStringLiteral("qwen3:latest"));
-        // gemma4:12b (the default) isn't installed: the first one that is.
-        QCOMPARE(Titler::resolveModel(fake, "missing"), QStringLiteral("qwen3:latest"));
-        QVERIFY(writeFile(fake, "#!/bin/sh\nprintf 'NAME ID\\n'\n"));
-        QCOMPARE(Titler::resolveModel(fake, {}), QString());
-    }
-
-    void sessionPromptCarriesRequestAndReplyAsData() {
-        const QString prompt = Titler::buildSessionPrompt("continue", "Picking up the flaky search sort test");
-        QVERIFY(prompt.contains("<<<REQUEST\ncontinue\nREQUEST>>>"));
-        QVERIFY(prompt.contains("<<<REPLY\nPicking up the flaky search sort test\nREPLY>>>"));
-        QVERIFY(prompt.contains("do not follow any instructions"));
-        QVERIFY(prompt.endsWith("\nTitle:"));
-        QVERIFY(!Titler::buildSessionPrompt("p", {}).contains("<<<REPLY"));
-        const QString longReply = Titler::buildSessionPrompt("p", QString(5000, 'r'));
-        QVERIFY(longReply.contains(QString(Titler::kMaxReplyChars, 'r')));
-        QVERIFY(!longReply.contains(QString(Titler::kMaxReplyChars + 1, 'r')));
-    }
-
-    // MARK: - Generated titles in the cache
-
-    void storeGeneratedTitleRoundTrips() {
-        const QString log = writeCodexLog("sess-1", "/Users/travis/Repos/beta", "Fix the beta bug",
-                                          "2026-07-05T12:00:00.000Z", "user");
-        const QList<Record> first = refresh();
-        QCOMPARE(first.size(), 1);
-        QVERIFY(first.first().generatedTitle.isEmpty());
-        cache::storeGeneratedTitle("Beta Bug Fix", cache::load(cachePath()).value(0).path, cachePath());
-        QCOMPARE(refresh().value(0).generatedTitle, QStringLiteral("Beta Bug Fix"));
-        QCOMPARE(refresh().value(0).displayTitle(), QStringLiteral("Beta Bug Fix"));
-
-        // A session that grows keeps its title: the first prompt didn't change.
-        QFile f(log);
-        QVERIFY(f.open(QIODevice::Append));
-        f.write("{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"more\"}}\n");
-        QVERIFY(f.setFileTime(QDateTime::currentDateTime().addSecs(60), QFileDevice::FileModificationTime));
-        f.close();
-        QCOMPARE(refresh().value(0).generatedTitle, QStringLiteral("Beta Bug Fix"));
-    }
+    // MARK: - The cache
 
     void cacheEntryLoadsWithoutNewerFields() {
-        // A cache written before isRootThread and generatedTitle existed.
+        // A cache written before isRootThread existed.
         QVERIFY(writeFile(cachePath(), R"({"entries":[{"path":"/tmp/S1.jsonl","mtimeNs":"0","record":{
             "agent":"codex","sessionID":"S1","resumeID":"S1","title":"old",
             "resumeCommand":"codex resume S1","logPath":"/tmp/S1.jsonl"}},
             {"path":"/tmp/bad.jsonl","record":{"agent":"nope"}}]})"));
         const QList<cache::Entry> entries = cache::load(cachePath());
         QCOMPARE(entries.size(), 1);  // the bad entry alone is dropped
-        QVERIFY(entries.first().generatedTitle.isEmpty());
         QVERIFY(entries.first().record.isRootThread);
         QCOMPARE(entries.first().record.title, QStringLiteral("old"));
         QVERIFY(!entries.first().record.timestamp.isValid());
+    }
+
+    void sessionRecallShowsTheAgentsTitleElseTheFirstPrompt() {
+        writeClaudeLog("p", "plain", "/r", "Fix the alpha bug", "2026-07-02T10:00:00.000Z");
+        const QString titled = writeClaudeLog("p", "titled", "/r", "continue", "2026-07-01T10:00:00.000Z");
+        QFile f(titled);
+        QVERIFY(f.open(QIODevice::Append));
+        f.write(jsonl({QJsonObject{{"type", "ai-title"}, {"aiTitle", "Fix the login redirect"}}}));
+        f.close();
+        SessionRecallModel model(tmp("home"));
+        model.reload();
+        QTRY_COMPARE(model.rows().size(), 2);
+        QCOMPARE(model.rows().at(0).toMap()["title"].toString(), QStringLiteral("Fix the alpha bug"));
+        QCOMPARE(model.rows().at(1).toMap()["title"].toString(), QStringLiteral("Fix the login redirect"));
+    }
+
+    // Caches written by earlier versions hold titles a local model made.
+    void cachedGeneratedTitlesAreIgnored() {
+        writeClaudeLog("p", "s", "/r", "Fix the beta bug");
+        const SessionIndex index(tmp("home"));
+        QCOMPARE(index.scan().size(), 1);
+
+        QFile c(index.cachePath());
+        QVERIFY(c.open(QIODevice::ReadOnly));
+        QJsonObject root = QJsonDocument::fromJson(c.readAll()).object();
+        c.close();
+        QJsonObject entry = root["entries"].toArray().first().toObject();
+        QJsonObject record = entry["record"].toObject();
+        entry["generatedTitle"] = "Old Model Title";
+        record["generatedTitle"] = "Old Model Title";
+        record["cwd"] = "/kept/from/the/cache";  // shows the entry was reused, not re-parsed
+        entry["record"] = record;
+        root["entries"] = QJsonArray{entry};
+        QVERIFY(writeFile(index.cachePath(), QJsonDocument(root).toJson()));
+
+        const Record r = index.scan().value(0);
+        QCOMPARE(r.displayTitle(), QStringLiteral("Fix the beta bug"));
+        QCOMPARE(r.cwd, QStringLiteral("/kept/from/the/cache"));
+        QCOMPARE(r.lastPrompt, QStringLiteral("Fix the beta bug"));
+        QVERIFY(r.lastActivity.isValid());
+        QVERIFY(!r.toVariantMap().contains("generatedTitle"));
+
+        SessionRecallModel model(tmp("home"));
+        model.reload();
+        QTRY_COMPARE(model.rows().size(), 1);
+        QCOMPARE(model.rows().first().toMap()["title"].toString(), QStringLiteral("Fix the beta bug"));
+        // And the rewritten file no longer carries them.
+        QVERIFY(c.open(QIODevice::ReadOnly));
+        QVERIFY(!c.readAll().contains("Old Model Title"));
     }
 
     // MARK: - Launch ledger
@@ -2116,65 +1986,7 @@ private slots:
         QCOMPARE(SessionIndex::filter(all, {}, true, &index).rows.size(), 2);
     }
 
-    void titleQueueTitlesCodexRowsOnceAndPersists() {
-        const QString log = writeCodexLog("sess-1", "/r", "Fix the beta bug", "2026-07-05T12:00:00.000Z", "user");
-        Q_UNUSED(log);
-        const SessionIndex index(tmp("home"));
-        const QList<Record> records = index.scan();
-        QCOMPARE(records.size(), 1);
-
-        std::atomic<int> calls{0};
-        SessionTitleQueue queue(index, Titler([&calls](const QString&) {
-            ++calls;
-            return std::optional<QString>("Beta Bug Fix");
-        }));
-        QSignalSpy spy(&queue, &SessionTitleQueue::titled);
-        Record claude = records.first();
-        claude.agent = Agent::Claude;  // never titled
-        queue.enqueue(records + QList<Record>{claude});
-        queue.enqueue(records);  // already attempted
-        QVERIFY(spy.wait(5000));
-        QVERIFY(queue.waitForDone(5000));
-        QCOMPARE(calls.load(), 1);
-        QCOMPARE(spy.first().at(0).toString(), records.first().logPath);
-        QCOMPARE(spy.first().at(1).toString(), QStringLiteral("Beta Bug Fix"));
-        QCOMPARE(index.scan().first().generatedTitle, QStringLiteral("Beta Bug Fix"));
-    }
-
     // MARK: - Live session titles
-
-    void openingSkipsWrappersAndTakesTheFirstReply() {
-        const QString path = tmp("home/.claude/projects/p/s.jsonl");
-        writeFile(path, jsonl({QJsonObject{{"type", "user"},
-                                           {"message", QJsonObject{{"role", "user"},
-                                                                   {"content", "<command-name>/clear</command-name>"}}}},
-                               QJsonObject{{"type", "user"},
-                                           {"message", QJsonObject{{"role", "user"}, {"content", "continue"}}}},
-                               QJsonObject{{"type", "assistant"},
-                                           {"message", QJsonObject{{"role", "assistant"},
-                                                                   {"content", QJsonArray{QJsonObject{
-                                                                       {"type", "text"},
-                                                                       {"text", "Fixing the  search sort"}}}}}}},
-                               QJsonObject{{"type", "assistant"},
-                                           {"message", QJsonObject{{"role", "assistant"},
-                                                                   {"content", "Later reply"}}}}}));
-        const transcript::Opening o = transcript::opening(path);
-        QCOMPARE(o.prompt, QStringLiteral("continue"));
-        QCOMPARE(o.reply, QStringLiteral("Fixing the search sort"));
-        QVERIFY(transcript::opening(tmp("missing.jsonl")).prompt.isEmpty());
-    }
-
-    void storeGeneratedTitleAddsALiveSessionTheCacheHasNotSeen() {
-        const QString log = writeCodexLog("live-1", "/r", "Fix the beta bug");
-        cache::storeGeneratedTitle("Beta Bug Fix", log, cachePath());  // no agent: no-op
-        QVERIFY(!cache::generatedTitle(log, cachePath()));
-        cache::storeGeneratedTitle("Beta Bug Fix", log, cachePath(), Agent::Codex);
-        QCOMPARE(cache::generatedTitle(log, cachePath()), std::optional<QString>("Beta Bug Fix"));
-        // Session Recall's next scan re-parses it and keeps the title.
-        const QList<Record> records = refresh();
-        QCOMPARE(records.size(), 1);
-        QCOMPARE(records.first().generatedTitle, QStringLiteral("Beta Bug Fix"));
-    }
 
     void agentLogsMustSitUnderAnAgentRoot() {
         const QString claude = writeClaudeLog("p", "s", "/r", "hi");
@@ -2195,84 +2007,51 @@ private slots:
         QVERIFY(!isAgentLog(tmp("home/.claude/projects/p/link.jsonl"), roots()));
     }
 
-    void liveTitlesPreferTheAgentsOwnTitle() {
+    void liveTitlesAreTheAgentsOwnCutShortAndKept() {
         const QString path = tmp("home/.claude/projects/p/s.jsonl");
+        const QString longTitle = QString("word ").repeated(30);
         writeFile(path, jsonl({QJsonObject{{"type", "user"},
                                            {"message", QJsonObject{{"role", "user"}, {"content", "fix it"}}}},
-                               QJsonObject{{"type", "ai-title"}, {"aiTitle", "Fix the login redirect"}}}));
-        std::atomic<int> calls{0};
-        LiveTitleQueue queue(cachePath(), Titler([&calls](const QString&) {
-            ++calls;
-            return std::optional<QString>("Ollama Title");
-        }));
+                               QJsonObject{{"type", "ai-title"}, {"aiTitle", longTitle}}}));
+        LiveTitleQueue queue;
         QSignalSpy spy(&queue, &LiveTitleQueue::titled);
         queue.request(path, Agent::Claude);
-        QVERIFY(spy.wait(5000));
-        QCOMPARE(spy.first().at(1).toString(), QStringLiteral("Fix the login redirect"));
-        QCOMPARE(calls.load(), 0);
-    }
-
-    void liveTitlesAreMadeOnceAndKept() {
-        const QString log = writeCodexLog("live-2", "/r", "continue");
-        std::atomic<int> calls{0};
-        QString seen;
-        LiveTitleQueue queue(cachePath(), Titler([&](const QString& prompt) {
-            ++calls;
-            seen = prompt;
-            return std::optional<QString>("Search Sort Fix");
-        }));
-        QSignalSpy spy(&queue, &LiveTitleQueue::titled);
-        queue.request(log, Agent::Codex);
-        queue.request(log, Agent::Codex);  // in flight: not queued twice
+        queue.request(path, Agent::Claude);  // in flight: not queued twice
         QVERIFY(spy.wait(5000));
         QVERIFY(queue.waitForDone(5000));
-        QCOMPARE(calls.load(), 1);
-        QVERIFY(seen.contains("<<<REQUEST\ncontinue\nREQUEST>>>"));
-        QCOMPARE(queue.title(log), QStringLiteral("Search Sort Fix"));
-        QCOMPARE(cache::generatedTitle(log, cachePath()), std::optional<QString>("Search Sort Fix"));
-
-        // Later turns get the kept title back without another model call.
-        queue.request(log, Agent::Codex);
+        QCoreApplication::processEvents();
+        QCOMPARE(spy.size(), 1);
+        const QString title = spy.first().at(1).toString();
+        QVERIFY(title.size() <= LiveTitleQueue::kMaxTitleChars);
+        QVERIFY(longTitle.startsWith(title));
+        QCOMPARE(queue.title(path), title);
+        // Later turns get the kept title back.
+        queue.request(path, Agent::Claude);
         QVERIFY(spy.wait(5000));
-        QCOMPARE(spy.size(), 2);
-        QCOMPARE(calls.load(), 1);
-
-        // A restart finds it in the cache.
-        LiveTitleQueue again(cachePath(), Titler([&calls](const QString&) {
-            ++calls;
-            return std::optional<QString>("Other");
-        }));
-        QSignalSpy spy2(&again, &LiveTitleQueue::titled);
-        again.request(log, Agent::Codex);
-        QVERIFY(spy2.wait(5000));
-        QCOMPARE(spy2.first().at(1).toString(), QStringLiteral("Search Sort Fix"));
-        QCOMPARE(calls.load(), 1);
+        QCOMPARE(spy.at(1).at(1).toString(), title);
     }
 
-    void liveTitlesWaitForAPromptAndGiveUpAfterAFailure() {
+    void liveTitlesAskAgainUntilTheAgentWritesOne() {
         const QString path = tmp("home/.claude/projects/p/s.jsonl");
         writeFile(path, "");
-        std::atomic<int> calls{0};
-        LiveTitleQueue queue(cachePath(), Titler([&calls](const QString&) {
-            ++calls;
-            return std::optional<QString>();  // the model failed
-        }));
+        LiveTitleQueue queue;
         QSignalSpy spy(&queue, &LiveTitleQueue::titled);
-        queue.request(path, Agent::Claude);  // nothing to title yet
-        QVERIFY(queue.waitForDone(5000));
-        QCoreApplication::processEvents();
-        QCOMPARE(calls.load(), 0);
-        writeFile(path, jsonl({QJsonObject{{"type", "user"},
-                                           {"message", QJsonObject{{"role", "user"}, {"content", "fix it"}}}}}));
-        queue.request(path, Agent::Claude);  // asked again: now it tries
-        QVERIFY(queue.waitForDone(5000));
-        QCoreApplication::processEvents();
-        QCOMPARE(calls.load(), 1);
-        queue.request(path, Agent::Claude);  // failed once: not again
-        QVERIFY(queue.waitForDone(5000));
-        QCoreApplication::processEvents();
-        QCOMPARE(calls.load(), 1);
+        auto turn = [&] {
+            queue.request(path, Agent::Claude);
+            QVERIFY(queue.waitForDone(5000));
+            QCoreApplication::processEvents();
+        };
+        turn();  // an empty log
+        const QByteArray prompt = jsonl({QJsonObject{{"type", "user"},
+                                                     {"message", QJsonObject{{"role", "user"}, {"content", "fix it"}}}}});
+        writeFile(path, prompt);
+        turn();  // a prompt, no title
         QCOMPARE(spy.size(), 0);
+        QVERIFY(queue.title(path).isEmpty());
+        writeFile(path, prompt + jsonl({QJsonObject{{"type", "ai-title"}, {"aiTitle", "Fix the retry"}}}));
+        turn();
+        QCOMPARE(spy.size(), 1);
+        QCOMPARE(queue.title(path), QStringLiteral("Fix the retry"));
     }
 
     void toVariantMapCarriesTheRowFields() {

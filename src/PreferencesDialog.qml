@@ -2,7 +2,6 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
-import Cortland
 
 // Preferences, laid out like the Mac app's: a page per topic, picked from
 // the list on the left. Every control writes its key into config.toml by
@@ -140,7 +139,7 @@ Dialog {
     readonly property int agentsPage: 3
     readonly property int integrationsPage: 6
     readonly property int aboutPage: 8
-    onAboutToShow: { integrations.refresh(); ollama.refresh(); riskCenter.refreshIgnored() }
+    onAboutToShow: { integrations.refresh(); riskCenter.refreshIgnored() }
 
     // About: the doctor report runs only while its page is shown, once per
     // visit (diagnostics ignores a refresh while one is running), never in
@@ -163,8 +162,6 @@ Dialog {
     Timer { id: copyFeedbackTimer; interval: 6000; onTriggered: dialog.copyFeedback = "" }
     // The installer line for each channel, as install.sh takes it.
     readonly property string installCommand: "curl -fsSL https://cortland.app/install.sh | sh"
-
-    OllamaModels { id: ollama }
 
     // A command or snippet to copy into the person's own config.
     component Snippet: RowLayout {
@@ -322,22 +319,6 @@ Dialog {
             target: dialog
             function onConfigRevisionChanged() { choice.currentIndex = choice.indexForConfig() }
         }
-    }
-    // An Ollama model from the installed ones, or "" for the automatic pick.
-    // A configured model that isn't installed stays listed, marked, so the
-    // box never shows a value the file doesn't hold.
-    component ModelChoice: Choice {
-        property string automaticText
-        options: {
-            void dialog.configRevision
-            const current = String(config.value(section, key, ""))
-            const list = [{ value: "", text: automaticText }]
-            for (const m of ollama.models) list.push({ value: m, text: m })
-            if (current !== "" && !ollama.models.includes(current))
-                list.push({ value: current, text: qsTr("%1 (not installed)").arg(current) })
-            return list
-        }
-        fallback: ""
     }
     component NumberField: ThemedTextField {
         id: nf
@@ -506,11 +487,6 @@ Dialog {
                             section: "behavior"; key: "confirm_close"; fallback: true
                             text: qsTr("Confirm before quitting or closing tabs and panes that are running something")
                         }
-                        Check {
-                            section: "window"; key: "agent_avatars"; fallback: false
-                            text: qsTr("Show agent avatars in pane headers")
-                        }
-                        Help { text: qsTr("A small character at the start of each pane header that shows its agent working, needing you, done, or failed. When a pane needs you, finishes, or fails, it pops out over the pane for a moment; click it to replay. It moves only while the window is active.") }
 
                         Heading { text: qsTr("Config file") }
                         Help { text: config.path }
@@ -987,26 +963,6 @@ Dialog {
                                     onClicked: riskCenter.removeIgnored(ignoredRow.modelData.repository, ignoredRow.modelData.id)
                                 }
                             }
-                        }
-
-                        Heading { text: qsTr("Session titles") }
-                        Check {
-                            id: titlesEnabled
-                            section: "session_titles"; key: "enabled"; fallback: true
-                            text: qsTr("Title agent sessions in a few words")
-                        }
-                        Help { text: qsTr("The Agents panel names each session from the agent's own title, or with the local Ollama when the agent has none. Titles are never made by a cloud model.") }
-                        ModelChoice {
-                            visible: ollama.available
-                            enabled: titlesEnabled.checked
-                            Layout.topMargin: 6
-                            Layout.preferredWidth: 360
-                            section: "session_titles"; key: "ollama_model"
-                            automaticText: qsTr("Ollama: gemma4:12b if installed")
-                        }
-                        Help {
-                            visible: !ollama.available
-                            text: qsTr("Install Ollama to make session titles on this computer.")
                         }
                     }
 

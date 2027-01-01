@@ -45,7 +45,6 @@ __cortland_approval_mode() {
     if [[ -n "$CORTLAND_APPROVAL_MODE_FILE" && -r "$CORTLAND_APPROVAL_MODE_FILE" ]]; then
         IFS= read -r mode < "$CORTLAND_APPROVAL_MODE_FILE"
     fi
-    [[ "$mode" == "claude-auto" ]] && mode="review"
     printf '%s' "${mode:-ask}"
 }
 
@@ -319,7 +318,6 @@ mode="$CORTLAND_APPROVAL_MODE"
 if [ -n "$CORTLAND_APPROVAL_MODE_FILE" ] && [ -r "$CORTLAND_APPROVAL_MODE_FILE" ]; then
     IFS= read -r mode < "$CORTLAND_APPROVAL_MODE_FILE"
 fi
-[ "$mode" = "claude-auto" ] && mode=review
 )SH";
 
 const char* kClaudeShim = R"SH(

@@ -193,7 +193,6 @@ std::optional<Agent> agentFromName(const QString& name) {
 
 QString Record::displayTitle() const {
     if (!aiTitle.isEmpty()) return aiTitle;
-    if (!generatedTitle.isEmpty()) return generatedTitle;
     return title;
 }
 
@@ -245,7 +244,6 @@ QVariantMap Record::toVariantMap() const {
         {QStringLiteral("resumeId"), resumeId},
         {QStringLiteral("title"), title},
         {QStringLiteral("aiTitle"), aiTitle},
-        {QStringLiteral("generatedTitle"), generatedTitle},
         {QStringLiteral("displayTitle"), displayTitle()},
         {QStringLiteral("resumeCommand"), resumeCommand},
         {QStringLiteral("resumeArgv"), resumeArgv()},
@@ -1000,8 +998,7 @@ QList<Record> scan(const Roots& roots) {
 namespace cache {
 namespace {
 
-// One process may refresh on a worker while the titler stores a title on
-// another; both rewrite the whole file, so they take turns.
+// Scans on different threads each rewrite the whole file, so they take turns.
 QMutex& cacheLock() {
     static QMutex m;
     return m;
@@ -1029,12 +1026,11 @@ QJsonObject recordToJson(const Record& r) {
     if (!r.lastPrompt.isEmpty()) o.insert(QStringLiteral("lastPrompt"), r.lastPrompt);
     if (r.lastActivity.isValid()) o.insert(QStringLiteral("lastActivity"), isoMs(r.lastActivity));
     if (!r.aiTitle.isEmpty()) o.insert(QStringLiteral("aiTitle"), r.aiTitle);
-    if (!r.generatedTitle.isEmpty()) o.insert(QStringLiteral("generatedTitle"), r.generatedTitle);
     return o;
 }
 
 // Fields added after the first release are optional, so an older cache still
-// loads: isRootThread defaults to true, generatedTitle to none.
+// loads: isRootThread defaults to true. Fields no longer used are ignored.
 std::optional<Record> recordFromJson(const QJsonObject& o) {
     const auto agent = agentFromName(o.value(QLatin1String("agent")).toString());
     for (const char* key : {"sessionID", "resumeID", "title", "resumeCommand", "logPath"})
@@ -1053,7 +1049,6 @@ std::optional<Record> recordFromJson(const QJsonObject& o) {
     r.lastPrompt = o.value(QLatin1String("lastPrompt")).toString();
     r.title = o.value(QLatin1String("title")).toString();
     r.aiTitle = o.value(QLatin1String("aiTitle")).toString();
-    r.generatedTitle = o.value(QLatin1String("generatedTitle")).toString();
     r.resumeCommand = o.value(QLatin1String("resumeCommand")).toString();
     r.logPath = o.value(QLatin1String("logPath")).toString();
     r.isRootThread = o.value(QLatin1String("isRootThread")).toBool(true);
@@ -1076,11 +1071,10 @@ QList<Entry> loadUnlocked(const QString& cachePath) {
         e.path = path.toString();
         // Nanoseconds as a string: a JSON number is a double to most readers,
         // and a double can't hold a nanosecond timestamp exactly.
-        // Another version's entry keeps its generated title but matches no
-        // file's mtime, so its log is parsed again.
+        // Another version's entry matches no file's mtime, so its log is
+        // parsed again.
         e.mtimeNs = current ? o.value(QLatin1String("mtimeNs")).toString().toLongLong() : 0;
         e.record = *record;
-        e.generatedTitle = o.value(QLatin1String("generatedTitle")).toString();
         entries.append(std::move(e));
     }
     return entries;
@@ -1094,7 +1088,6 @@ bool saveUnlocked(const QList<Entry>& entries, const QString& cachePath) {
             {QStringLiteral("mtimeNs"), QString::number(e.mtimeNs)},
             {QStringLiteral("record"), recordToJson(e.record)},
         };
-        if (!e.generatedTitle.isEmpty()) o.insert(QStringLiteral("generatedTitle"), e.generatedTitle);
         array.append(o);
     }
     QDir().mkpath(QFileInfo(cachePath).absolutePath());
@@ -1103,12 +1096,6 @@ bool saveUnlocked(const QList<Entry>& entries, const QString& cachePath) {
     f.write(QJsonDocument(QJsonObject{{QStringLiteral("version"), kVersion}, {QStringLiteral("entries"), array}})
                 .toJson(QJsonDocument::Compact));
     return f.commit();
-}
-
-Record withGeneratedTitle(const Entry& e) {
-    Record r = e.record;
-    r.generatedTitle = e.generatedTitle;
-    return r;
 }
 
 } // namespace
@@ -1154,50 +1141,14 @@ QList<Record> refresh(const Roots& roots, const QString& cachePath) {
         e.path = log.path;
         e.mtimeNs = mtime.value_or(0);
         e.record = std::move(*record);
-        // A modified log keeps its generated title: the first prompt that was
-        // titled doesn't change when a session grows.
-        if (const auto old = byPath.constFind(log.path); old != byPath.constEnd())
-            e.generatedTitle = old->generatedTitle;
         entries.append(std::move(e));
     }
 
     saveUnlocked(entries, cachePath);
     QList<Record> records;
     records.reserve(entries.size());
-    for (const Entry& e : entries) records.append(withGeneratedTitle(e));
+    for (const Entry& e : entries) records.append(e.record);
     return records;
-}
-
-void storeGeneratedTitle(const QString& title, const QString& logPath, const QString& cachePath,
-                         std::optional<Agent> agent) {
-    QMutexLocker lock(&cacheLock());
-    QList<Entry> entries = loadUnlocked(cachePath);
-    for (Entry& e : entries) {
-        if (e.path != logPath) continue;
-        e.generatedTitle = title;
-        saveUnlocked(entries, cachePath);
-        return;
-    }
-    if (!agent) return;
-    // A live session the cache hasn't seen. It goes in with no mtime, so the
-    // next refresh re-parses it (keeping the title) instead of trusting a
-    // record parsed mid-session.
-    auto record = scanner::parse({logPath, *agent});
-    if (!record) return;
-    Entry e;
-    e.path = logPath;
-    e.mtimeNs = 0;
-    e.record = std::move(*record);
-    e.generatedTitle = title;
-    entries.append(std::move(e));
-    saveUnlocked(entries, cachePath);
-}
-
-std::optional<QString> generatedTitle(const QString& logPath, const QString& cachePath) {
-    QMutexLocker lock(&cacheLock());
-    for (const Entry& e : loadUnlocked(cachePath))
-        if (e.path == logPath && !e.generatedTitle.isEmpty()) return e.generatedTitle;
-    return std::nullopt;
 }
 
 } // namespace cache

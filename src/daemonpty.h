@@ -20,8 +20,6 @@ struct DaemonProbeResult {
     bool running = false;
     uint32_t protocolVersion = 0;
     QString buildId;
-    bool legacyV1 = false;
-    int legacySessionCount = 0;
     bool buildMismatch = false;
     QString error;
 };
@@ -66,7 +64,6 @@ public:
     void closeSession() override;
 
     bool versionMismatch() const { return m_versionMismatch; }
-    bool legacyDaemon() const { return m_legacyDaemon; }
     bool attachedExited() const { return m_attachedExited; }
     QJsonObject attachedAgentState() const { return m_attachedAgentState; }
     bool reconnecting() const { return m_reconnecting; }
@@ -113,10 +110,8 @@ public:
     static int replayTimeoutMs();
 
     // Probes the daemon at `socketPathOverride` (or default socketPath()) without
-    // starting or modifying it. For a legacy v1 daemon, performs a read-only v1
-    // List to populate legacySessionCount. `quiet` (cortland doctor) skips
-    // that List and the log line, so the probe is only a connect and a Hello.
-    static DaemonProbeResult probeDaemon(const QString& socketPathOverride = {}, bool quiet = false);
+    // starting or modifying it: only a connect and a Hello.
+    static DaemonProbeResult probeDaemon(const QString& socketPathOverride = {});
     // Launches `cortlandd --socket <path> --takeover` and waits for the new
     // daemon to finish taking over on the socket.
     static bool takeoverDaemon(const QString& socketPathOverride = {}, QString* error = nullptr);
@@ -171,7 +166,6 @@ private:
     bool m_exited = false;
     bool m_closingSession = false;
     bool m_versionMismatch = false;
-    bool m_legacyDaemon = false;
     bool m_attachedExited = false;
     bool m_connecting = false;
     bool m_reconnecting = false;

@@ -12,8 +12,7 @@ optdepends=('qt6-svg: preview changed SVG images in the changes pane'
             'ruff: Format Document for Python'
             'ripgrep: faster Search panel (falls back to grep)'
             'fd: faster quick open'
-            'bubblewrap: sandboxed panes'
-            'ollama: local session titles (Agents panel, Session Recall) when the agent has none of its own')
+            'bubblewrap: sandboxed panes')
 install=cortland.install
 makedepends=('gcc' 'make' 'tomlplusplus' 'zig' 'minisign')
 _ghostty_ver=1.0.2
