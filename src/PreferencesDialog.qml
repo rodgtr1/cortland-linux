@@ -1017,18 +1017,6 @@ Dialog {
                             }
                         }
 
-                        // Not a Check: this one is never saved to config.toml.
-                        CheckBox {
-                            Layout.fillWidth: true
-                            Layout.leftMargin: -8
-                            Layout.topMargin: 4
-                            text: qsTr("Auto-approve edits inside the workspace for this session only")
-                            checked: approvals.sessionAutoApprove
-                            enabled: config.approvalMode === "ask"
-                            onToggled: approvals.sessionAutoApprove = checked
-                        }
-                        Help { text: qsTr("Raises Ask to Auto until you turn it off or quit, without changing config.toml. Also in the command palette.") }
-
                         Heading { text: qsTr("Always allow (comma-separated globs)") }
                         GlobField { section: "approval"; key: "auto_allow"; placeholderText: "src/**, docs/**" }
                         Help { text: qsTr("Claude and Pi edits to these paths apply without asking. Codex doesn't show its auto-applied edits to Cortland.") }
@@ -1044,7 +1032,7 @@ Dialog {
                         }
                         Help { text: qsTr("Claude and Pi edits inside the pane's registered worktree apply automatically. Codex's workspace already follows the directory it starts in.") }
 
-                        Heading { Layout.topMargin: 12; text: qsTr("Sandbox (Linux)") }
+                        Heading { Layout.topMargin: 12; text: qsTr("Sandbox") }
                         Help {
                             visible: automation.sandboxAvailable
                             text: qsTr("bwrap is installed. A sandboxed pane sees the system read-only, its repository or worktree read-write, and an empty home with only shell startup files and agent state: never ~/.ssh, ~/.aws, ~/.gnupg, or the rest of your home. Open one from the command palette (New Sandboxed Pane, New Sandboxed Tab) or a worktree's menu in the Changes panel.")
@@ -1072,7 +1060,7 @@ Dialog {
                             section: "sandbox"; key: "enabled"; fallback: false
                             text: qsTr("Sandbox new panes by default")
                         }
-                        Help { text: qsTr("New tabs and splits start sandboxed. More paths can be mounted with extra_rw and extra_ro under [sandbox] in config.toml, environment variables passed in with env, and per-repository settings given with [[sandbox.profile]]. Offline panes are in the command palette and the tab menu.") }
+                        Help { text: qsTr("New tabs and splits start sandboxed. More paths can be mounted with extra_rw and extra_ro under [sandbox] in config.toml, environment variables passed in with env, and per-repository settings given with [[sandbox.profile]]. To open one offline pane, right-click a tab.") }
                     }
 
                     // --- Notifications ---------------------------------------------------------

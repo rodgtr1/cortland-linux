@@ -27822,6 +27822,61 @@ private slots:
         QCOMPARE(QDir(home.filePath(".claude")).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), QStringList());
     }
 
+    // The palette lists the sandboxed pane and tab only when a sandbox can be
+    // made, and leaves the offline ones to the tab bar's menus. It still turns
+    // auto-approving for the session on and off.
+    void paletteLeavesOfflinePanesToTheTabMenus() {
+        QTemporaryDir home;
+        const QByteArray oldHome = qgetenv("HOME");
+        qputenv("HOME", QFile::encodeName(home.path()));
+        doctortest::writeFile(home.filePath("bwrap"), "#!/bin/sh\nexec cat\n", true);
+        const auto restore = qScopeGuard([&] {
+            qputenv("HOME", oldHome);
+            Sandbox::setBwrapPathOverride({});
+        });
+        Sandbox::setBwrapPathOverride(home.filePath("none"));
+        MainWindowRig w;
+        QVERIFY(w.window && QTest::qWaitForWindowExposed(w.window));
+        w.window->requestActivate();
+        w.maps["approvals"]->insert("sessionAutoApprove", false);
+        auto sandboxEntries = [&] {
+            return w.eval("win.paletteCommands().map(c => c.title).filter(t => t.includes('Sandboxed'))").toStringList();
+        };
+        QCOMPARE(sandboxEntries(), QStringList());
+        Sandbox::setBwrapPathOverride(home.filePath("bwrap"));
+        QCOMPARE(sandboxEntries(), (QStringList{"New Sandboxed Pane", "New Sandboxed Tab"}));
+
+        auto pick = [&](const QString& title) {
+            QTest::keyClick(w.window, Qt::Key_P, Qt::ControlModifier | Qt::ShiftModifier);
+            QVERIFY(QTest::qWaitFor([&] { return w.eval("commandPalette.opened").toBool(); }));
+            w.type(title);
+            QTest::keyClick(w.window, Qt::Key_Return);
+            QVERIFY(QTest::qWaitFor([&] { return !w.eval("commandPalette.visible").toBool(); }));
+        };
+        pick("Auto-approve Agent Edits");
+        QTRY_COMPARE(w.maps["approvals"]->value("sessionAutoApprove").toBool(), true);
+        pick("Stop Auto-approving");
+        QTRY_COMPARE(w.maps["approvals"]->value("sessionAutoApprove").toBool(), false);
+
+        auto choose = [&](const QString& menu, const QString& text) {
+            return w.eval(QString("(() => { for (let i = 0; i < %1.count; ++i) { const m = %1.itemAt(i);"
+                                  " if (m.text === '%2') { m.triggered(); return true } } return false })()")
+                              .arg(menu, text))
+                .toBool();
+        };
+        auto offline = [&](int tab) {
+            return w.eval(QString("grids.itemAt(%1).activeView.sandboxNetworkMode").arg(tab)).toString() ==
+                   QLatin1String("offline");
+        };
+        QVERIFY(choose("stripMenu", "New Offline Sandboxed Tab"));
+        QTRY_COMPARE(w.tabs(), 2);
+        QTRY_VERIFY(offline(1));
+        w.eval("tabMenu.tabIndex = 0");
+        QVERIFY(!offline(0));
+        QVERIFY(choose("tabMenu", "Split Offline Sandboxed Pane"));
+        QTRY_VERIFY(offline(0));
+    }
+
     // A pane limited to listed hosts, refused two others: its badge says how
     // many, and a click shows which, how often and what would allow each.
     // (A screenshot in CORTLAND_PROOF_SHOT_DIR when it's set.)
