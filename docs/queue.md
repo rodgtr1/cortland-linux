@@ -2877,18 +2877,21 @@ can see where the time went and why it went round again:
   `cortland-ctl`:
 
       Working · 12m
-      Running the checks · 4m
+      Working · running its checks · 4m (16m in all)
+      Running the checks · 4m (34m in all)
       Being reviewed · 2m
 
   "Working" is a worker's first turn, its own testing included; a later one says
   what's being fixed. From the second round on they say which: "Running the
   checks · round 2 · 4m (1h 16m in all)". The brackets have the whole item's time.
-- **"Running the checks"** is whenever the checks run, whoever started them: the
-  queue, after the worker reported, or the worker itself with `cortland-ctl
-  verify` in its turn. For the worker's own run it starts when that run gets its
-  checks slot (a narrowed one needs none), its time is that run's, and the words
-  go back to what they were when it ends in any way, or when the worker's
-  `verify --wait` is stopped. The item stays `running`, and the
+- **"Running the checks"** is the queue's own run, after the worker reported.
+  While the worker runs them itself with `cortland-ctl verify` in its turn, it
+  says **"Working · running its checks"**, in a later round too, in place of
+  what's being fixed.
+  That starts when the run gets its checks slot (a narrowed one needs none), its
+  time is that run's, and the words go back to what they were when it ends in any
+  way, or when the worker's `verify --wait` is stopped. The item stays `running`,
+  and the
   worker's own checks are no step of their own: they're part of its turn, with a
   live line under it. This comes from cortlandd, which runs them, not from the
   agent's hooks, so it's there for Codex too.

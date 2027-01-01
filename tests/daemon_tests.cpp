@@ -13078,7 +13078,7 @@ private slots:
         QVERIFY(toldWorkers(r, heldChecks(r.q.rig), {first, id}));
         // Files that passed aren't checked again: a change before each run.
         const QByteArray change = "date +%N >> change.txt\n";
-        const QString working = QStringLiteral("Working"), run = QStringLiteral("Running the checks ");
+        const QString working = QStringLiteral("Working"), run = QStringLiteral("Working · running its checks ");
         QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), working, 10000);
         QStringList pushed;
         QObject::connect(&r.q.win, &DaemonControlClient::stateEvent, &r.q.window->context, [&](const QJsonObject& e) {
@@ -13166,7 +13166,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), run + QStringLiteral("0/0/3"), 15000);
         const QString pane = r.show(id).value(QStringLiteral("pane")).toString();
         QVERIFY(DaemonPty::killSession(r.q.window->byPane.value(pane)->sessionId(), r.q.rig.sock));
-        QTRY_VERIFY_WITH_TIMEOUT(!stepSaid(r, id).contains(QStringLiteral("Running the checks")), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!stepSaid(r, id).contains(QStringLiteral("running its checks")), 5000);
         QTRY_COMPARE_WITH_TIMEOUT(pushed.last(), QString(), 5000);
     }
 
@@ -13195,14 +13195,14 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!r.q.rig.read(QStringLiteral("full-done")).isEmpty(), 15000);
         r.q.rig.write(QStringLiteral("slow"), "");
         tell(r, id, "echo more > demo/more.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm more\n" + verifyAndWait());
-        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Running the checks 0/0/1"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Working · running its checks 0/0/1"), 15000);
         QCOMPARE(r.q.status().value(QStringLiteral("heavy_checks")).toObject().value(QStringLiteral("active")).toInt(), 0);  // no slot
         r.q.rig.remove(QStringLiteral("slow"));
         QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Working"), 10000);
 
         r.q.rig.write(QStringLiteral("slow"), "");
         tell(r, id, "date +%N >> demo/more.txt\n" + verifyAndWait());
-        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Running the checks 0/0/1"), 15000);
+        QTRY_COMPARE_WITH_TIMEOUT(stepSaid(r, id), QStringLiteral("Working · running its checks 0/0/1"), 15000);
         auto next = std::make_unique<TestDaemon>(r.q.rig.sock, 30000, cortlandd::kDefaultExitedRetentionMs,
                                                  cortlandd::kMaxRetainedExitedSessions, r.q.rig.ctrl,
                                                  r.q.rig.dir.filePath(QStringLiteral("config.toml")));

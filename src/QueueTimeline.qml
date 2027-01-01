@@ -62,7 +62,7 @@ Column {
         const doing = live === undefined ? s.doing : live
         if (!doing || !doing.text) return ""
         // Only beside the checks it's of: either may be newer than the other.
-        const far = progress && doing.text === timeline.now.text ? " · " + progress : ""
+        const far = progress && s.doing && doing.text === s.doing.text ? " · " + progress : ""
         const ms = doing.since ? Math.max(nowMs, Date.now()) - Date.parse(doing.since) : 0
         return doing.text + far + (ms < 60000 ? "" : " · " + qv.stepTime(ms))
     }

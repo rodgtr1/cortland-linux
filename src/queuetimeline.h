@@ -93,8 +93,10 @@ QJsonObject timeline(const Item& it, const TimelineRecords& records, const Timel
 
 // ---- Its words ----
 
-// The step going on while checks run, whoever started them.
+// Checks that run: the queue's own, and what a worker is doing while its own do.
 QString checksRunText();
+// The step going on while a worker's own run.
+QString ownChecksRunText();
 QString checksWaitText();  // "Waiting for a checks slot"
 // The first sentence of a text, without its markup, in one line of at most
 // `max` characters.

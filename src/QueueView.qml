@@ -958,10 +958,12 @@ Rectangle {
     // A status where there's little room: its first part. All of it where that
     // alone would mislead: "Accepted" says what it waits for, and "Blocked" on
     // a question its lead has isn't blocked on you. Its current step says so
-    // by itself ("Waiting for the lead's answer").
+    // by itself ("Waiting for the lead's answer"). A worker's own checks keep
+    // both parts of their words: "Working" alone would hide the run.
     function briefStatus(item) {
-        const all = String(item.status || "")
-        return waitsForBase(item) || (item.lead_asked && !item.step) ? all : all.split(" · ")[0]
+        const all = String(item.status || ""), own = "Working · running its checks"
+        if (waitsForBase(item) || (item.lead_asked && !item.step)) return all
+        return all.startsWith(own) ? own : all.split(" · ")[0]
     }
     // "<1m", "50m", "2h 19m", as cortlandd says a step's time.
     function stepTime(ms) {
