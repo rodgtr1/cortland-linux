@@ -1844,14 +1844,17 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   (never a folder a pane is in; a branch already checked out elsewhere
   starts there untrusted), and only when the repository's main checkout is
   already in the list (the same repository, so no new trust: an untrusted
-  repository still asks). Nothing else is trusted for agy: a `task spawn
+  repository still asks). With it goes a `permissions.allow` rule for reading
+  one file, `read_file(<worktree>/.git)`: agy asks before it reads any `.git`,
+  trusted folder or not, and a worktree's is only a line naming its folder in
+  the repository, where an agent looks when git fails. Nothing else is trusted for agy: a `task spawn
   --worktree` or `split --worktree` running agy outside the queue gets no
   trust from Cortland, and agy asks there as it would anywhere. It never
   creates the file, leaves alone one that doesn't parse, keeps every other
   key and entry, and writes it whole (temp file, then rename; through a
   symlinked file to where it points, so the link stays). What it added is
   listed, once the file is written, in
-  `~/.local/state/cortland/agy-trusted.json`, and only those entries are
+  `~/.local/state/cortland/agy-trusted.json`, and only those entries and rules are
   taken out again once their folder is gone (Accept, Drop, retry, `worktree
   remove`; a worktree removed from the window is caught at the queue's next
   agy start). Claude needs nothing of the kind outside the sandbox (it

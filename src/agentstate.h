@@ -75,6 +75,9 @@ private:
     void apply(State s, bool authoritative);
     void reset();
     void pollGated();
+    // The markers on screen now that may be an answered prompt's.
+    QSet<QString> staleMarkers() const;
+    bool agyMenuOpen() const;
 
     State m_state = Idle;
     QDateTime m_changedAt = QDateTime::currentDateTimeUtc();
@@ -84,6 +87,7 @@ private:
     bool m_promptReady = false; // ready at a prompt from before the hooks
     QTimer m_quiet;
     QTimer m_gatedPoll;
+    bool m_gated = false;       // the last turn's watch: resumes once a prompt it found is answered
     QSet<QString> m_suppressed;
     std::function<QString()> m_readScreen;
 };

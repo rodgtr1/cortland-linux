@@ -20,12 +20,19 @@ const QStringList kPromptMarkers = {
     // hook starts, so only the text shows a worker waiting there.
     "is this a project you created or one you trust?",
     "do you trust the files in this folder?",
+    // agy's, likewise.
+    "do you trust the contents of this project?",
 };
 
 const QStringList kTrustMarkers = {
     "is this a project you created or one you trust?",
     "do you trust the files in this folder?",
+    "do you trust the contents of this project?",
 };
+
+// agy's menus (a permission, a question), by their layout: the question's
+// wording differs with what it asks for.
+const QString kAgyMenu = QStringLiteral("agy menu");
 
 // Claude draws some prompts with cursor moves between the words, not spaces,
 // so once escapes are gone the words run together: compare without spaces.
@@ -140,12 +147,26 @@ QSet<QString> AgentStateDetector::promptMarkers(const QString& lowered, bool lin
     for (const QString& m : kPromptMarkers)
         if (anyStarts(m)) out.insert(m);
     if (anyStarts("do you want to") && anyStarts("1. yes")) out.insert("do you want to");
+    // Its key hints, its footer, and a first choice, selected or not.
+    if (anyStarts(QStringLiteral("↑/↓ navigate")) && anyStarts("esc to cancel") && (anyStarts("1. ") || anyStarts("> 1. ")))
+        out.insert(kAgyMenu);
     return out;
+}
+
+QSet<QString> AgentStateDetector::staleMarkers() const {
+    if (!m_readScreen) return {};
+    // agy redraws its menu away once it's answered: one on screen is open.
+    return promptMarkers(m_readScreen().toLower(), true) - QSet<QString>{kAgyMenu};
+}
+
+bool AgentStateDetector::agyMenuOpen() const {
+    return m_readScreen && promptMarkers(m_readScreen().toLower(), true).contains(kAgyMenu);
 }
 
 void AgentStateDetector::restoreState(State s, const QDateTime& changedAt, bool authoritative) {
     m_quiet.stop();
     m_gatedPoll.stop();
+    m_gated = false;
     m_explicit = authoritative;
     const bool changed = (s != m_state);
     m_state = s;
@@ -166,6 +187,7 @@ void AgentStateDetector::reset() {
     m_promptReady = false;
     m_promptTail.clear();
     m_gatedPoll.stop();
+    m_gated = false;
     m_quiet.stop();
     m_recent.clear();
     m_suppressed.clear();
@@ -199,13 +221,19 @@ bool AgentStateDetector::handleToken(const QString& token) {
     m_promptTail.clear();
     const State before = m_state;
     m_quiet.stop();
+    // agy runs several tools at once: one of them starting or ending says
+    // nothing about the menu another has open. An answer (handleInput) has
+    // moved it on from ready already.
+    if (s == Working && before == Ready && m_explicit && agyMenuOpen()) return true;
     if (isGated(token)) {
         // A machine reviewer has the question. Stay working, but watch the
         // screen: if the reviewer hands it to the person, a prompt appears.
         // Markers already on screen (an old prompt) don't count.
-        if (m_readScreen) m_suppressed = promptMarkers(m_readScreen().toLower(), true);
+        m_suppressed = staleMarkers();
+        m_gated = true;
         m_gatedPoll.start();
     } else if (s != before) {
+        m_gated = false;
         m_gatedPoll.stop();
     }
     apply(s, true);
@@ -245,7 +273,14 @@ void AgentStateDetector::handleInput(const QByteArray& bytes) {
     if (m_explicit) {
         // No hook fires when a permission prompt is answered, so an answer
         // (Enter, or a single menu digit) is what moves ready to working.
-        if (m_state == Ready && isAnswerKey(bytes)) apply(Working, true);
+        if (m_state == Ready && isAnswerKey(bytes)) {
+            // One tool can ask more than once: keep watching for the next.
+            if (m_gated) {
+                m_suppressed = staleMarkers();
+                m_gatedPoll.start();
+            }
+            apply(Working, true);
+        }
         return;
     }
     // A prompt on screen with no hook to say so: only an answer moves on

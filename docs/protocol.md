@@ -1245,6 +1245,11 @@ events, `pane_list`, and waits.
   a line once leading spaces and box-drawing borders are removed. A hit means
   the machine reviewer handed the question to the human, so the state becomes
   `ready`. The watch stops at the next report that *changes* the state.
+  **[linux]** cortlandd does the polling, pane or no pane. Once the person
+  answers a prompt the watch found, it goes on. agy's menus (§7.5) are known
+  by their layout (a `1.` choice, `↑/↓ Navigate`, `esc to cancel`), and while
+  one is on screen a `busy` or `gated` report from another tool leaves the
+  state `ready`.
 - **Heuristics for panes with no hooks.** Prompt-marker phrases such as
   `do you want to proceed?`, `allow command?`, or `do you want to` together
   with `1. yes` set the state to `ready`. Working cues (`esc to interrupt`,
@@ -1579,6 +1584,9 @@ agy pane returns to `idle` when its process exits (§5.5), as Codex does.
 - `busy` on a `PreToolUse` whose `toolCall.name` is `ask_question` (agy's
   multiple-choice question to the user) reports `ready` instead.
   `PostToolUse` fires once the person answers and sets `busy` again.
+- `busy` on any other `PreToolUse` reports `gated` (§5.5): agy asks for
+  permission after this hook and no hook says so, so the screen is watched for
+  its menu while the tool runs.
 - `done` on a `Stop` with `"fullyIdle": false` reports `busy`: a background
   command or subagent is still running, and agy resumes the loop and sends
   another `Stop` (with `fullyIdle: true`) when it ends. A `terminationReason`

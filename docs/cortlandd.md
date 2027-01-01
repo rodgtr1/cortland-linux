@@ -298,7 +298,7 @@ from the daemon.
 | `ping`, `pane_list`, `agent_list`, `agent_summary`, `status_summary`, `pane_current` (by `pane_id`), `pane_rename`, `pane_send_text`, `pane_run`, `pane_send_key`, `pane_sandbox_info`, `wait_agent_status`, `events` | `cortlandd` | Answered directly by `cortlandd` |
 | `pane_close` | `cortlandd` (forwarded when window attached) | Kills daemon session directly when detached; forwards to window when attached so QML removes the split/tab |
 | `new_tab`, `pane_split`, `pane_focus`, `focus_attention`, `show_diff` (open file: empty `old` & `new`), `agent_ready`/`busy`/`done`/`idle` (legacy tab badge) | Window (forwarded via `ForwardRequest`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
-| `pane_read`, `wait_output`, non-hook text heuristics & `gated` screen polling | Window (VT grid lives in `TerminalView`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
+| `pane_read`, `wait_output`, non-hook text heuristics | Window (VT grid lives in `TerminalView`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
 | `task_*`, `pane_message`, `wait_children`, `worktree_*`, `extension_*` | Window in Step 2a (forwarded); tasks/mail/worktrees move to `cortlandd` in Step 2b | Replies `"No window attached"` in Step 2a |
 | `TurnCoordinator` and checks (`VerifyModel`, `verify_run`) | Window for its panes; `cortlandd` for sessions with no pane and queue workers | Run for headless workers and queue workers ([below](#checks-for-headless-workers)) |
 | Risky change alarm (`RiskAlarm`) | Scanning: as for checks. Warnings and the ignore list: `cortlandd` | Headless turns are scanned; every session's warnings are kept ([below](#risky-change-alarm)) |

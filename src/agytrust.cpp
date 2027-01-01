@@ -17,6 +17,8 @@ namespace agytrust {
 namespace {
 
 const QLatin1String kList("trustedWorkspaces");
+const QLatin1String kPermissions("permissions");
+const QLatin1String kAllow("allow");
 
 bool samePath(const QString& a, const QString& b) {
     if (QDir::cleanPath(a) == QDir::cleanPath(b)) return true;
@@ -114,7 +116,9 @@ bool save(const QString& path, const QByteArray& bytes, QString* error) {
     return true;
 }
 
-// The ledger: {"entries": [{"path": …, "added": ms}]}.
+// The ledger: {"entries": [{"path": …, "added": ms, "rule"?: …,
+// "trusted"?: false}]}. `rule` is the allow rule added with it; `trusted` is
+// false when only the rule was.
 QJsonArray loadLedger() {
     QFile f(ledgerPath());
     if (!f.open(QIODevice::ReadOnly)) return {};
@@ -182,6 +186,42 @@ int removeTrusted(QJsonObject& settings, const QStringList& paths) {
     return removed;
 }
 
+QString gitFileRule(const QString& worktree) {
+    static const QRegularExpression special(QStringLiteral("[()*\\x00-\\x1f]"));
+    if (!QDir::isAbsolutePath(worktree) || worktree.contains(special)) return {};
+    return QStringLiteral("read_file(%1/.git)").arg(QDir::cleanPath(worktree));
+}
+
+bool addAllowRule(QJsonObject& settings, const QString& rule) {
+    const QJsonValue perms = settings.value(kPermissions);
+    if (rule.isEmpty() || (!perms.isUndefined() && !perms.isObject())) return false;
+    QJsonObject p = perms.toObject();
+    const QJsonValue allow = p.value(kAllow);
+    if (!allow.isUndefined() && !allow.isArray()) return false;
+    QJsonArray rules = allow.toArray();
+    if (rules.contains(rule)) return false;
+    rules.append(rule);
+    p.insert(kAllow, rules);
+    settings.insert(kPermissions, p);
+    return true;
+}
+
+int removeAllowRules(QJsonObject& settings, const QStringList& rules) {
+    QJsonObject p = settings.value(kPermissions).toObject();
+    if (rules.isEmpty() || !p.value(kAllow).isArray()) return 0;
+    QJsonArray kept;
+    int removed = 0;
+    for (const QJsonValue& r : p.value(kAllow).toArray()) {
+        if (r.isString() && rules.contains(r.toString())) ++removed;
+        else kept.append(r);
+    }
+    if (removed) {
+        p.insert(kAllow, kept);
+        settings.insert(kPermissions, p);
+    }
+    return removed;
+}
+
 bool isAgyCommand(const QStringList& argv) {
     if (argv.isEmpty()) return false;
     const QString name = QFileInfo(argv.first()).fileName();
@@ -213,9 +253,10 @@ bool trustWorktree(const QString& mainCheckout, const QString& worktree, QString
         return false;
     }
     const QString wt = QDir::cleanPath(worktree);
+    bool trusted = false;
     switch (addTrusted(l.obj, mainCheckout, wt)) {
     case Added::AlreadyThere:
-        return true;
+        break;
     case Added::NoList:
         note(log, QStringLiteral("agy trust: %1 has no trustedWorkspaces list; left alone").arg(path));
         return false;
@@ -226,23 +267,30 @@ bool trustWorktree(const QString& mainCheckout, const QString& worktree, QString
         note(log, QStringLiteral("agy trust: %1 or %2 isn't an absolute path; left alone").arg(mainCheckout, wt));
         return false;
     case Added::Added:
+        trusted = true;
         break;
     }
+    const QString rule = gitFileRule(wt);
+    const bool ruled = addAllowRule(l.obj, rule);
+    if (!trusted && !ruled) return true;
     QString error;
     if (!save(path, render(l.obj, l.text), &error)) {
         note(log, QStringLiteral("agy trust: %1").arg(error));
-        return false;
+        return !trusted;
     }
     // Recorded only once written: a recorded entry that was never written
     // could later take out the person's own entry for the same path.
-    ledger.append(QJsonObject{{QStringLiteral("path"), wt},
-                              {QStringLiteral("added"), QDateTime::currentMSecsSinceEpoch()}});
+    QJsonObject entry{{QStringLiteral("path"), wt}, {QStringLiteral("added"), QDateTime::currentMSecsSinceEpoch()}};
+    if (!trusted) entry[QStringLiteral("trusted")] = false;  // the person's own, or recorded already
+    if (ruled) entry[QStringLiteral("rule")] = rule;
+    ledger.append(entry);
+    const QString what = trusted ? QStringLiteral("trusted %1 (its main checkout is)").arg(wt)
+                                 : QStringLiteral("allowed reading %1/.git").arg(wt);
     if (!saveLedger(ledger, &error)) {
-        note(log, QStringLiteral("agy trust: trusted %1 but couldn't record it as Cortland's (%2); it stays trusted")
-                      .arg(wt, error));
+        note(log, QStringLiteral("agy trust: %1 but couldn't record it as Cortland's (%2); it stays").arg(what, error));
         return true;
     }
-    note(log, QStringLiteral("agy trust: trusted %1 (its main checkout is)").arg(wt));
+    note(log, QStringLiteral("agy trust: %1").arg(what));
     return true;
 }
 
@@ -251,19 +299,25 @@ void forgetGone(QString* log) {
     const QJsonArray ledger = loadLedger();
     if (ledger.isEmpty()) return;
     QJsonArray kept;
-    QStringList gone;
+    QStringList gone, untrust, rules;
     for (const QJsonValue& v : ledger) {
         const QString p = v.toObject().value(QStringLiteral("path")).toString();
         if (p.isEmpty()) continue;
-        if (QFileInfo::exists(p)) kept.append(v);
-        else gone << p;
+        if (QFileInfo::exists(p)) {
+            kept.append(v);
+            continue;
+        }
+        if (!gone.contains(p)) gone << p;
+        if (v.toObject().value(QStringLiteral("trusted")).toBool(true)) untrust << p;
+        if (const QString r = v.toObject().value(QStringLiteral("rule")).toString(); !r.isEmpty()) rules << r;
     }
     if (gone.isEmpty()) return;
     const QString path = settingsPath();
     Loaded l = load(path);
     QString error;
     if (l.error.isEmpty()) {
-        if (removeTrusted(l.obj, gone) > 0 && !save(path, render(l.obj, l.text), &error)) {
+        const int removed = removeTrusted(l.obj, untrust) + removeAllowRules(l.obj, rules);
+        if (removed > 0 && !save(path, render(l.obj, l.text), &error)) {
             note(log, QStringLiteral("agy trust: %1").arg(error));
             return;  // kept in the ledger, to try again
         }
