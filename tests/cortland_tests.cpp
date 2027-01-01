@@ -27387,9 +27387,15 @@ private slots:
             QVERIFY(notesLink && videoLink && notesLink->isVisible());
 
             QSignalSpy opened(h.view, SIGNAL(openFile(QString)));
+            // A picture opens in the viewer (queue_ui_tests.cpp), not the editor.
             h.tapVisible(thumb);
-            QTRY_COMPARE(opened.count(), 1);
-            QCOMPARE(opened.takeFirst().first().toString(), after);
+            QObject* viewer = h.view->findChild<QObject*>("queuePictureViewer");
+            QVERIFY(viewer);
+            QTRY_VERIFY(viewer->property("opened").toBool());
+            QCOMPARE(viewer->property("picture").toMap()["path"].toString(), after);
+            QTest::keyClick(&h.window, Qt::Key_Escape);
+            QTRY_VERIFY(!viewer->property("visible").toBool());
+            QCOMPARE(opened.count(), 0);
             h.tapVisible(notesLink);
             QTRY_COMPARE(opened.count(), 1);
             QCOMPARE(opened.takeFirst().first().toString(), notes);

@@ -1693,13 +1693,20 @@ below), and the overnight window, prompt policy and summary stay in phase 5.
   read-only, and its brief points at it for interface changes. A retry keeps
   what's there: the new run adds to it. `queue show` lists the files
   (`evidence`), the drawer shows them (pictures as thumbnails, other files as
-  links; a tap opens one in the editor; see "How it was verified"). A sandboxed agent
+  links; see "How it was verified"). A tap on a picture, or on a claim's link
+  to one, shows it large over the whole window (`QueuePictureViewer.qml`),
+  with the item's other pictures on ← and → and the buttons at its sides;
+  another tap shows it at its own size, and Esc, the X or a tap beside it
+  closes it. A tap on another file opens it in the editor. A sandboxed agent
   wrote them, so they never open in the system's apps, where a `.desktop` or
   a script would run outside the sandbox; only a video does (its kind and its
   extension both say so: mp4, webm, mkv, mov, avi), and only once it's
   checked again as you open it: a regular file, not a link, inside the
   evidence folder (itself not a link), whose content (not its name) is a
-  video. Anything else opens in the editor.
+  video. Pictures are only decoded, by Cortland itself, off the main thread:
+  at most the one shown and its two neighbours are in memory, one of more than
+  64 million pixels is scaled down to that many, and one that would take over
+  1 GB to decode says it can't be shown.
 - **What they ran:** a worker's report and a reviewer's verdict can carry a
   short list of what was run or looked at and how it came out, and of what
   wasn't shown: `cortland-ctl report "<text>" --claims <file>` and
