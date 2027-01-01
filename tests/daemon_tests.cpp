@@ -16414,6 +16414,78 @@ private slots:
         QCOMPARE(r.view()["fix_pane"].toString(), pane);
     }
 
+    // Opened from the phone, by a command line, its agent having reported
+    // nothing: the fix's pane all the same, also once a newer cortlandd takes
+    // over. Another command line's pane, in the same worktree, isn't.
+    void queueFixOpenedByACommandLineIsKnown() {
+        if (QStandardPaths::findExecutable("python3").isEmpty()) QSKIP("python3 isn't installed");
+        FixRig r;
+        QVERIFY(r.setUp());
+        MergeRig& m = r.m;
+        QVERIFY(r.openPr());
+        const QJsonObject first = r.startFix()["result"].toObject();
+        const QString dir = first["worktree"].toString(), brief = first["argv"].toArray().last().toString();
+        QVERIFY(!dir.isEmpty() && brief.startsWith("Fix ssixt with me: "));
+        m.rig.write("asks.py", "import json, os, socket, sys, time\n"
+                               "sock, repo, answers = sys.argv[1:4]\n"
+                               "out = []\n"
+                               "for a in ({'action': 'queue_overview'}, {'action': 'queue_accept', 'id': 'qsixt', 'cwd': repo}):\n"
+                               "    if a['action'] == 'queue_accept' and not sys.argv[4].startswith('Fix '): continue\n"
+                               "    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                               "    s.connect(sock)\n"
+                               "    s.sendall((json.dumps(a) + '\\n').encode())\n"
+                               "    out.append(s.makefile().readline())\n"
+                               "open(answers + '.tmp', 'w').write(''.join(out))\n"
+                               "os.rename(answers + '.tmp', answers)\n"
+                               "time.sleep(600)\n");
+        // As the window opens the phone's tab: its meta has `command`, no argv.
+        QJsonObject meta;
+        const auto open = [&](const QString& name, const QString& prompt) {
+            DaemonPty::setSocketPathOverride(m.rig.sock);
+            const QString pane = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            QStringList quoted;
+            for (QString a : {QString("python3"), m.rig.dir.filePath("asks.py"), m.rig.ctrl, m.root, m.rig.dir.filePath(name), prompt})
+                quoted << "'" + a.replace("'", "'\\''") + "'";
+            const QString line = "cd '" + dir + "' && exec " + quoted.join(' ');
+            meta = QJsonObject{{"paneId", pane}, {"cwd", dir}, {"command", line}};
+            auto pty = std::make_unique<DaemonPty>();
+            pty->setSpawnMetadata(meta);
+            if (!pty->start("/bin/sh", {"-c", line}, dir, {"CORTLAND_PANE_ID=" + pane}, 80, 24, 0, 0)) return QString();
+            r.panes.push_back(std::move(pty));
+            return pane;
+        };
+        const auto isWorker = [&] {
+            cortlandd::DaemonSession s(1024);
+            s.meta = meta;
+            return s.isWorker() || !s.launchArgv().isEmpty();
+        };
+
+        QVERIFY(!open("other", "Look: " + brief).isEmpty());
+        QVERIFY(!isWorker());
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(m.rig.dir.filePath("other")), 20000);
+        QVERIFY2(QJsonDocument::fromJson(m.rig.read("other")).object()["ok"].toBool(), m.rig.read("other").constData());
+        const QJsonObject again = r.startFix();
+        QVERIFY2(again["ok"].toBool(), qPrintable(again["error"].toString()));
+        QVERIFY(!again["result"]["existing"].toBool());
+
+        const QString pane = open("fix", brief);
+        QVERIFY(!pane.isEmpty());
+        QVERIFY(!isWorker());
+        const auto goesToIt = [&] {
+            const QJsonObject out = r.startFix()["result"].toObject();
+            return out["existing"].toBool() && out["pane"].toString() == pane && !out.contains("argv");
+        };
+        QVERIFY(goesToIt());
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(m.rig.dir.filePath("fix")), 20000);
+        const QList<QByteArray> lines = m.rig.read("fix").trimmed().split('\n');
+        QCOMPARE(lines.size(), 2);
+        QVERIFY2(lines[0].contains("Not from a queue worker's or reviewer's pane"), lines[0].constData());
+        QVERIFY2(lines[1].contains("Not from an agent's pane"), lines[1].constData());
+
+        QVERIFY(takeOver(m.rig));
+        QVERIFY(goesToIt());
+    }
+
     // GitHub is asked again as a fix starts, and never built over somebody
     // else's commits; the brief has the end of the failed job's log alone.
     void queueStartFixAsksGitHubFirst() {
@@ -20585,7 +20657,8 @@ private slots:
                         "  2. No, deny access\\r\\n  ↑/↓ Navigate\\r\\nesc to cancel' > /proc/$PPID/fd/0"),
                  QByteArray("[busy 0]\n"));
         QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("ready"), 6000);
-        QVERIFY2(n.states.contains(QStringLiteral("ready")), qPrintable(n.states.join(u' ')));
+        // The event too: it can come after the list says so.
+        QTRY_VERIFY2_WITH_TIMEOUT(n.states.contains(QStringLiteral("ready")), qPrintable(n.states.join(u' ')), 5000);
     }
 
     // One agent that is a launcher and its child, started from a shell in the

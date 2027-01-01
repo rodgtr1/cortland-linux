@@ -248,6 +248,9 @@ struct DaemonSession {
     QString repoRoot() const;
     bool isWorker() const;
     QStringList launchArgv() const;  // what its pane was opened to run
+    // Opened with the brief of `unit`'s fix (any unit's, without one), by argv
+    // or by a command line, as from the phone.
+    bool startedFix(const QString& unit = {}) const;
     bool acceptsMessages() const;
     // A program is running and the agent detector says it is an agent (any
     // state but idle): the only kind of pane mail is typed into.

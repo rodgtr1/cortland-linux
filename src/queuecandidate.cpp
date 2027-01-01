@@ -142,6 +142,15 @@ static QString failedChecksList(const QJsonArray& failed) {
 static QString fixBriefStart(const QString& unit) { return QStringLiteral("Fix %1 with me: ").arg(unit); }
 
 bool startsFix(const QStringList& argv, const QString& unit) {
+    // A command line, as the phone opens one: the brief starts a quoted
+    // argument. The space before its quote tells that from a ' in the middle
+    // of one (written '\''), as in a log the brief quotes.
+    if (argv.size() == 3 && argv[0] == QLatin1String("/bin/sh") && argv[1] == QLatin1String("-c")) {
+        static const QRegularExpression quoted(QStringLiteral("(?:\\A|\\s)'Fix ([sq][a-z2-9]{4}) with me: "));
+        for (auto it = quoted.globalMatch(argv[2]); it.hasNext();)
+            if (const QString id = it.next().captured(1); unit.isEmpty() || id == unit) return true;
+        return false;
+    }
     static const QRegularExpression any(QStringLiteral("\\AFix [sq][a-z2-9]{4} with me: "));
     return std::any_of(argv.cbegin(), argv.cend(), [&](const QString& a) {
         return unit.isEmpty() ? any.match(a).hasMatch() : a.startsWith(fixBriefStart(unit));
