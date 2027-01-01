@@ -20984,14 +20984,20 @@ private slots:
     // end of that turn. The question is typed once, and stays the lead's. If
     // the person types there during the turn, it's still the lead's until the
     // turn ends; then their text holds it, and it's never sent for them.
+    // "same ms": the turn began in the millisecond of the paste, so the clock
+    // doesn't tell which came first.
     void agentMailTurnBeginsBeforeEnter_data() {
         QTest::addColumn<int>("typedAfterMs");  // -1: nobody types
-        QTest::newRow("untouched") << -1;
-        QTest::newRow("typed at once") << 0;
-        QTest::newRow("typed later in the turn") << 1000;
+        QTest::addColumn<bool>("sameMs");
+        QTest::newRow("untouched") << -1 << false;
+        QTest::newRow("typed at once") << 0 << false;
+        QTest::newRow("typed later in the turn") << 1000 << false;
+        QTest::newRow("untouched, same ms") << -1 << true;
+        QTest::newRow("typed at once, same ms") << 0 << true;
     }
     void agentMailTurnBeginsBeforeEnter() {
         QFETCH(int, typedAfterMs);
+        QFETCH(bool, sameMs);
         MailRig m;
         wire(m.r.q.rig);
         QVERIFY(m.ready());
@@ -20999,9 +21005,16 @@ private slots:
         const QString lead = m.agent(a);
         QVERIFY(!lead.isEmpty());
         m.mode(a, "slow-echo 1");
+        const QDateTime before = QDateTime::currentDateTimeUtc();  // no later than the paste
         m.ask(lead, id, QStringLiteral("which one?"));
         QTRY_VERIFY_WITH_TIMEOUT(m.raw(a).contains("which one?</cortland>"), 5000);
-        QVERIFY(m.status(lead, QStringLiteral("busy")));
+        if (sameMs) {
+            auto* server = m.r.q.rig.daemon->server;
+            QMetaObject::invokeMethod(server, [=] { server->agentTokenAtForTest(lead, QStringLiteral("busy"), before); },
+                                      Qt::BlockingQueuedConnection);
+        } else {
+            QVERIFY(m.status(lead, QStringLiteral("busy")));
+        }
         if (typedAfterMs >= 0) {
             if (typedAfterMs) QTest::qWait(typedAfterMs);
             m.type(lead, "mine");
