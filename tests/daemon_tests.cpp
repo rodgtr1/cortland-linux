@@ -20657,7 +20657,8 @@ private slots:
                         "  2. No, deny access\\r\\n  ↑/↓ Navigate\\r\\nesc to cancel' > /proc/$PPID/fd/0"),
                  QByteArray("[busy 0]\n"));
         QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("ready"), 6000);
-        QVERIFY2(n.states.contains(QStringLiteral("ready")), qPrintable(n.states.join(u' ')));
+        // The event too: it can come after the list says so.
+        QTRY_VERIFY2_WITH_TIMEOUT(n.states.contains(QStringLiteral("ready")), qPrintable(n.states.join(u' ')), 5000);
     }
 
     // One agent that is a launcher and its child, started from a shell in the
