@@ -11284,6 +11284,52 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(d.state(), AgentStateDetector::Ready, 3000);
     }
 
+    // agy's menus as 1.6.4 draws them: known by their layout, whatever they ask.
+    void agentAgyMenuNeedsThePerson_data() {
+        QTest::addColumn<QString>("menu");
+        const QString foot = QString::fromUtf8("\n  ↑/↓ Navigate\n\nesc to cancel      auto · Gemini Neon · high · ⚑ 1 needs you");
+        QTest::newRow("read") << "File access\n────\nRead: /r.worktrees/a/.git\n\nAllow access to this file?\n"
+                                 "> 1. Yes, allow access\n  2. No, deny access\n" + foot;
+        QTest::newRow("second choice") << "Allow access to this file?\n  1. Yes, allow access\n> 2. No, deny access\n" + foot;
+        QTest::newRow("command") << "Requesting permission for:\n   touch a\n\nRun this command?\n> 1. Yes, run command\n"
+                                    "  4. No, cancel\n" + foot;
+        QTest::newRow("create") << "Allow creation of this file?\n> 1. Yes, allow creation\n  2. No, deny creation\n" + foot;
+        QTest::newRow("question") << "Question 1/1: Tea or coffee?\n> 1. Tea\n  2. Coffee\n" + foot;
+    }
+    void agentAgyMenuNeedsThePerson() {
+        QFETCH(QString, menu);
+        AgentStateDetector d;
+        // On screen before the watch began, as with tools run side by side.
+        QString screen = menu;
+        d.setScreenReader([&] { return screen; });
+        d.handleToken("gated");
+        QCOMPARE(d.state(), AgentStateDetector::Working);
+        QTRY_COMPARE_WITH_TIMEOUT(d.state(), AgentStateDetector::Ready, 3000);
+        // Another tool ending or starting meanwhile leaves it waiting.
+        d.handleToken("busy");
+        QCOMPARE(d.state(), AgentStateDetector::Ready);
+        d.handleToken("gated");
+        QCOMPARE(d.state(), AgentStateDetector::Ready);
+        // Answered; the same tool's next menu is seen too.
+        d.handleInput("\r");
+        QCOMPARE(d.state(), AgentStateDetector::Working);
+        QTRY_COMPARE_WITH_TIMEOUT(d.state(), AgentStateDetector::Ready, 3000);
+        d.handleInput("1");
+        screen = QString::fromUtf8("● Ran (touch a)\n? for shortcuts");
+        QTest::qWait(1800);
+        QCOMPARE(d.state(), AgentStateDetector::Working);
+        d.handleToken("done");
+        QCOMPARE(d.state(), AgentStateDetector::Done);
+    }
+
+    // A file or an answer that only shows part of one isn't a menu, and its
+    // folder-trust prompt counts as the others do.
+    void agentAgyMenuNeedsItsWholeLayout() {
+        for (const char* text : {"> 1. Yes\n  2. No\nesc to cancel", "1. First\n2. Second\n? for shortcuts",
+                                 "see ↑/↓ Navigate\nand esc to cancel\n1. Yes", "⣾ Working  esc to cancel"})
+            QVERIFY2(AgentStateDetector::promptMarkers(QString::fromUtf8(text).toLower(), true).isEmpty(), text);
+        QVERIFY(AgentStateDetector::isTrustPrompt("do you trust the contents of this project?"));
+    }
 
     // --- agent installer ----------------------------------------------------------------------
 

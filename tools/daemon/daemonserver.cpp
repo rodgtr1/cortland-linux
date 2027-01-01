@@ -318,7 +318,11 @@ void DaemonClient::flush() {
 
 // --- DaemonSession -----------------------------------------------------------
 
-DaemonSession::DaemonSession(qsizetype replayCap) : agent(new AgentStateDetector()), replay(replayCap) {}
+DaemonSession::DaemonSession(qsizetype replayCap) : agent(new AgentStateDetector()), replay(replayCap) {
+    // For its watch on a `gated` agent's screen: the windows' detectors only
+    // follow this one.
+    agent->setScreenReader([this] { return promptScreen.readVisible(replay, totalOutputBytes, lastCols, lastRows); });
+}
 
 DaemonSession::~DaemonSession() {
     if (pty) {

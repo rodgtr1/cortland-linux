@@ -201,6 +201,9 @@ int runStatus(const QString& arg) {
     QJsonObject activity =
         status == "busy" ? agentactivity::fromPayload(payload, true, qEnvironmentVariable("HOME")) : QJsonObject();
     if (atPrompt) activity["at_prompt"] = true;
+    // agy has no permission hook either, and asks after this one: Cortland
+    // watches the screen for its menu while the tool runs.
+    if (status == "busy" && payload.value("hookEventName").toString() == "PreToolUse") status = "gated";
     const bool told = reportOverTty(status);
     if (!told || !activity.isEmpty()) reportOverSocket(status, activity, told);
     if (status == "busy") noteProofAsk(payload);

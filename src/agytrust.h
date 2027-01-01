@@ -29,6 +29,17 @@ Added addTrusted(QJsonObject& settings, const QString& mainCheckout, const QStri
 // the list's order stay. Returns how many it removed.
 int removeTrusted(QJsonObject& settings, const QStringList& paths);
 
+// agy also asks before it reads a `.git`, trusted folder or not, and a
+// worktree's is a file: one line naming its folder in the repository. An agent
+// looks there when git fails. The rule that allows reading that one file;
+// empty for a path a rule can't name (agy's rules have `(`, `)` and `*`).
+QString gitFileRule(const QString& worktree);
+// Adds `rule` to permissions.allow, making either if missing. False, and
+// nothing changed, if it's there or either isn't what it should be.
+bool addAllowRule(QJsonObject& settings, const QString& rule);
+// Removes each of `rules` from permissions.allow. Returns how many.
+int removeAllowRules(QJsonObject& settings, const QStringList& rules);
+
 // Whether argv starts agy (by its program's name).
 bool isAgyCommand(const QStringList& argv);
 
@@ -46,13 +57,14 @@ QString homeForTesting();
 // settings edit is between the read and the write; the ledger is read before
 // and written after.
 
-// Trusts `worktree` for agy if `mainCheckout` is trusted, recording it as
+// Trusts `worktree` for agy if `mainCheckout` is trusted, with its
+// gitFileRule (also where it's trusted already), recording what it added as
 // Cortland's once settings.json is saved: an entry recorded but never written
 // could later take out the same path trusted by the person, while one written
 // but not recorded is only left behind. True if it's trusted now.
 bool trustWorktree(const QString& mainCheckout, const QString& worktree, QString* log = nullptr);
-// Untrusts the entries Cortland added whose folder is gone, and forgets them;
-// an entry someone else added is never touched.
+// Takes out the entries and rules Cortland added whose folder is gone, and
+// forgets them; an entry or rule someone else added is never touched.
 void forgetGone(QString* log = nullptr);
 
 }  // namespace agytrust

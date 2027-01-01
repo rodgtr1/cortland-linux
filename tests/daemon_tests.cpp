@@ -20597,6 +20597,24 @@ private slots:
         QVERIFY2(!n.states.contains(QStringLiteral("ready")), qPrintable(n.states.join(u' ')));
     }
 
+    // agy asks for permission with no hook to say so, after the one that said
+    // it works: cortlandd sees the menu on the pane's screen.
+    void agyPermissionMenuNeedsInput() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QVERIFY(n.outer());
+        n.states.clear();
+        // Drawn on the pane's terminal, which the tool itself doesn't have.
+        QCOMPARE(n.tool("status busy '{\"hookEventName\":\"PreToolUse\",\"toolCall\":{\"name\":\"read_file\"}}'; "
+                        "printf '\\033[2J\\033[HAllow access to this file?\\r\\n> 1. Yes, allow access\\r\\n"
+                        "  2. No, deny access\\r\\n  ↑/↓ Navigate\\r\\nesc to cancel' > /proc/$PPID/fd/0"),
+                 QByteArray("[busy 0]\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("ready"), 6000);
+        QVERIFY2(n.states.contains(QStringLiteral("ready")), qPrintable(n.states.join(u' ')));
+    }
+
     // One agent that is a launcher and its child, started from a shell in the
     // pane, reports as ever, by the terminal or the socket.
     void launchedAgentReports() {
@@ -23952,6 +23970,28 @@ private slots:
         QVERIFY(!agytrust::isAgyCommand({QStringLiteral("claude")}));
     }
 
+    // The rule for a worktree's `.git`: that one file, once, and nothing
+    // where the permissions aren't what they should be.
+    void agyGitFileRuleIsOneFile() {
+        QCOMPARE(agytrust::gitFileRule(QStringLiteral("/r/a b/")), QStringLiteral("read_file(/r/a b/.git)"));
+        for (const char* bad : {"", "r/a", "/r/a*", "/r/a)b", "/r/(a", "/r/a\nb"})
+            QVERIFY2(agytrust::gitFileRule(QString::fromUtf8(bad)).isEmpty(), bad);
+        const QString rule = agytrust::gitFileRule(QStringLiteral("/r/a"));
+        QJsonObject s;
+        QVERIFY(agytrust::addAllowRule(s, rule));
+        QVERIFY(!agytrust::addAllowRule(s, rule));
+        QVERIFY(!agytrust::addAllowRule(s, QString()));
+        QCOMPARE(s, (QJsonObject{{"permissions", QJsonObject{{"allow", QJsonArray{rule}}}}}));
+        QCOMPARE(agytrust::removeAllowRules(s, {QStringLiteral("read_file(/r/b/.git)")}), 0);
+        QCOMPARE(agytrust::removeAllowRules(s, {rule}), 1);
+        for (const QJsonValue& odd : {QJsonValue(QStringLiteral("x")), QJsonValue(QJsonObject{{"allow", 1}})}) {
+            QJsonObject o{{"permissions", odd}};
+            const QJsonObject was = o;
+            QVERIFY(!agytrust::addAllowRule(o, rule));
+            QCOMPARE(o, was);
+        }
+    }
+
     // The file: never made, left alone when it doesn't parse, written whole
     // in its own layout, and only Cortland's entries taken out again, once
     // their folder is gone. In a scratch home.
@@ -24011,14 +24051,19 @@ private slots:
         const QJsonObject after = QJsonDocument::fromJson(read()).object();
         QCOMPARE(after.value(QStringLiteral("altScreenMode")).toString(), QStringLiteral("always"));
         QCOMPARE(after.value(QStringLiteral("model")).toString(), QStringLiteral("Neon"));
-        QCOMPARE(after.value(QStringLiteral("permissions")).toObject().value(QStringLiteral("allow")).toArray(),
-                 QJsonArray{"command(cortland-ctl)"});
+        auto rules = [&] {
+            return QJsonDocument::fromJson(read()).object().value(QStringLiteral("permissions")).toObject()
+                .value(QStringLiteral("allow")).toArray();
+        };
+        const QString rule = QStringLiteral("read_file(%1/.git)"), ctl = QStringLiteral("command(cortland-ctl)");
+        QCOMPARE(rules(), (QJsonArray{ctl, rule.arg(wt)}));
         QVERIFY2(read().contains("\n  \"model\": \"Neon\",\n"), read().constData());
         QVERIFY(read().endsWith("}\n"));
         // Already there: once only. The person's own entry (wt2) isn't Cortland's.
         QVERIFY(agytrust::trustWorktree(repo, wt));
         QVERIFY(agytrust::trustWorktree(repo, wt2));
         QCOMPARE(list(), (QJsonArray{"/elsewhere", repo, wt2, wt}));
+        QCOMPARE(rules(), (QJsonArray{ctl, rule.arg(wt), rule.arg(wt2)}));
 
         // Both folders still there: nothing taken out.
         agytrust::forgetGone();
@@ -24029,6 +24074,7 @@ private slots:
         agytrust::forgetGone(&log);
         QVERIFY2(log.contains(QStringLiteral("untrusted")), qPrintable(log));
         QCOMPARE(list(), (QJsonArray{"/elsewhere", repo, wt2}));
+        QCOMPARE(rules(), QJsonArray{ctl});
         QCOMPARE(QJsonDocument::fromJson(read()).object().value(QStringLiteral("model")).toString(), QStringLiteral("Neon"));
         // And forgotten: the same path trusted by the person later is theirs.
         write("{\"trustedWorkspaces\": [\"" + wt.toUtf8() + "\"]}");
