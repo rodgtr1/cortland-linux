@@ -8223,6 +8223,35 @@ private slots:
         QTRY_VERIFY(rig.eval("stripMenu.opened").toBool());
     }
 
+    // Sharing the strip's width, tabs can add up to a hair more than it.
+    void tabsThatShareTheWidthDoNotScroll() {
+        StripRig rig;
+        QVERIFY(rig.open(11));
+        const auto still = [&](int width) {
+            if (!rig.widen(width)) return false;
+            for (const int i : {rig.tabs() - 1, 0}) {
+                rig.eval(QString("win.selectTab(%1)").arg(i));
+                rig.wheel(i ? -3 : 3);
+                if (rig.left(0) != 0 || rig.fade("fadeLeft") || rig.fade("fadeRight")) return false;
+            }
+            return rig.strip->property("maxOffset").toReal() == 0;
+        };
+        for (const int count : {11, 7}) {
+            while (rig.tabs() > count) rig.eval("win.removeTab(win.tabsInfo.length - 1, true)");
+            QTRY_COMPARE(rig.tabs(), count);
+            // From every tab at its narrowest to every tab at its widest.
+            const int narrowest = count * 121 - 1;
+            for (int width = narrowest; width <= count * 201 - 1; ++width)
+                QVERIFY2(still(width), qPrintable(QString("%1 tabs in %2 px").arg(count).arg(width)));
+            QVERIFY(still(count == 11 ? 1413 : 1004));
+            rig.eval("win.selectTab(win.tabsInfo.length - 1)");
+            rig.shot(QString("strip-%1-tabs-that-fit").arg(count));
+            // A pixel less, and they don't fit.
+            QVERIFY(rig.widen(narrowest - 1));
+            QCOMPARE(rig.strip->property("maxOffset").toReal(), 1.0);
+        }
+    }
+
     void theActiveTabIsScrolledIntoView() {
         StripRig rig;
         QVERIFY(rig.open(20));

@@ -33,7 +33,8 @@ Rectangle {
     // keeps its own index while the tab moves away from it, so the drag
     // tracks the slot here instead.
     property int dragSlot: -1
-    readonly property real tabWidth: Math.max(120, Math.min(200, (width - (tabsInfo.length - 1)) / Math.max(1, tabsInfo.length)))
+    readonly property int minTabWidth: 120
+    readonly property real tabWidth: Math.max(minTabWidth, Math.min(200, (width - (tabsInfo.length - 1)) / Math.max(1, tabsInfo.length)))
 
     implicitHeight: 36
     color: appTheme.mantle
@@ -42,7 +43,9 @@ Rectangle {
 
     // How far the tabs are scrolled, 0 when they all fit.
     property real offset: 0
-    readonly property real maxOffset: Math.max(0, tabsInfo.length * (tabWidth + 1) - 1 - width)
+    // Only tabs at their narrowest can overflow. Wider ones share the width, and
+    // adding them up again could come to a hair more than it.
+    readonly property real maxOffset: Math.max(0, tabsInfo.length * (minTabWidth + 1) - 1 - width)
     readonly property int fadeWidth: 24
     // The active tab was in view when last scrolled to: it's kept in view when
     // the strip or the tabs before it change. Not once scrolled away from.
