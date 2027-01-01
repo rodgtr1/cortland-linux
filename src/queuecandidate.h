@@ -57,7 +57,8 @@ struct FixBrief {
 };
 QString fixBrief(const FixBrief& b);
 // Whether `argv` started `unit`'s fix (any unit's, without one): its brief is
-// known by how it starts.
+// known by how it starts. {"/bin/sh", "-c", line} is a command line, whose
+// brief is an argument in single quotes.
 bool startsFix(const QStringList& argv, const QString& unit = {});
 
 // What checks on the combined commit came to, from verify's answer ({ok,

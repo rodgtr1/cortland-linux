@@ -401,7 +401,7 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
                                                     "repository's (cortland-ctl queue list has its own)")));
         const taskboard::Task* t = taskOfWorkerConst(callerPane);
         if ((t && (isQueueLead(t->leadPane) || !t->queueItem.isEmpty())) ||
-            (callerSession && queue::startsFix(callerSession->launchArgv())))
+            (callerSession && callerSession->startedFix()))
             return conn->reply(qFail(QStringLiteral("Not from a queue worker's or reviewer's pane: its item's own queue is "
                                                     "all it may read (cortland-ctl queue list)")));
         return queueOverview(conn);
@@ -426,7 +426,7 @@ void DaemonServer::handleQueue(IpcConnection* conn, const QString& action, const
     // So is the pane of a fix's agent, whatever its agent says of itself.
     const bool agent = restricted ||
                        (callerSession && (callerSession->isSandboxed() || callerSession->runsAgent() ||
-                                          queue::startsFix(callerSession->launchArgv()))) ||
+                                          callerSession->startedFix())) ||
                        (!callerPane.isEmpty() && taskOfWorkerConst(callerPane));
     if (agent && !queue::agentMay(action)) {
         conn->reply(qFail(QStringLiteral("Not from an agent's pane: there, the queue only adds drafts, proposes "

@@ -272,7 +272,7 @@ QString DaemonServer::queueFixPane(const QString& root, const QString& unit, con
         if (!s->exited) live << s;
     std::sort(live.begin(), live.end(), [](const DaemonSession* a, const DaemonSession* b) { return a->createdAtMs < b->createdAtMs; });
     for (const DaemonSession* s : std::as_const(live))
-        if (queue::startsFix(s->launchArgv(), unit)) return s->paneId();
+        if (s->startedFix(unit)) return s->paneId();
     // In the main checkout any agent may be there for something else.
     const QString dir = item.worktree.isEmpty() ? QString() : realPath(item.worktree);
     if (dir.isEmpty() || dir == realPath(root)) return {};

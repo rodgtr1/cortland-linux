@@ -796,7 +796,11 @@ changes, while the PR lacks accepted work (Update PR first), and when
 somebody else pushed to the PR's branch: their commits are never built over.
 While the fix's agent is open and you haven't accepted its commits, the
 button reads **Go to agent** and goes to its tab; a request then answers with
-that pane instead of starting another.
+that pane instead of starting another. cortlandd knows the pane from the
+moment it starts, by what it was opened to run: a command with the fix's
+brief, or, as from the phone, a command line with the brief as an argument in
+single quotes. Otherwise it's an agent that has reported from the fix's
+worktree, such as one whose conversation was resumed.
 
 Under what it's fixing, the card and the drawer say what that agent is
 doing, and for how long (`queue::fixAgentLine`):
