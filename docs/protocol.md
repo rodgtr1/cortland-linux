@@ -1270,7 +1270,9 @@ events, `pane_list`, and waits.
   `done` sets it to `working`. Marker lists are in `AgentStateDetector.swift`.
 - **Parked edits** (§6). When a pane's first parked `show_diff` arrives, the
   server applies `ready`. When the last one resolves or is withdrawn, it
-  applies `working`. Both go through the same authoritative path as a report.
+  applies `working`, unless the pane is `done` or `idle` by then (**[linux]**):
+  an interrupted agent can report the end of its turn before its hook hangs
+  up. Both go through the same authoritative path as a report.
 
 ### 5.6 `agent_status` and the two state stores
 

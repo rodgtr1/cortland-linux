@@ -334,4 +334,10 @@ void AgentStateDetector::processExited(bool worker) {
     }
 }
 
-void AgentStateDetector::approvalParked(bool parked) { apply(parked ? Ready : Working, true); }
+void AgentStateDetector::approvalParked(bool parked) {
+    // The turn may be over before its card is gone: Grok's hook for Ctrl+C can
+    // report done before the gate it stops hangs up. No report would follow to
+    // put a pane made busy here right again.
+    if (!parked && (m_state == Done || m_state == Idle)) return;
+    apply(parked ? Ready : Working, true);
+}
