@@ -1185,6 +1185,11 @@ private:
     // (review_pending, saved with its review state), not only once its
     // reviewer spawns, so it's never yours in between.
     void queueStartReview(const QString& root, const QString& id);
+    // Why `item`'s worker or reviewer, as they'd be now, can't run in its
+    // sandbox (queue::sandboxAgentError). Empty when they can.
+    QString queueSandboxAgentError(const queue::Item& item) const;
+    // Its reviewer couldn't start: the item is yours, saying why.
+    void queueReviewerCantStart(const QString& root, queue::Item& item, const QString& why);
     // Whether the item's review can start: [queue] review isn't off, and its
     // task and worker are there.
     bool queueCanReview(const queue::Item& item) const;

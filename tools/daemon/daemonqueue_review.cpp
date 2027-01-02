@@ -156,6 +156,8 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     const taskboard::Worker* worker = t.worker(it->workerId);
     const QStringList argv = queue::reviewerArgv(*it, m_config->queueReviewer(), m_config->queueWorker(), cliInstalled);
     if (argv.isEmpty()) return queueReviewNotStarting(root, *it);
+    if (const QString why = queue::sandboxAgentError(it->sandbox, {argv}); !why.isEmpty())
+        return queueReviewerCantStart(root, *it, why);
     if (!queueHasWindow()) return queueHoldReview(root, *it);
     m_queues[root].reviewWaiting.remove(id);
     queueCloseStrayReviewers();
@@ -275,16 +277,7 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
                 return;
             }
             if (!resp.value(QStringLiteral("ok")).toBool()) {
-                const QString why = resp.value(QStringLiteral("error")).toString();
-                fresh->verdict = queue::verdictName(queue::Verdict::NeedsYou);
-                fresh->verdictText = QStringLiteral("The reviewer couldn't start: %1").arg(why);
-                fresh->verdictGiven = QStringLiteral("none");
-                fresh->reviewModel.clear();  // no agent reviewed it
-                queue::saveItem(qdir, *fresh);
-                if (m_tasks.contains(taskId))
-                    logToTask(m_tasks[taskId], QStringLiteral("Cortland"), QString(), QStringLiteral("review"),
-                              fresh->verdictText);
-                queueNeedsYou(root, *fresh, QString(), QStringLiteral("review"), fresh->verdictText);
+                queueReviewerCantStart(root, *fresh, resp.value(QStringLiteral("error")).toString());
                 return;
             }
             const QString workerId = pane.value(QStringLiteral("worker")).toString();
@@ -567,7 +560,9 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
         const bool hasChecks = repoHasChecks(root, m_config);
         for (const QString& fid : item.followups) {
             auto f = queue::loadItem(qdir, fid);
-            if (!f || f->state != queue::State::Draft || !queue::canMarkReady(*f, hasChecks)) continue;
+            if (!f || f->state != queue::State::Draft || !queue::canMarkReady(*f, hasChecks) ||
+                !queueSandboxAgentError(*f).isEmpty())
+                continue;
             queue::apply(*f, queue::Event::MarkReady);
             if (queue::saveItem(qdir, *f)) readied << fid;
         }
@@ -707,6 +702,27 @@ void DaemonServer::queueStopReview(const QString& root, queue::Item& item, const
     item.reviewStarted.clear();
     item.reviewer.clear();
     item.reviewModel.clear();
+}
+
+QString DaemonServer::queueSandboxAgentError(const queue::Item& item) const {
+    if (!m_config) return {};
+    QList<QStringList> commands{queue::workerArgv(item, m_config->queueWorker())};
+    // No reviewer runs with review off.
+    if (queue::reviewModeOf(item, m_config->queueReview()) != queue::ReviewMode::Off)
+        commands << queue::reviewerArgv(item, m_config->queueReviewer(), m_config->queueWorker());
+    return queue::sandboxAgentError(item.sandbox, commands);
+}
+
+void DaemonServer::queueReviewerCantStart(const QString& root, queue::Item& item, const QString& why) {
+    item.reviewPending.clear();
+    item.verdict = queue::verdictName(queue::Verdict::NeedsYou);
+    item.verdictText = QStringLiteral("The reviewer couldn't start: %1").arg(why);
+    item.verdictGiven = QStringLiteral("none");
+    item.reviewModel.clear();  // no agent reviewed it
+    queue::saveItem(queue::queueDir(root), item);
+    if (m_tasks.contains(item.task))
+        logToTask(m_tasks[item.task], QStringLiteral("Cortland"), QString(), QStringLiteral("review"), item.verdictText);
+    queueNeedsYou(root, item, QString(), QStringLiteral("review"), item.verdictText);
 }
 
 bool DaemonServer::queueCanReview(const queue::Item& item) const {
@@ -1882,6 +1898,8 @@ void DaemonServer::queueAskAgent(IpcConnection* conn, const QString& root, queue
     if (!m_config) return failed(QStringLiteral("No configuration"));
     QStringList argv = QProcess::splitCommand(m_config->queueWorker().trimmed());
     if (argv.isEmpty()) return failed(QStringLiteral("No worker command to ask ([queue] worker)"));
+    // It always runs sandboxed.
+    if (const QString why = queue::sandboxAgentError(true, {argv}, true); !why.isEmpty()) return failed(why);
     if (!item.stack.isEmpty())
         if (const auto st = queue::loadStack(qdir, item.stack)) {
             ctx.stackTitle = st->title;

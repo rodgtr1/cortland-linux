@@ -869,6 +869,24 @@ struct QueueTabRig {
 };
 
 
+// A fake `grok` first on the PATH of the window's panes, never the real
+// one: as the worker it runs the rig's worker.sh, as the reviewer its
+// reviewer.sh. This process's PATH has it too, until the test ends.
+struct GrokOnPath {
+    QByteArray old = qgetenv("PATH");
+    ~GrokOnPath() { qputenv("PATH", old); }
+    void install(QueueTabRig& q) {
+        q.rig.write(QStringLiteral("bin/grok"),
+                    "#!/bin/bash\nd=$(dirname \"$0\")/..\ncase \"${!#}\" in *'Review queue item'*) s=reviewer ;; *) s=worker ;; esac\n"
+                    "echo \"$s\" >>\"$d/grok-ran\"\nexec bash \"$(cd \"$d\" && pwd)/$s.sh\" \"$@\"\n");
+        const QString bin = q.rig.dir.filePath(QStringLiteral("bin"));
+        QFile::setPermissions(bin + QStringLiteral("/grok"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        qputenv("PATH", bin.toUtf8() + ":" + old);
+        q.window->env.removeIf([](const QString& e) { return e.startsWith(QLatin1String("PATH=")); });
+        q.window->env << QStringLiteral("PATH=") + bin + QStringLiteral(":/usr/bin:/bin");
+    }
+};
+
 // The queue/ branches in a QueueTabRig's repository.
 static QStringList queueBranches(QueueTabRig& q) {
     return QString::fromUtf8(q.rig.git({QStringLiteral("for-each-ref"), QStringLiteral("--format=%(refname:short)"),
@@ -23447,12 +23465,14 @@ private slots:
         return path;
     }
     // An item whose worker is `worker`, approved as your Mark ready does, started.
-    static bool startResumable(QueueTabRig& q, const QString& id, const QString& worker, const QString& timeout = {}) {
+    static bool startResumable(QueueTabRig& q, const QString& id, const QString& worker, const QString& timeout = {},
+                               bool sandbox = true) {
         q.add(id);
         auto it = queue::loadItem(q.qdir, id);
         if (!it) return false;
         it->worker = worker;
         it->timeout = timeout;
+        it->sandbox = sandbox;
         queue::saveItem(q.qdir, *it);
         if (!queue::TrustStore().trust(q.root, *it)) return false;
         const QJsonObject started = q.start();
@@ -23577,7 +23597,7 @@ private slots:
                                   q.rig.read(QStringLiteral("agy-got")).constData(), 10000);
     }
 
-    // A worker's conversation is recorded once known (claude's and codex's
+    // A worker's conversation is recorded once known (claude's, codex's and grok's
     // from the transcript its telemetry names, agy's from its launch argv),
     // and shown by queue show. Once its session is gone, Resume (refused from
     // an agent's pane) launches its agent's resume command in the same
@@ -23589,6 +23609,7 @@ private slots:
         QTest::newRow("claude") << QStringLiteral("claude");
         QTest::newRow("codex") << QStringLiteral("codex");
         QTest::newRow("agy") << QStringLiteral("agy");
+        QTest::newRow("grok") << QStringLiteral("grok");
     }
     void queueResumeRelaunchesInItsConversation() {
         QFETCH(QString, agent);
@@ -23600,13 +23621,16 @@ private slots:
         const QString id = QStringLiteral("qresa");
         const QString worker = agent == QLatin1String("agy") ? bin + QStringLiteral(" --conversation ") + conv
                                                              : bin + QStringLiteral(" --model m1");
-        QVERIFY(startResumable(q, id, worker));
+        const bool sandbox = agent != QLatin1String("grok");  // Grok needs it off
+        QVERIFY(startResumable(q, id, worker, {}, sandbox));
         const QString pane = q.window->byPane.keys().first();
         if (agent == QLatin1String("claude"))
             reportTranscript(q, pane, QStringLiteral("/home/me/.claude/projects/-r/") + conv + QStringLiteral(".jsonl"));
         else if (agent == QLatin1String("codex"))
             reportTranscript(q, pane, QStringLiteral("/home/me/.codex/sessions/2026/12/12/rollout-2026-12-12T10-00-00-") +
                                           conv + QStringLiteral(".jsonl"));
+        else if (agent == QLatin1String("grok"))
+            reportTranscript(q, pane, QStringLiteral("/home/me/.grok/sessions/%2Fr/") + conv + QStringLiteral("/updates.jsonl"));
         const QString want = agent + QLatin1Char(':') + conv;
         QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->workerConversation, want, 10000);
         QCOMPARE(shown(q, id).value(QStringLiteral("worker_conversation")).toString(), want);
@@ -23642,7 +23666,7 @@ private slots:
         const QString prompt = queue::resumePrompt(before);
         QVERIFY(prompt.contains(id) && prompt.contains(before.title));
         QStringList expected;
-        if (agent == QLatin1String("claude"))
+        if (agent == QLatin1String("claude") || agent == QLatin1String("grok"))
             expected = {bin, QStringLiteral("--model"), QStringLiteral("m1"), QStringLiteral("--resume"), conv, prompt};
         else if (agent == QLatin1String("codex"))
             expected = {bin, QStringLiteral("--model"), QStringLiteral("m1"), QStringLiteral("resume"), conv, prompt};
@@ -23652,7 +23676,7 @@ private slots:
         // In the item's worktree and branch, sandboxed as before, in the queue's tab.
         QCOMPARE(split.value(QStringLiteral("worktree")).toString(), before.branch);
         QCOMPARE(split.value(QStringLiteral("worktree_repo")).toString(), q.root);
-        QCOMPARE(split.value(QStringLiteral("sandbox")).toBool(), true);
+        QCOMPARE(split.value(QStringLiteral("sandbox")).toBool(true), sandbox);
         QCOMPARE(split.value(QStringLiteral("new_tab_title")).toString(), QueueTabRig::title(id));
         // Named for the item, taken over from its previous worker's pane
         // (still on screen in a window, its process ended).
@@ -23704,6 +23728,215 @@ private slots:
         QTRY_VERIFY2_WITH_TIMEOUT(q.rig.read(agent + QStringLiteral("-got")).contains("Add the empty case."),
                                   q.rig.read(agent + QStringLiteral("-got")).constData(), 10000);
         QVERIFY(q.rig.read(agent + QStringLiteral("-got")).contains("kind=\"feedback\""));
+    }
+
+    static QJsonObject grokAct(QueueTabRig& q, const char* action, const QString& id, QJsonObject more = {}) {
+        more[QStringLiteral("action")] = QLatin1String(action);
+        more[QStringLiteral("id")] = id;
+        more[QStringLiteral("cwd")] = q.root;
+        return q.rig.ipc(more);
+    }
+    static QString grokRefusal() { return queue::sandboxAgentError(true, {{QStringLiteral("grok")}}); }
+
+    // With its sandbox off, an item's Grok worker gets its brief and reports,
+    // and its Grok reviewer gives the verdict, named by its model.
+    void queueGrokWorksAndReviewsUnsandboxed() {
+        GrokOnPath path;  // outlives the rig
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        path.install(r.q);
+        r.verdict("accept", "It does what the spec asks.");
+        queue::Item it;
+        it.id = QStringLiteral("qgrok");
+        it.title = QStringLiteral("item qgrok");
+        it.doneWhen = QStringLiteral("It works.");
+        it.worker = QStringLiteral("grok --model grok-4.6");
+        it.reviewBy = QStringLiteral("grok --model grok-4.5");
+        it.sandbox = false;
+        queue::saveItem(r.q.qdir, it);
+        const QJsonObject ready = grokAct(r.q, "queue_ready", it.id);
+        QVERIFY2(ready.value(QStringLiteral("ok")).toBool(), qPrintable(ready.value(QStringLiteral("error")).toString()));
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(it.id)->verdict, QStringLiteral("accept"), 30000);
+        QCOMPARE(r.q.rig.read(QStringLiteral("grok-ran")), QByteArray("worker\nreviewer\n"));
+        QCOMPARE(r.item(it.id)->reviewModel, QStringLiteral("grok-4.5"));
+        QVERIFY(QJsonDocument(r.show(it.id)).toJson().contains("reviewed by Grok"));
+        const QList<QJsonObject> splits = r.q.splits();
+        QCOMPARE(splits.size(), 2);
+        for (int i = 0; i < 2; ++i) {
+            QVERIFY(!splits.at(i).value(QStringLiteral("sandbox")).toBool(true));
+            // Its brief last, after its own command.
+            const QJsonArray argv = splits.at(i).value(QStringLiteral("command")).toArray();
+            QCOMPARE(argv.size(), 4);
+            QCOMPARE(argv.at(0).toString(), QStringLiteral("grok"));
+            QVERIFY(argv.at(3).toString().contains(i ? QStringLiteral("Review queue item qgrok") : QStringLiteral("Do queue item qgrok")));
+        }
+    }
+
+    // Grok can't run in Cortland's sandbox yet: a sandboxed item whose worker or
+    // reviewer runs it isn't marked ready, added ready or retried, and one
+    // that is ready anyway goes back to a draft instead of starting. Its
+    // sandbox is never turned off for it.
+    void queueGrokRefusedInTheSandbox() {
+        GrokOnPath path;
+        QueueTabRig q;
+        wire(q.rig);
+        q.worker = "grok";  // [queue]'s own
+        QVERIFY(q.ready(""));
+        q.rig.write(QStringLiteral("worker.sh"), "sleep 60\n");
+        q.window->runCommands = true;
+        path.install(q);
+        const QString id = QStringLiteral("qgrok"), sh = QStringLiteral("sh"), grok = QStringLiteral("grok --model grok-4.6");
+        auto save = [&](const QString& worker, const QString& reviewBy, bool sandbox, queue::State state = queue::State::Draft) {
+            queue::Item it;
+            it.id = id;
+            it.title = QStringLiteral("item qgrok");
+            it.doneWhen = QStringLiteral("It works.");
+            it.worker = worker;
+            it.reviewBy = reviewBy;
+            it.sandbox = sandbox;
+            it.state = state;
+            return queue::saveItem(q.qdir, it);
+        };
+        auto item = [&] { return *queue::loadItem(q.qdir, id); };
+        const QString why = id + QStringLiteral(": ") + grokRefusal();
+        // Its worker, its reviewer, [queue]'s worker.
+        for (const auto& [worker, reviewer] : {std::pair{grok, sh}, {sh, grok}, {QString(), sh}}) {
+            QVERIFY(save(worker, reviewer, true));
+            const QJsonObject refused = grokAct(q, "queue_ready", id);
+            QVERIFY(!refused.value(QStringLiteral("ok")).toBool());
+            QCOMPARE(refused.value(QStringLiteral("error")).toString(), why);
+            QCOMPARE(item().state, queue::State::Draft);
+            QVERIFY(item().sandbox);
+            QVERIFY(save(worker, reviewer, false));
+            const QJsonObject ready = grokAct(q, "queue_ready", id);
+            QVERIFY2(ready.value(QStringLiteral("ok")).toBool(), qPrintable(ready.value(QStringLiteral("error")).toString()));
+        }
+        QVERIFY(save(sh, sh, true));
+        QVERIFY(grokAct(q, "queue_ready", id).value(QStringLiteral("ok")).toBool());
+
+        // Added ready, as queue add --ready does.
+        const int before = int(queue::loadItems(q.qdir).size());
+        const QJsonObject added = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")}, {QStringLiteral("cwd"), q.root},
+                                             {QStringLiteral("text"), QStringLiteral("Do it.")}, {QStringLiteral("title"), QStringLiteral("x")},
+                                             {QStringLiteral("done_when"), QStringLiteral("It works.")}, {QStringLiteral("ready"), true}});
+        QVERIFY(!added.value(QStringLiteral("ok")).toBool());
+        QVERIFY2(added.value(QStringLiteral("error")).toString().contains(grokRefusal()), qPrintable(added.value(QStringLiteral("error")).toString()));
+        QCOMPARE(int(queue::loadItems(q.qdir).size()), before);
+
+        // Retried: refused as it is, fine unsandboxed, as you chose.
+        QVERIFY(save(grok, sh, true, queue::State::Review));
+        QCOMPARE(grokAct(q, "queue_retry", id).value(QStringLiteral("error")).toString(), why);
+        QCOMPARE(item().state, queue::State::Review);
+        QVERIFY(grokAct(q, "queue_retry", id, {{QStringLiteral("unsandboxed"), true}}).value(QStringLiteral("ok")).toBool());
+        QVERIFY(!item().sandbox);
+
+        // Ready already, when [queue]'s worker became Grok.
+        QVERIFY(save({}, {}, true, queue::State::Ready));
+        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(item().state, queue::State::Draft, 10000);
+        QCOMPARE(item().reason, QStringLiteral("couldn't start: ") + grokRefusal());
+        QVERIFY(item().sandbox && item().task.isEmpty() && item().branch.isEmpty());
+        QVERIFY(q.splits().isEmpty());
+        QVERIFY(queueBranches(q).isEmpty());
+        QVERIFY(q.rig.read(QStringLiteral("grok-ran")).isEmpty());
+    }
+
+    // A Grok worker that ran unsandboxed isn't resumed once its item's sandbox
+    // is on: Resume and Send back say why, and the feedback is kept.
+    void queueGrokNotResumedIntoTheSandbox() {
+        GrokOnPath path;
+        QueueTabRig q;
+        wire(q.rig);
+        QVERIFY(q.ready("auto_resume = 0\n"));
+        const QString bin = fakeAgentCli(q, QStringLiteral("grok"));
+        const QString id = QStringLiteral("qgrok"), conv = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        QVERIFY(startResumable(q, id, bin + QStringLiteral(" --session-id ") + conv, {}, false));
+        const QString pane = q.window->byPane.keys().first();
+        QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->workerConversation, QStringLiteral("grok:") + conv, 10000);
+        makeWorktree(q, id);
+        QVERIFY(workerGone(q, id, pane));
+        queue::Item it = *queue::loadItem(q.qdir, id);
+        it.sandbox = true;
+        QVERIFY(queue::saveItem(q.qdir, it));
+        const int splits = int(q.splits().size());
+        for (const char* action : {"queue_resume", "queue_send_back"}) {
+            const QJsonObject refused = grokAct(q, action, id, {{QStringLiteral("text"), QStringLiteral("Add the empty case.")}});
+            QVERIFY(!refused.value(QStringLiteral("ok")).toBool());
+            QVERIFY2(refused.value(QStringLiteral("error")).toString().contains(grokRefusal()),
+                     qPrintable(refused.value(QStringLiteral("error")).toString()));
+        }
+        QCOMPARE(int(q.splits().size()), splits);
+        QCOMPARE(queue::loadItem(q.qdir, id)->state, queue::State::Review);
+        QCOMPARE(shown(q, id).value(QStringLiteral("unsent_feedback")).toString(), QStringLiteral("Add the empty case."));
+    }
+
+    // [queue]'s reviewer became Grok while a sandboxed item ran: no reviewer
+    // starts, and the item is yours, saying why.
+    void queueGrokReviewerRefusedOnceRunning() {
+        GrokOnPath path;
+        ReviewRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready("reviewer = \"sh\"\n"));
+        path.install(r.q);
+        r.q.rig.write(QStringLiteral("worker-gated.sh"),
+                      "d=$(dirname \"$0\")\nwhile [ ! -e \"$d/go\" ]; do sleep 0.1; done\n"
+                      "exec bash \"$d/worker.sh\" \"$@\"\n");
+        queue::Item it;
+        it.id = QStringLiteral("qgrok");
+        it.title = QStringLiteral("item qgrok");
+        it.state = queue::State::Ready;
+        it.worker = QStringLiteral("bash ") + r.q.rig.dir.filePath(QStringLiteral("worker-gated.sh"));
+        queue::saveItem(r.q.qdir, it);
+        r.approve(it);
+        QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(it.id)->state, queue::State::Running, 15000);
+        r.q.rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\nreviewer = \"grok\"\n");
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.status().value(QStringLiteral("reviewer")).toString(), QStringLiteral("grok"), 10000);
+        r.q.rig.write(QStringLiteral("go"), "");
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(it.id)->verdict, QStringLiteral("needs_you"), 30000);
+        const queue::Item after = *r.item(it.id);
+        QCOMPARE(after.state, queue::State::Review);
+        QCOMPARE(after.verdictText, QStringLiteral("The reviewer couldn't start: ") + grokRefusal());
+        QVERIFY(after.sandbox && after.reviewPending.isEmpty() && after.reviewModel.isEmpty());
+        QCOMPARE(r.q.splits().size(), 1);
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(it.id, QStringLiteral("review")), 5000);
+    }
+
+    // An agent asked to draft an answer always runs sandboxed, so never Grok,
+    // whatever the item's own sandbox.
+    void queueGrokDoesntDraft() {
+        GrokOnPath path;
+        LeadRig r;
+        if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        wire(r.q.rig);
+        QVERIFY(r.ready(""));
+        path.install(r.q);
+        const QJsonObject added = r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")},
+                                               {QStringLiteral("cwd"), r.q.root},
+                                               {QStringLiteral("text"), QString::fromUtf8(r.q.rig.read(QStringLiteral("plan.md")))}});
+        const QString id = added.value(QStringLiteral("result")).toObject().value(QStringLiteral("id")).toString();
+        QVERIFY2(!id.isEmpty(), QJsonDocument(added).toJson().constData());
+        queue::Item it = *r.item(id);
+        it.sandbox = false;
+        queue::saveItem(r.q.qdir, it);
+        QVERIFY(r.run(id));
+        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(id, QStringLiteral("question")), 20000);
+        r.q.rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"grok\"\nreview = \"off\"\n");
+        QTRY_COMPARE_WITH_TIMEOUT(r.q.status().value(QStringLiteral("default_worker")).toString(), QStringLiteral("grok"), 10000);
+        const int splits = int(r.q.splits().size());
+        const QJsonObject asked = grokAct(r.q, "queue_ask_agent", id);
+        QVERIFY(!asked.value(QStringLiteral("ok")).toBool());
+        QCOMPARE(asked.value(QStringLiteral("error")).toString(),
+                 QStringLiteral("Cortland can't run Grok in its sandbox yet, and an agent that drafts an answer always runs in one: "
+                                "choose another agent as [queue]'s worker"));
+        QCOMPARE(int(r.q.splits().size()), splits);
+        QVERIFY(r.show(id).value(QStringLiteral("draft")).isUndefined());
+        QCOMPARE(r.item(id)->state, queue::State::Blocked);
+        QVERIFY(r.q.rig.read(QStringLiteral("grok-ran")).isEmpty());
     }
 
     // A Send back that can't reach a worker (none running, and resuming it
