@@ -17,6 +17,8 @@
 #   drop-box      it empties its box by itself, with no key pressed
 #   menu          it shows a permission prompt over the box and reports ready:
 #                 keys go to the prompt until a digit or Enter answers it
+#   grok-prompt   the same with Grok's permission prompt, and
+#   grok-narrow   as Grok draws it in a narrow pane
 #
 # <out>/run is a command it runs once, as an agent's shell tool does: in a
 # session of its own (so with no terminal), its output in <out>/ran, there only
@@ -110,8 +112,30 @@ def draw(box):
 ESCAPE = re.compile(rb"\033(?:[\]P_^X].*?(?:\007|\033\\)|\[M...|\[[0-?]*[ -/]*[@-LN-~]|\[[0-?]+M|O.|[^\[\]OP_^X])", re.S)
 
 
-def menu():
-    sys.stdout.write("\r\n\033[2K Do you want to proceed?\r\n 1. Yes\r\n 2. No\r\n")
+MENUS = {
+    "menu": "\r\n\033[2K Do you want to proceed?\n 1. Yes\n 2. No\n",
+    "grok-prompt": """\033[2J\033[H  ┃  ›  Write random number to proof.txt and print it
+  ┃  │ echo $RANDOM > proof.txt; cat proof.txt
+  ┃
+  ┃  2 (●) Yes, proceed
+  ┃  3 (○) No, reject (type to add feedback)
+  ┃    (○) Yes, and don't ask again for anything (always-approve mode)
+  ┃
+  2/3:select  │  Tab:next option  │  Ctrl+c:cancel  │  Esc:scrollback""",
+    "grok-narrow": """\033[2J\033[H  ┃  2 (●) Yes,
+  ┃        procee
+  ┃        d
+  ┃  3 (○) No, re
+  ┃  4 (○) Never
+  ┃        allow:
+  ┃    (○) Yes,
+  ┃        and
+  2/4:select""",
+}
+
+
+def menu(name):
+    sys.stdout.write(re.sub("\r?\n", "\r\n", MENUS[name]))
     state("ready")
 
 
@@ -139,9 +163,9 @@ try:
             elif mode() == "drop-box" and box:
                 box = ""
                 draw(box)
-            elif mode() == "menu" and not asking:
+            elif not asking and mode() in MENUS:
                 asking = True
-                menu()
+                menu(mode())
             continue
         data = os.read(fd, 4096)
         if not data:
@@ -195,7 +219,7 @@ try:
         if mode().startswith("slow-echo"):
             if redraw_at is None:
                 redraw_at = time.time() + float(mode().split()[1])
-        else:
+        elif not asking:  # a prompt covers the box
             draw(box)
 finally:
     termios.tcsetattr(fd, termios.TCSADRAIN, old)

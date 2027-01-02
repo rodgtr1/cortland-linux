@@ -221,15 +221,32 @@ QJsonObject runRequest(const QStringList& args) {
     return r;
 }
 
-// Message text from the arguments, or from stdin when it's a single "-"
-// (for long or multi-line text that's awkward to quote).
+[[noreturn]] void usage(int code = 1);
+
+bool isHelp(const QString& arg) { return arg == "--help" || arg == "-h"; }
+
+// The text of a command that sends or saves it. Only --help or -h is someone
+// asking how the command works: prints the help and exits, sending nothing.
+QString messageText(const QStringList& words) {
+    if (words.size() == 1 && isHelp(words.first())) usage(0);
+    return words.join(' ');
+}
+
+// That text, or stdin's when it's a single "-" (for long or multi-line text
+// that's awkward to quote), which is taken as it is, whatever it says.
 QString textArg(const QStringList& words) {
     if (words.size() == 1 && words.first() == "-") {
         QFile in;
         if (!in.open(stdin, QIODevice::ReadOnly)) throw CliError{"Couldn't read stdin"};
         return QString::fromUtf8(in.readAll());
     }
-    return words.join(' ');
+    return messageText(words);
+}
+
+// For a command that refuses options it doesn't know: --help is its text when
+// it's all there is, and an unknown option among other words.
+void refuseHelpAmongWords(const QStringList& words, const QString& command) {
+    if (words.size() > 1 && words.contains("--help")) throw CliError{"Unknown " + command + " option: --help"};
 }
 
 // `--claims <file | ->` out of a report's or verdict's words, into the
@@ -262,6 +279,8 @@ void sayClaims(const QJsonObject& request, const QJsonObject& result) {
 
 QJsonObject taskRequest(const QStringList& args) {
     const QString sub = args.value(0);
+    // Asked before the id, too.
+    if ((sub == "note" || sub == "accept") && args.size() == 2 && isHelp(args[1])) usage(0);
     if (sub == "new") {
         QJsonObject r{{"action", "task_new"}};
         QStringList words;
@@ -322,7 +341,7 @@ QJsonObject taskRequest(const QStringList& args) {
     }
     if (sub == "accept") {
         if (args.size() < 2) throw CliError{"task accept requires a worker id"};
-        return {{"action", "task_accept"}, {"pane_id", args[1]}, {"text", args.mid(2).join(' ')}};
+        return {{"action", "task_accept"}, {"pane_id", args[1]}, {"text", messageText(args.mid(2))}};
     }
     if (sub == "close") {
         if (args.size() < 2) throw CliError{"task close requires a worker id"};
@@ -354,6 +373,9 @@ QJsonObject queueRequest(QStringList args) {
         break;
     }
     const QString sub = args.value(0);
+    // Asked before the id, too.
+    static const QStringList kTakesText{"send-back", "verdict", "answer", "escalate", "draft", "overrule"};
+    if (kTakesText.contains(sub) && args.size() == 2 && isHelp(args[1])) usage(0);
     auto needId = [&](const QString& what) {
         if (args.size() < 2 || args[1].startsWith("--")) throw CliError{"queue " + sub + " requires " + what};
         r["id"] = args[1];
@@ -404,12 +426,13 @@ QJsonObject queueRequest(QStringList args) {
                 r["check"] = true;
             } else if (a == "--ready") {
                 r["ready"] = true;
-            } else if (a.startsWith("--")) {
+            } else if (a.startsWith("--") && a != "--help") {
                 throw CliError{"Unknown queue add option: " + a};
             } else {
                 words << a;
             }
         }
+        refuseHelpAmongWords(words, "queue add");
         if (!after.isEmpty()) r["after"] = after;
         if (!words.isEmpty()) {
             if (r.contains("text")) throw CliError{"queue add takes a spec or --file, not both"};
@@ -434,12 +457,13 @@ QJsonObject queueRequest(QStringList args) {
                     throw CliError{"Couldn't read " + path};
                 }
                 r["text"] = QString::fromUtf8(f.readAll());
-            } else if (a.startsWith("--")) {
+            } else if (a.startsWith("--") && a != "--help") {
                 throw CliError{"Unknown queue propose option: " + a + " (the plan's fields go in its front matter)"};
             } else {
                 words << a;
             }
         }
+        refuseHelpAmongWords(words, "queue propose");
         if (!words.isEmpty()) {
             if (r.contains("text")) throw CliError{"queue propose takes a plan or --file, not both"};
             r["text"] = textArg(words);
@@ -452,6 +476,7 @@ QJsonObject queueRequest(QStringList args) {
         const QString verb = args.value(1);
         if (verb != "add" && verb != "change" && verb != "discard")
             throw CliError{"queue proposal requires add, change or discard and the proposal id (p…)"};
+        if (verb == "change" && args.size() == 3 && isHelp(args[2])) usage(0);
         if (args.size() < 3 || args[2].startsWith("--")) throw CliError{"queue proposal " + verb + " requires the proposal id (p…)"};
         r["action"] = "queue_proposal_" + verb;
         r["id"] = args[2];
@@ -667,6 +692,7 @@ QJsonObject queueRequest(QStringList args) {
         // The item's reviewer's, from its pane: accept | follow_ups | send_back | needs_you.
         r["action"] = "queue_verdict";
         needId("an item id, a verdict and its text");
+        if (args.size() == 3 && isHelp(args[2])) usage(0);
         if (args.size() < 4)
             throw CliError{"queue verdict requires the verdict (accept | follow_ups | send_back | needs_you) and its "
                            "text (or - to read it from stdin)"};
@@ -721,13 +747,15 @@ QJsonObject queueRequest(QStringList args) {
             if ((args[i] == "--why" || args[i] == "--yours") && i + 1 < args.size()) {
                 const QString key = args[i].mid(2);
                 r[key] = args[++i];
-            } else if (args[i].startsWith("--")) {
+            } else if (args[i].startsWith("--") && args[i] != "--help") {
                 throw CliError{"queue draft supports only --why <text> and --yours <text>"};
             } else {
                 answer << args[i];
             }
         }
+        refuseHelpAmongWords(answer, "queue draft");
         if (!answer.isEmpty()) r["text"] = textArg(answer);
+        else if (isHelp(r.value("yours").toString())) usage(0);
         if (!r.contains("text") && !r.contains("yours"))
             throw CliError{"queue draft requires the answer with --why \"<what settles it>\", or --yours \"<why it's the "
                            "person's, and the trade-off>\""};
@@ -949,8 +977,9 @@ QJsonObject makeRequest(const QStringList& args) {
         return {{"action", "task_proof"}, {"proof", body}, {"sent", sent}};
     }
     if (cmd == "send") {
+        if (args.size() == 2 && isHelp(args[1])) usage(0);
         if (args.size() < 3) throw CliError{"send requires a pane and a message"};
-        return {{"action", "pane_message"}, {"pane_id", args[1]}, {"text", args.mid(2).join(' ')}};
+        return {{"action", "pane_message"}, {"pane_id", args[1]}, {"text", messageText(args.mid(2))}};
     }
     if (cmd == "verify") {
         QJsonObject r{{"action", "verify_run"}, {"wait", false}};
@@ -977,7 +1006,7 @@ QJsonObject makeRequest(const QStringList& args) {
     throw CliError{"Unknown command: " + cmd};
 }
 
-[[noreturn]] void usage() {
+[[noreturn]] void usage(int code) {
     puts(R"(Usage: cortland-ctl <command>
   ping | new-tab [cwd] | open-diff <file>
   open-url <url>                                   open an http or https link in your browser
@@ -1169,8 +1198,10 @@ QJsonObject makeRequest(const QStringList& args) {
   approval accept <id> [--remember file|folder|session]
   approval reject <id>                             accept or reject a pending edit approval
   events [--follow] [--pane pane] [--type agent_state|command|diff]
-                      stream events as JSONL; replays current pane state on connect)");
-    exit(1);
+                      stream events as JSONL; replays current pane state on connect
+  --help or -h as all the text of a command that sends or saves it prints this, and sends nothing;
+  where the text can be -, that sends what's on stdin, whatever it says)");
+    exit(code);
 }
 
 // `events` answers {"ok":false,"error":…} in place of the stream when it

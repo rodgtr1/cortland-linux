@@ -11684,6 +11684,69 @@ private slots:
         QVERIFY(AgentStateDetector::isTrustPrompt("do you trust the contents of this project?"));
     }
 
+    // Grok's permission prompt as 1.0.116 draws it, wide and narrow, whichever
+    // row is selected. It's known to be open and changes no state: hooks do.
+    void agentGrokPermissionPrompt_data() {
+        QTest::addColumn<QString>("prompt");
+        const QString wide = QString::fromUtf8(
+            "  ┃  ›  Write random number to proof.txt and print it\n  ┃  │ echo $RANDOM > proof.txt; cat proof.txt\n  ┃\n"
+            "  ┃  2 (●) Yes, proceed\n  ┃  3 (○) No, reject (type to add feedback)\n"
+            "  ┃    (○) Yes, and don't ask again for anything (always-approve mode)\n  ┃\n"
+            "  2/3:select  │  Tab:next option  │  Ctrl+c:cancel  │  Esc:scrollback");
+        const QString narrow = QString::fromUtf8(
+            "  ┃  2 (●) Yes,\n  ┃        procee\n  ┃        d\n  ┃  3 (○) No, re\n  ┃  4 (○) Never\n"
+            "  ┃        allow:\n  ┃    (○) Yes,\n  ┃        and\n  2/4:select");
+        const auto select = [](QString s, const char* row) {
+            s.replace(QString::fromUtf8("(●)"), QString::fromUtf8("(○)"));
+            const QString to = QString::fromUtf8(row);
+            return s.replace(to, QString(to).replace(QString::fromUtf8("○"), QString::fromUtf8("●")));
+        };
+        QTest::newRow("wide") << wide;
+        QTest::newRow("wide, second row") << select(wide, "3 (○)");
+        QTest::newRow("wide, last row") << select(wide, "  (○) Yes, and");
+        QTest::newRow("never allow") << QString(wide).replace("2/3:", "2/4:").replace(
+            QString::fromUtf8("  ┃    (○)"), QString::fromUtf8("  ┃  4 (○) Never allow: git config\n  ┃    (○)"));
+        QTest::newRow("narrow") << narrow;
+        QTest::newRow("narrow, second row") << select(narrow, "3 (○)");
+        QTest::newRow("narrow, last row") << select(narrow, "  (○) Yes,");
+        QTest::newRow("blank lines below") << narrow + "\n\n";
+        // Only the last 12 lines are read: here, all one choice's.
+        QTest::newRow("one choice fills it") << QString::fromUtf8("  ┃        word\n").repeated(11) + "  2/4:select";
+    }
+    void agentGrokPermissionPrompt() {
+        QFETCH(QString, prompt);
+        QVERIFY(AgentStateDetector::promptMarkers(prompt.toLower(), true).contains("grok prompt"));
+        AgentStateDetector d;
+        QString screen = prompt;
+        d.setScreenReader([&] { return screen; });
+        for (const char* token : {"busy", "ready", "busy", "done"}) {
+            AgentStateDetector::State want;
+            QVERIFY(AgentStateDetector::stateForToken(token, want));
+            d.handleToken(token);
+            QCOMPARE(d.state(), want);
+        }
+        // Nor does the gated watch, which Grok's hooks never start.
+        screen.clear();
+        d.handleToken("gated");
+        screen = prompt;
+        QTest::qWait(1800);
+        QCOMPARE(d.state(), AgentStateDetector::Working);
+    }
+
+    // Grok's own screen, and text that quotes its prompt, hold no mail.
+    void agentGrokIdleIsNoPrompt() {
+        const QString prompt = QString::fromUtf8("  ┃  2 (●) Yes, proceed\n  ┃  3 (○) No, reject\n  ┃\n  2/3:select  │  Tab:next option");
+        const QString idle = QString::fromUtf8("  ╭──────────╮\n  │ ❯        │\n  ╰──────────╯\n  Shift+Tab:mode  │  Ctrl+x:shortcuts");
+        const QString barred = QString::fromUtf8("  ┃  ❯\n  ┃\n  Shift+Tab:mode  │  Ctrl+x:shortcuts");
+        const QStringList screens{idle, barred, prompt + "\n\n" + idle, prompt + "\n" + barred,
+                                  prompt + "\n\n> \n  ? for shortcuts",
+                                  QString::fromUtf8("  It said 2 (●) Yes, proceed\n  2/3:select"),
+                                  QString::fromUtf8("  ┃  2 (●) Yes, proceed\n  then text\n  2/3:select"),
+                                  QString::fromUtf8("  ┃  2 (●) Yes, proceed\n  the 2/3:select footer"), "  2/3:select"};
+        for (const QString& s : screens)
+            QVERIFY2(AgentStateDetector::promptMarkers(s.toLower(), true).isEmpty(), qPrintable(s));
+    }
+
     // Ctrl+C with a card waiting: the end of the turn can be reported before
     // the card is withdrawn, which mustn't leave the pane busy.
     void agentTurnOverBeforeItsCardIsGone() {

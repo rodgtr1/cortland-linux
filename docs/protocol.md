@@ -1209,7 +1209,9 @@ events, `pane_list`, and waits.
   answers a prompt the watch found, it goes on. agy's menus (§7.5) are known
   by their layout (a `1.` choice, `↑/↓ Navigate`, `esc to cancel`), and while
   one is on screen a `busy` or `gated` report from another tool leaves the
-  state `ready`.
+  state `ready`. Grok's permission prompt (§7.6) is known by its layout too,
+  but only holds mail (docs/cortlandd.md, "Outbox delivery"): it never changes
+  the state.
 - **Folder-trust questions. [linux]** Claude's, agy's and Grok's (`Do you trust
   the contents of this directory?`) come before any hook runs, so they are
   known by their text. Answered (Enter, a digit, or `y` for Grok's), the pane is

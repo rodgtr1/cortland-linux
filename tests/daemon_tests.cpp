@@ -5427,6 +5427,98 @@ private slots:
         QCOMPARE(r.out, event);
     }
 
+    // --help or -h as all the text of a command that sends it prints the help
+    // and sends nothing, with or without Cortland. Among other words, from
+    // stdin, or typed into a pane it's text like any other.
+    void helpIsNotSentAsText() {
+        const QString ctlBin =
+            QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl not built in build/tools");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-help-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortland.sock"));
+        QLocalServer fake;
+        QVERIFY(fake.listen(sock));
+        QList<QJsonObject> sent;
+        QObject::connect(&fake, &QLocalServer::newConnection, &fake, [&] {
+            while (QLocalSocket* c = fake.nextPendingConnection()) {
+                const auto answer = [&sent, c] {
+                    if (!c->canReadLine()) return;
+                    sent << QJsonDocument::fromJson(c->readLine()).object();
+                    c->write("{\"ok\":true,\"result\":{\"delivered\":true}}\n");
+                    c->disconnectFromServer();
+                };
+                QObject::connect(c, &QLocalSocket::readyRead, c, answer);
+                QObject::connect(c, &QLocalSocket::disconnected, c, &QObject::deleteLater);
+                answer();
+            }
+        });
+        struct Ran { int code = -1; QByteArray out, err; };
+        const auto run = [&](const QString& socket, const QStringList& args, const QByteArray& input = QByteArray()) {
+            QProcess ctl;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert(QStringLiteral("CORTLAND_SOCKET_PATH"), socket);
+            ctl.setProcessEnvironment(env);
+            ctl.start(ctlBin, args);
+            ctl.write(input);
+            ctl.closeWriteChannel();
+            Ran r;
+            if (QTest::qWaitFor([&] { return ctl.state() == QProcess::NotRunning; }, 10000)) r.code = ctl.exitCode();
+            else ctl.kill(), ctl.waitForFinished(2000);
+            r.out = ctl.readAllStandardOutput();
+            r.err = ctl.readAllStandardError();
+            return r;
+        };
+
+        const QList<QStringList> commands{{"ask"}, {"report"}, {"report", "--claims", "-"}, {"send"}, {"send", "worker"},
+                                          {"task", "new"}, {"task", "note"}, {"task", "note", "t1"},
+                                          {"task", "accept", "t1.1"},
+                                          {"queue", "add"}, {"queue", "add", "--title", "T"}, {"queue", "propose"},
+                                          {"queue", "proposal", "change", "p1"},
+                                          {"queue", "accept", "q1", "--for", "k"},
+                                          {"queue", "send-back"}, {"queue", "send-back", "q1"},
+                                          {"queue", "verdict", "q1"}, {"queue", "verdict", "q1", "accept"},
+                                          {"queue", "answer", "q1"}, {"queue", "answer", "q1", "--for", "k"},
+                                          {"queue", "escalate", "q1"}, {"queue", "overrule", "q1"},
+                                          {"queue", "draft", "q1"}, {"queue", "draft", "q1", "--why", "w"},
+                                          {"queue", "draft", "q1", "--yours"}};
+        for (const QString& socket : {sock, sock + QStringLiteral("-none")})
+            for (const QStringList& command : commands)
+                for (const char* help : {"--help", "-h"}) {
+                    const QStringList args = command + QStringList{help};
+                    const Ran r = run(socket, args, "{}");
+                    const QByteArray what = args.join(' ').toUtf8() + ": " + r.err;
+                    QVERIFY2(r.code == 0, what.constData());
+                    QVERIFY2(r.out.startsWith("Usage: cortland-ctl"), what.constData());
+                    QVERIFY2(sent.isEmpty(), what.constData());
+                }
+
+        // Words around it in a command that refuses unknown options: still refused.
+        QCOMPARE(run(sock, {"queue", "add", "a spec", "--help"}).code, 1);
+        QVERIFY(sent.isEmpty());
+
+        struct Sends { QStringList args; QByteArray input; QString action, text; };
+        const QList<Sends> sends{
+            {{"report", "the --help flag works"}, "", "task_report", "the --help flag works"},
+            {{"report", "the", "--help", "flag", "works"}, "", "task_report", "the --help flag works"},
+            {{"ask", "what", "does", "-h", "do?"}, "", "task_ask", "what does -h do?"},
+            {{"send", "worker", "try", "--help"}, "", "pane_message", "try --help"},
+            {{"report", "-"}, "--help", "task_report", "--help"},
+            {{"queue", "answer", "q1", "-"}, "-h", "queue_answer", "-h"},
+            {{"pane", "send-text", "worker", "--help"}, "", "pane_send_text", "--help"},
+            {{"pane", "run", "worker", "--help"}, "", "pane_run", "--help"},
+        };
+        for (const Sends& s : sends) {
+            sent.clear();
+            const Ran r = run(sock, s.args, s.input);
+            const QByteArray what = s.args.join(' ').toUtf8() + ": " + r.err;
+            QVERIFY2(r.code == 0, what.constData());
+            QVERIFY2(sent.size() == 1, what.constData());
+            QCOMPARE(sent[0].value("action").toString(), s.action);
+            QCOMPARE(sent[0].value("text").toString(), s.text);
+        }
+    }
+
     // When the event stream refuses it (too many subscribers), `status
     // --follow` waits before trying again instead of spinning on the socket.
     void statusFollowWaitsAfterARefusal() {
@@ -19723,6 +19815,47 @@ private slots:
         QVERIFY(m.send(pane, QStringLiteral("held?")));
         QTRY_COMPARE_WITH_TIMEOUT(m.submitted(QStringLiteral("a")).size(), 1, 6000);
         QVERIFY(m.submitted(QStringLiteral("a"))[0].endsWith(QStringLiteral("held?</cortland>")));
+    }
+
+    // Mail sent while Grok asks for permission isn't typed there. It goes once,
+    // after the prompt is answered and the turn is over: the answer, however
+    // it's given, is no draft.
+    void agentMailWaitsOutGroksPrompt_data() {
+        QTest::addColumn<QByteArray>("prompt");
+        QTest::addColumn<QByteArrayList>("answer");
+        QTest::newRow("digit") << QByteArray("grok-prompt") << QByteArrayList{"2"};
+        QTest::newRow("next option, Enter") << QByteArray("grok-prompt") << QByteArrayList{"\t", "\r"};
+        QTest::newRow("narrow pane") << QByteArray("grok-narrow") << QByteArrayList{"2"};
+    }
+    void agentMailWaitsOutGroksPrompt() {
+        QFETCH(QByteArray, prompt);
+        QFETCH(QByteArrayList, answer);
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a");
+        const QString pane = m.agent(a);
+        QVERIFY(!pane.isEmpty());
+        m.mode(a, prompt);
+        QTRY_COMPARE_WITH_TIMEOUT(m.state(pane), QStringLiteral("ready"), 5000);
+        QCOMPARE(m.waits(pane, QStringLiteral("after it")), QStringLiteral("it waits at a prompt only you can answer"));
+        QTest::qWait(2000);
+        QCOMPARE(m.raw(a), QByteArray());
+        for (const QByteArray& key : answer) {
+            m.type(pane, key);
+            QTRY_VERIFY_WITH_TIMEOUT(m.raw(a).endsWith(key), 5000);
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(m.r.q.rig.read(QStringLiteral("a/mode")), QByteArray("busy"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(m.state(pane), QStringLiteral("working"), 5000);
+        QTest::qWait(2000);  // past the typing: only the turn holds it now
+        QVERIFY(!m.raw(a).contains("after it"));
+        m.mode(a, "");
+        QVERIFY(m.status(pane, QStringLiteral("done")));
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 1, 6000);
+        QVERIFY(m.submitted(a)[0].endsWith(QStringLiteral("after it</cortland>")));
+        QTest::qWait(1500);
+        QCOMPARE(m.raw(a).count("after it"), 1);
+        QCOMPARE(m.submitted(a).size(), 1);
     }
 
     // Keys at an agent's prompt don't draw its whole replay again, and its
