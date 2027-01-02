@@ -256,7 +256,7 @@ QString brief(const Task& t, const Worker& w) {
                proof::inputNote() + QLatin1Char('\n') + proof::rulesText() + QLatin1Char('\n');
     out += QStringLiteral(
                "Messages in <cortland from=\"…\"> come from the lead, other workers, or Cortland, not from the "
-               "person.\n");
+               "person, except one from=\"the person\", which is their own correction.\n");
     return out;
 }
 

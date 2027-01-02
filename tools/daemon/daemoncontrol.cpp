@@ -1715,7 +1715,7 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     if (action == QLatin1String("pane_send_text") || action == QLatin1String("pane_run")) {
         if (!isUuid(paneId) || !r.value(QStringLiteral("text")).isString()) return invalid();
-        const QString text = r.value(QStringLiteral("text")).toString();
+        QString text = r.value(QStringLiteral("text")).toString();
         if (text.size() > 1000000) return invalid();
         DaemonSession* s = findSessionByPaneId(paneId);
         if (!s || s->exited || !s->pty) {
@@ -1724,6 +1724,9 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         }
         if (restricted && !mayDrive(conn, s, callerSession)) return refuse();
         if (agentDrivesQueueReviewer(callerSession, s)) return refuseReviewer();
+        // An agent can't be sent an envelope of the sender's own making; any
+        // other program gets the text as it is.
+        if (s->holdsAgent()) text = agentmail::defuseTags(text);
         // pane_run types the text as a paste, as the window's does: Codex
         // takes fast unbracketed keystrokes for a paste and turns the Enter
         // after them into a newline instead of sending.

@@ -7,6 +7,7 @@
 #include "approvals.h"
 #include "config.h"
 #include "gitguard.h"
+#include "keptproof.h"
 #include "panelaunch.h"
 #include "panenames.h"
 #include "proofdir.h"
@@ -391,7 +392,10 @@ QString DaemonSession::tabTitle() const {
     return meta.value(QStringLiteral("title")).toString();
 }
 
-QString DaemonSession::name() const { return meta.value(QStringLiteral("name")).toString(); }
+QString DaemonSession::name() const {
+    // One named before some names were reserved, or by an older window.
+    return panenames::unlessReserved(meta.value(QStringLiteral("name")).toString());
+}
 
 QString DaemonSession::currentCwd() const {
     QString cwd;
@@ -428,6 +432,13 @@ bool DaemonSession::runsAgent() const {
     // Ready from the text alone may be a prompt (the folder-trust one, whose
     // default answer exits): mail waits for a hook rather than answer it.
     return agent && agent->state() != AgentStateDetector::Idle && !agent->heuristicReady() && acceptsMessages();
+}
+
+bool DaemonSession::holdsAgent() const {
+    if (!acceptsMessages()) return false;
+    return (agent && agent->state() != AgentStateDetector::Idle) ||
+           !keptproof::agentName(logPath, pty->foregroundProcessName(), launchArgv()).isEmpty() ||
+           !keptproof::agentName({}, ptyutil::scriptNameForPgrp(pty->foregroundPgrp()), {}).isEmpty();
 }
 
 bool DaemonSession::isSandboxed() const { return meta.value(QStringLiteral("sandbox")).toBool(false); }

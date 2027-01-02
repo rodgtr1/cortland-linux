@@ -28,9 +28,18 @@ QString shortId(const QString& id, const QStringList& allIds);
 QString newPaneId(const QStringList& taken);
 
 // A name as it will be stored: trimmed, at most 64 characters, no control
-// characters, not shaped like a pane id or a short id ("#482", "482"). Empty clears a name. Sets `error`
-// and returns a null string when `raw` can't be a name.
+// characters, not shaped like a pane id or a short id ("#482", "482"), not
+// reserved (below). Empty clears a name. Sets `error` and returns a null
+// string when `raw` can't be a name.
 QString normalized(const QString& raw, QString* error);
+
+// A label Cortland itself puts in a message's `from`: "the person", "Cortland"
+// or "outside Cortland", in any case and with any run of spaces between words.
+bool isReserved(const QString& name);
+
+// `name`, or empty when it's reserved: a pane given the name before it was
+// reserved goes by its short id instead.
+QString unlessReserved(const QString& name);
 
 // The pane `target` refers to, in this order:
 //   1. a pane id (any case);

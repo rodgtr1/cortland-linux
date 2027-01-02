@@ -595,6 +595,18 @@ QString processNameForPgrp(pid_t pgid, pid_t fallbackPid) {
     return QString::fromUtf8(comm.readAll()).trimmed();
 }
 
+QString scriptNameForPgrp(pid_t pgid) {
+    if (pgid <= 0) return {};
+    QFile cmdline(QStringLiteral("/proc/%1/cmdline").arg(pgid));
+    if (!cmdline.open(QIODevice::ReadOnly)) return {};
+    const QList<QByteArray> argv = cmdline.readAll().split('\0');
+    const QByteArray program = argv.first().mid(argv.first().lastIndexOf('/') + 1);
+    if (program != "node" && program != "bun" && program != "deno" && !program.startsWith("python")) return {};
+    for (const QByteArray& arg : argv.mid(1))
+        if (!arg.isEmpty() && !arg.startsWith('-')) return QString::fromUtf8(arg.mid(arg.lastIndexOf('/') + 1));
+    return {};
+}
+
 bool isSandboxParent(pid_t pid) {
     if (pid <= 0) return false;
     QFile cmdline(QStringLiteral("/proc/%1/cmdline").arg(pid));

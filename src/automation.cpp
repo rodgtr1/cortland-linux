@@ -1396,7 +1396,7 @@ QVariantList Automation::agentInbox() const {
         f.sessionId = h.sessionId;
         f.headless = true;
         f.state = h.state;
-        f.name = h.meta.value("name").toString();
+        f.name = panenames::unlessReserved(h.meta.value("name").toString());
         f.cwd = h.meta.value("cwd").toString();
         f.repoRoot = h.meta.value("repoRoot").toString();
         f.branch = h.meta.value("worktreeBranch").toString();
@@ -1608,6 +1608,11 @@ bool Automation::acceptsMessages(TerminalView* v) const {
 // default exits): mail waits rather than answer it.
 bool Automation::runsAgent(TerminalView* v) const {
     return acceptsMessages(v) && v->agentState() != "idle" && !v->agent()->heuristicReady();
+}
+
+bool Automation::holdsAgent(TerminalView* v) const {
+    return acceptsMessages(v) && (v->agentState() != "idle" || !agentIn(v->paneId()).isEmpty() ||
+                                  !keptproof::agentName({}, v->foregroundScript(), {}).isEmpty());
 }
 
 void Automation::deliver(const QString& paneId, const QString& envelope, const QJsonObject& event) {
@@ -3274,8 +3279,12 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             return invalid();
         TerminalView* v = terminal();
         if (!v) return c->reply(fail("Terminal pane not found"));
+        // An agent can't be sent an envelope of the sender's own making; any
+        // other program gets the text as it is.
+        QString text = r.value("text").toString();
+        if (holdsAgent(v)) text = agentmail::defuseTags(text);
         if (action == "pane_send_text") {
-            v->sendText(r.value("text").toString());
+            v->sendText(text);
             return c->reply(ok());
         }
         // Typed as a paste (bracketed when the program asked for it), as
@@ -3283,7 +3292,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         // paste it can't see the end of, and the Enter after them becomes a
         // newline in its composer instead of sending. Enter goes separately
         // after a pause, outside the paste.
-        v->paste(r.value("text").toString());
+        v->paste(text);
         QPointer<IpcConnection> conn(c);
         QPointer<TerminalView> view(v);
         QTimer::singleShot(150, this, [conn, view] {

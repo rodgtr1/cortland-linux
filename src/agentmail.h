@@ -9,7 +9,9 @@
 
 // Messages between panes: one agent reporting to another, and Cortland
 // reporting a worker's exit to the pane that started it. Cortland, not the
-// sender, writes the envelope, so a message's `from` can be trusted:
+// sender, writes the envelope, so its `from` is reliable against mistakes and
+// simple injection. It isn't a security boundary: an unsandboxed agent can
+// still type plain words into another.
 //
 //   <cortland from="reviewer">One leftover: plugins.astro:6 …</cortland>
 //
@@ -20,6 +22,11 @@ namespace agentmail {
 // How a pane is named in an envelope: its name, else "#" and its short id
 // ("#482").
 QString label(const QString& name, const QString& shortId);
+
+// Text typed into an agent by pane_run or pane_send_text: what would open or
+// close an envelope ("<cortland", "</cortland") has its "<" changed to "‹",
+// and nothing else is touched. A tag split over two calls isn't caught.
+QString defuseTags(QString text);
 
 // The text as it goes inside an envelope: control characters other than
 // newline and tab removed, anything that would open or close an envelope

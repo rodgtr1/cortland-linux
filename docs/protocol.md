@@ -690,13 +690,22 @@ waiting on that pane fails (§3.19). Reply `{"ok":true}`.
 
 The UTF-8 bytes of `text` are written to the pane's pty **as-is**: no newline
 is added and no bracketed-paste wrapper is applied. Reply `{"ok":true}`.
+
+**Linux:** when an agent is running in the pane, `<cortland` and `</cortland`
+(any case) in `text` have their `<` changed to `‹`, so that the text doesn't
+read as a message from Cortland (§13.2). Nothing else in it changes, and any
+other program gets it untouched. This guards against mistakes and simple
+injection; it isn't a security boundary: a tag split over two requests isn't
+caught, nor is plain text.
+
 Error: `"Terminal pane not found"`.
 
 The CLI sends everything after the pane id joined with single spaces.
 
 ### 3.16 `pane_run`
 
-The fields are the same as `pane_send_text`. Behavior:
+The fields are the same as `pane_send_text`, and so is the change to `text`
+when an agent is running in the pane. Behavior:
 
 1. Write `text` to the pty as a paste: wrapped in `ESC[200~` … `ESC[201~`
    when the program has turned on bracketed paste (DECSET 2004), as a
@@ -2211,9 +2220,9 @@ against the Linux app; nothing a Mac client sends changes meaning.
 ### 13.1 Pane names and short ids, in place of a pane's id
 
 A terminal pane can have a **name**: at most 64 Characters, trimmed, with no
-control or format characters, not shaped like a UUID, and **unique across the
-window** (compared ignoring case). Names are kept in the saved session, so
-they survive a restart.
+control or format characters, not shaped like a UUID, not one Cortland uses
+itself (below), and **unique across the window** (compared ignoring case).
+Names are kept in the saved session, so they survive a restart.
 
 Wherever these actions take `pane_id`, the value may be a **pane id, a pane
 name, or a tab title**: `pane_current`, `pane_split`, `pane_focus`,
@@ -2262,10 +2271,17 @@ Reply `{"ok":true,"result":{"pane":PaneInfo}}`. Errors: `"Pane not found"`,
 `"Pane names can't contain control characters"`,
 `"A pane name can't look like a pane id"`,
 `"A pane name can't look like a short pane id (\"#482\")"` for 3 to 12
-digits or a `#` and 3 to 12 hex digits), and
+digits or a `#` and 3 to 12 hex digits,
+`"\"x\" is a name Cortland uses itself; pick another"` for a reserved name), and
 `"\"x\" is pane #x's short id; pick another name"` when the name is another
 open pane's short id. A refused rename changes nothing. A pane whose process
 has exited holds no name: giving its name to another pane clears it there.
+
+**Reserved names.** `the person`, `Cortland` and `outside Cortland` are labels
+Cortland puts in a message's `from` itself (§13.2), so no pane can have one, in
+any case and with any run of spaces between the words. A `task_spawn` `role`
+that is one leaves the worker's pane unnamed. A pane that was given one by an
+older version goes by its short id instead.
 
 **`pane_split`** takes an optional `name` (string) for the new pane, checked
 by the same rules before anything is split.
