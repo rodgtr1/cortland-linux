@@ -9,7 +9,8 @@ import QtQuick.Controls.Material
 // you, blue when done), ✗ a failed last command, ● unsaved edits, and a branch
 // glyph a linked worktree. The tooltip says what the active pane's agent is
 // doing and for what, and how the pane's last command went. Drag to reorder;
-// right-click for Rename, Continue in Fresh Session, and Close.
+// right-click for Rename, Continue in Fresh Session, and Close. Tabs that
+// don't fit scroll, by wheel or trackpad, with a fade where there are more.
 Rectangle {
     id: strip
 
@@ -18,6 +19,9 @@ Rectangle {
     // and for what (Automation::agentLines).
     property var tabsInfo: []
     property int currentIndex: 0
+    // Which tab is active, whatever its place: tabsInfo is a new list on every
+    // update, and closing a tab can change the index or the tab, not both.
+    property string currentTabId: ""
 
     signal activated(int index)
     signal closeRequested(int index)
@@ -29,10 +33,96 @@ Rectangle {
     // keeps its own index while the tab moves away from it, so the drag
     // tracks the slot here instead.
     property int dragSlot: -1
-    readonly property real tabWidth: Math.max(120, Math.min(200, (width - (tabsInfo.length - 1)) / Math.max(1, tabsInfo.length)))
+    readonly property int minTabWidth: 120
+    readonly property real tabWidth: Math.max(minTabWidth, Math.min(200, (width - (tabsInfo.length - 1)) / Math.max(1, tabsInfo.length)))
 
     implicitHeight: 36
     color: appTheme.mantle
+    // The part of a tab past either end is neither drawn nor clicked.
+    clip: true
+
+    // How far the tabs are scrolled, 0 when they all fit.
+    property real offset: 0
+    // Only tabs at their narrowest can overflow. Wider ones share the width, and
+    // adding them up again could come to a hair more than it.
+    readonly property real maxOffset: Math.max(0, tabsInfo.length * (minTabWidth + 1) - 1 - width)
+    readonly property int fadeWidth: 24
+    // The active tab was in view when last scrolled to: it's kept in view when
+    // the strip or the tabs before it change. Not once scrolled away from.
+    property bool following: true
+    property string revealedTabId: ""
+
+    // The offset nearest this one that shows all of the active tab, clear of
+    // the fades.
+    function offsetShowingCurrent() {
+        const x = currentIndex * (tabWidth + 1)
+        const nearest = Math.min(Math.max(offset, x + tabWidth + fadeWidth - width), x - fadeWidth)
+        return Math.max(0, Math.min(nearest, maxOffset))
+    }
+    function scrollBy(by) {
+        offset = Math.max(0, Math.min(offset + by, maxOffset))
+        following = offset === offsetShowingCurrent()
+    }
+    // Run once the tabs, the active one and the width have all settled. Not
+    // during a drag, whose end shows the tab.
+    function settle() {
+        if (dragSlot >= 0) return
+        if (currentTabId !== revealedTabId) {
+            revealedTabId = currentTabId
+            following = true
+        }
+        if (following) offset = offsetShowingCurrent()
+    }
+    onCurrentTabIdChanged: Qt.callLater(settle)
+    onCurrentIndexChanged: Qt.callLater(settle)
+    onWidthChanged: Qt.callLater(settle)
+    onMaxOffsetChanged: {
+        if (offset > maxOffset) offset = maxOffset
+        Qt.callLater(settle)
+    }
+
+    // Where the pointer dragging a tab is along the strip.
+    property real dragX: 0
+    readonly property int dragScroll: dragSlot < 0 ? 0
+                                    : dragX < fadeWidth && offset > 0 ? -1
+                                    : dragX > width - fadeWidth && offset < maxOffset ? 1 : 0
+    // Moves the dragged tab to the slot under the pointer.
+    function placeDragged() {
+        if (dragSlot < 0) return
+        const x = mapToItem(row, Math.max(0, Math.min(dragX, width)), 0).x
+        const slot = Math.max(0, Math.min(tabsInfo.length - 1, Math.round((x - tabWidth / 2) / (tabWidth + 1))))
+        if (slot !== dragSlot) {
+            const from = dragSlot
+            dragSlot = slot
+            moveRequested(from, slot)
+        }
+    }
+    function endDrag() {
+        if (dragSlot < 0) return
+        dragSlot = -1
+        following = true
+        Qt.callLater(settle)
+    }
+    Timer {
+        interval: 16
+        repeat: true
+        running: strip.dragScroll !== 0
+        onTriggered: {
+            strip.scrollBy(strip.dragScroll * 8)
+            strip.placeDragged()
+        }
+    }
+
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.NoButton
+        // A trackpad says how many pixels; a wheel's notch is 120, a tab's width.
+        onWheel: (wheel) => {
+            const by = wheel.pixelDelta.x || wheel.pixelDelta.y ? wheel.pixelDelta : wheel.angleDelta
+            strip.scrollBy(-(Math.abs(by.x) > Math.abs(by.y) ? by.x : by.y))
+            strip.placeDragged()
+        }
+    }
 
     // The working dot steps between yellow and a darker yellow every half
     // second, as the Mac one does.
@@ -47,12 +137,16 @@ Rectangle {
 
     TapHandler {
         acceptedButtons: Qt.RightButton
-        onTapped: (point) => strip.stripMenuRequested(point.position.x, point.position.y)
+        onTapped: (point) => {
+            // A tab's own menu opens over a tab; this handler hears that click too.
+            const p = strip.mapToItem(row, point.position)
+            if (!row.childAt(p.x, p.y)) strip.stripMenuRequested(point.position.x, point.position.y)
+        }
     }
 
     Row {
         id: row
-        anchors.left: parent.left
+        x: -strip.offset
         anchors.bottom: parent.bottom
         spacing: 1
 
@@ -63,6 +157,9 @@ Rectangle {
                 required property int index
                 readonly property var info: strip.tabsInfo[index] || ({})
                 readonly property bool selected: index === strip.currentIndex
+                // A tab opened or closed meanwhile remakes them all, ending a drag.
+                property bool dragged: false
+                Component.onDestruction: if (dragged) strip.endDrag()
                 width: strip.tabWidth
                 height: 32
 
@@ -168,20 +265,19 @@ Rectangle {
                     dragThreshold: 6
                     onActiveChanged: {
                         if (active) {
+                            tab.dragged = true
+                            strip.dragX = strip.mapFromItem(null, centroid.scenePosition.x, 0).x
                             strip.dragSlot = tab.index
                             strip.activated(tab.index)
                         } else {
-                            strip.dragSlot = -1
+                            tab.dragged = false
+                            strip.endDrag()
                         }
                     }
                     onCentroidChanged: {
                         if (!active || strip.dragSlot < 0) return
-                        const x = tab.mapToItem(row, centroid.position.x, 0).x
-                        const slot = Math.max(0, Math.min(strip.tabsInfo.length - 1, Math.round((x - strip.tabWidth / 2) / (strip.tabWidth + 1))))
-                        if (slot !== strip.dragSlot) {
-                            strip.moveRequested(strip.dragSlot, slot)
-                            strip.dragSlot = slot
-                        }
+                        strip.dragX = strip.mapFromItem(null, centroid.scenePosition.x, 0).x
+                        strip.placeDragged()
                     }
                 }
                 TapHandler {
@@ -217,5 +313,28 @@ Rectangle {
                 }
             }
         }
+    }
+
+    // There's more on this side.
+    component Fade: Rectangle {
+        property bool toLeft
+        readonly property color clear: Qt.rgba(strip.color.r, strip.color.g, strip.color.b, 0)
+        width: strip.fadeWidth
+        height: strip.height
+        gradient: Gradient {
+            orientation: Gradient.Horizontal
+            GradientStop { position: 0; color: toLeft ? strip.color : clear }
+            GradientStop { position: 1; color: toLeft ? clear : strip.color }
+        }
+    }
+    Fade {
+        objectName: "fadeLeft"
+        toLeft: true
+        visible: strip.offset > 0
+    }
+    Fade {
+        objectName: "fadeRight"
+        anchors.right: parent.right
+        visible: strip.offset < strip.maxOffset
     }
 }

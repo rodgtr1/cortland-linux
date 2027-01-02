@@ -989,6 +989,7 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 tabsInfo: win.tabsInfo
                 currentIndex: stack.currentIndex
+                currentTabId: win.currentGrid ? win.currentGrid.tabId : ""
                 onActivated: (i) => win.selectTab(i)
                 onCloseRequested: (i) => win.closeTab(i)
                 onMoveRequested: (from, to) => win.moveTab(from, to)

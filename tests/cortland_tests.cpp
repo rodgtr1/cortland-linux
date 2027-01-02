@@ -875,6 +875,64 @@ struct RecallRig {
     }
 };
 
+// Main.qml's window with a tab strip 1,400 px wide and many tabs.
+struct StripRig : EndSessionsRig {
+    QQuickItem* strip = nullptr;
+
+    // `count` tabs, "Tab 0" on, the first one active.
+    bool open(int count) {
+        if (!ready() || !(strip = find("TabStrip"))) return false;
+        for (int i = tabs(); i < count; ++i) eval("win.openWorkerTab('/tmp', ['/bin/sh', '-c', 'exec cat'], '')");
+        if (!QTest::qWaitFor([&] { return tabs() == count && running(count - 1); }, 30000)) return false;
+        eval("for (let i = 0; i < grids.count; ++i) grids.itemAt(i).customTitle = 'Tab ' + i; win.selectTab(0)");
+        return widen(1400) && QTest::qWaitFor([&] { return shown(0); });
+    }
+    // Makes the strip this wide, by the window's size.
+    bool widen(int to) {
+        window->resize(window->width() + to - qRound(strip->width()), window->height());
+        return QTest::qWaitFor([&] { return qRound(strip->width()) == to; });
+    }
+    // Tab `i`'s item, and where it is along the strip.
+    QQuickItem* tab(int i) {
+        QList<QQuickItem*> todo{strip};
+        while (!todo.isEmpty()) {
+            QQuickItem* item = todo.takeFirst();
+            if (item->property("info").isValid() && item->property("index").toInt() == i) return item;
+            todo << item->childItems();
+        }
+        return nullptr;
+    }
+    qreal left(int i) {
+        QTest::qWait(0);
+        QQuickItem* t = tab(i);
+        return t ? t->mapToItem(strip, QPointF()).x() : -1e6;
+    }
+    qreal right(int i) { return left(i) + strip->property("tabWidth").toReal(); }
+    bool shown(int i) { return left(i) >= 0 && right(i) <= strip->width(); }
+    QPoint at(qreal x) { return strip->mapToScene(QPointF(x, strip->height() - 14)).toPoint(); }
+    // Notches of the wheel over the strip; the tabs after go by with down.
+    void wheel(int notches, Qt::Orientation way = Qt::Vertical) {
+        const QPoint by = way == Qt::Vertical ? QPoint(0, notches * 120) : QPoint(notches * 120, 0);
+        QTest::wheelEvent(window, at(strip->width() / 2), by);
+        QTest::qWait(0);
+    }
+    // A right click on tab `i` opens its menu, not the strip's.
+    bool menuOpensFor(int i) {
+        QTest::mouseClick(window, Qt::RightButton, {}, at(left(i) + 40));
+        const bool opened = QTest::qWaitFor([&] { return eval("tabMenu.opened").toBool(); })
+                            && eval("tabMenu.tabIndex").toInt() == i && !eval("stripMenu.visible").toBool();
+        eval("tabMenu.close(); stripMenu.close()");
+        return QTest::qWaitFor([&] { return !eval("tabMenu.visible || stripMenu.visible").toBool(); }) && opened;
+    }
+    bool fade(const char* side) { return find(side, strip) != nullptr; }
+    QString title(int i) { return eval(QString("grids.itemAt(%1).customTitle").arg(i)).toString(); }
+    QStringList titles() {
+        QStringList out;
+        for (int i = 0; i < tabs(); ++i) out << title(i);
+        return out;
+    }
+};
+
 // Another machine's files, whose writes wait until the test lets them go.
 class SlowRemoteFiles : public WorkspaceBackend {
 public:
@@ -8093,6 +8151,245 @@ private slots:
         in("findBar.replaceAll()");
         in("findBar.replaceOne()");
         QCOMPARE(d->text(), before);
+    }
+
+    // Tabs that don't fit scroll into view, where they take clicks; those out
+    // of sight take none.
+    void everyTabCanBeScrolledToAndClicked() {
+        StripRig rig;
+        QVERIFY(rig.open(20));
+        QCOMPARE(rig.strip->property("tabWidth").toReal(), 120.0);
+        QVERIFY(!rig.shown(19));
+        for (const Qt::Orientation way : {Qt::Vertical, Qt::Horizontal}) {
+            for (int i = 0; i < 20; ++i) {
+                for (int n = 0; n < 20 && !rig.shown(i); ++n) rig.wheel(-1, way);
+                QVERIFY2(rig.shown(i), qPrintable(QString::number(i)));
+                QTest::mouseClick(rig.window, Qt::LeftButton, {}, rig.at(rig.left(i) + 40));
+                QCOMPARE(rig.current(), i);
+                QTRY_VERIFY(rig.shown(i));
+            }
+            // It stops at the last tab, and at the first.
+            rig.wheel(-50, way);
+            QCOMPARE(rig.right(19), rig.strip->width());
+            rig.wheel(50, way);
+            QCOMPARE(rig.left(0), 0.0);
+        }
+
+        // The middle: a right click, a tooltip and the × are for the tab there.
+        rig.wheel(-4);
+        rig.eval("win.selectTab(9)");
+        rig.shot("strip-20-tabs-middle");
+        int i = 0;
+        while (rig.left(i) < 400) ++i;
+        rig.eval(QString("grids.itemAt(%1).customTitle = 'a title too long for its tab '.repeat(5)").arg(i));
+        QTest::mouseMove(rig.window, rig.at(rig.left(i) + 40) + QPoint(0, 300));
+        QTest::mouseMove(rig.window, rig.at(rig.left(i) + 40));
+        QTest::mouseMove(rig.window, rig.at(rig.left(i) + 41));
+        const auto tip = [&] {
+            QQmlExpression e(qmlContext(rig.tab(i)), rig.tab(i), "ToolTip.visible");
+            return e.evaluate().toBool();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(tip(), 5000);
+        rig.eval(QString("grids.itemAt(%1).customTitle = 'Tab %1'").arg(i));
+        QTest::mouseMove(rig.window, rig.at(rig.left(i) + 40) + QPoint(0, 300));
+        QTRY_VERIFY(!rig.eval("win.Overlay.overlay.visible").toBool());
+        QVERIFY(rig.menuOpensFor(i));
+
+        // Past the strip's left end, where hidden tabs would be: nothing.
+        const int current = rig.current();
+        QVERIFY(rig.left(0) < -100);
+        QTest::mouseClick(rig.window, Qt::LeftButton, {}, rig.at(-10));
+        QCOMPARE(rig.current(), current);
+
+        rig.eval("config.setBool('behavior', 'confirm_close', false)");
+        QStringList left = rig.titles();
+        left.removeAt(i);
+        QTest::mouseClick(rig.window, Qt::LeftButton, {}, rig.at(rig.right(i) - 16));
+        QTRY_COMPARE(rig.titles(), left);
+    }
+
+    void aStripWhoseTabsFitDoesNotScroll() {
+        StripRig rig;
+        QVERIFY(rig.open(5));
+        for (const int notches : {-3, 3}) {
+            rig.wheel(notches);
+            rig.wheel(notches, Qt::Horizontal);
+            QCOMPARE(rig.left(0), 0.0);
+        }
+        QVERIFY(!rig.fade("fadeLeft") && !rig.fade("fadeRight"));
+        QVERIFY(rig.menuOpensFor(2));
+        // Past the last tab, the strip's own menu.
+        QTest::mouseClick(rig.window, Qt::RightButton, {}, rig.at(rig.right(4) + 40));
+        QTRY_VERIFY(rig.eval("stripMenu.opened").toBool());
+    }
+
+    // Sharing the strip's width, tabs can add up to a hair more than it.
+    void tabsThatShareTheWidthDoNotScroll() {
+        StripRig rig;
+        QVERIFY(rig.open(11));
+        const auto still = [&](int width) {
+            if (!rig.widen(width)) return false;
+            for (const int i : {rig.tabs() - 1, 0}) {
+                rig.eval(QString("win.selectTab(%1)").arg(i));
+                rig.wheel(i ? -3 : 3);
+                if (rig.left(0) != 0 || rig.fade("fadeLeft") || rig.fade("fadeRight")) return false;
+            }
+            return rig.strip->property("maxOffset").toReal() == 0;
+        };
+        for (const int count : {11, 7}) {
+            while (rig.tabs() > count) rig.eval("win.removeTab(win.tabsInfo.length - 1, true)");
+            QTRY_COMPARE(rig.tabs(), count);
+            // From every tab at its narrowest to every tab at its widest.
+            const int narrowest = count * 121 - 1;
+            for (int width = narrowest; width <= count * 201 - 1; ++width)
+                QVERIFY2(still(width), qPrintable(QString("%1 tabs in %2 px").arg(count).arg(width)));
+            QVERIFY(still(count == 11 ? 1413 : 1004));
+            rig.eval("win.selectTab(win.tabsInfo.length - 1)");
+            rig.shot(QString("strip-%1-tabs-that-fit").arg(count));
+            // A pixel less, and they don't fit.
+            QVERIFY(rig.widen(narrowest - 1));
+            QCOMPARE(rig.strip->property("maxOffset").toReal(), 1.0);
+        }
+    }
+
+    void theActiveTabIsScrolledIntoView() {
+        StripRig rig;
+        QVERIFY(rig.open(20));
+        rig.eval("win.selectTab(19)");
+        QTRY_VERIFY(rig.shown(19));
+        rig.eval("win.selectTab(0)");
+        QTRY_VERIFY(rig.shown(0));
+        // No further than it takes: clear of the fade.
+        rig.eval("win.selectTab(13)");
+        QTRY_COMPARE(rig.right(13), rig.strip->width() - 24);
+        // One in view already moves nothing.
+        const qreal was = rig.left(0);
+        rig.eval("win.selectTab(8)");
+        QTest::qWait(50);
+        QCOMPARE(rig.left(0), was);
+        // A new tab opens beside the active one: past the edge, here.
+        rig.eval("win.selectTab(19); win.newTab()");
+        QCOMPARE(rig.current(), 20);
+        QTRY_VERIFY(rig.shown(20));
+        // The active one closes with another in its place, at the same index.
+        rig.eval("win.selectTab(5)");
+        QTRY_VERIFY(rig.shown(5));
+        rig.wheel(-50);
+        QVERIFY(!rig.shown(5));
+        rig.eval("win.removeTab(5, true)");
+        QCOMPARE(rig.current(), 5);
+        QTRY_VERIFY(rig.shown(5));
+    }
+
+    void updatesLeaveAScrolledStripWhereItIs() {
+        StripRig rig;
+        QVERIFY(rig.open(20));
+        rig.wheel(-6);
+        const qreal was = rig.left(0);
+        QCOMPARE(was, -720.0);
+        rig.eval("grids.itemAt(0).customTitle = 'Renamed'");
+        QTRY_COMPARE(rig.eval("win.tabsInfo[0].title").toString(), QString("Renamed"));
+        for (const int i : {0, 7}) {
+            rig.automation.applyDaemonStateEvent({{"kind", "agent_state"}, {"sessionId", QString("s%1").arg(i)}, {"paneId", rig.pane(i)},
+                                                  {"agentState", QJsonObject{{"state", "working"}, {"changedAtMs", QDateTime::currentMSecsSinceEpoch()}}}});
+            QTRY_COMPARE(rig.eval(QString("win.tabsInfo[%1].state").arg(i)).toString(), QString("working"));
+        }
+        QTest::qWait(50);
+        QCOMPARE(rig.left(0), was);
+        // Nor does another tab closing in the background, before the active one.
+        rig.eval("win.selectTab(14)");
+        QTRY_VERIFY(rig.shown(14));
+        rig.wheel(50);
+        QVERIFY(!rig.shown(14));
+        rig.eval("win.removeTab(2, false)");
+        QCOMPARE(rig.current(), 13);
+        QTest::qWait(50);
+        QCOMPARE(rig.left(0), 0.0);
+    }
+
+    void noEmptySpaceAfterTheLastTab() {
+        StripRig rig;
+        QVERIFY(rig.open(20));
+        rig.wheel(-50);  // away from the active tab, the first
+        QCOMPARE(rig.right(19), rig.strip->width());
+        for (int last = 19; last > 14; --last) {
+            rig.eval(QString("win.removeTab(%1, true)").arg(last));
+            QTRY_COMPARE(rig.right(last - 1), rig.strip->width());
+            QVERIFY(rig.left(0) < 0);
+        }
+        QVERIFY(rig.widen(1600));
+        QTRY_COMPARE(rig.right(14), rig.strip->width());
+        QVERIFY(rig.left(0) < 0);
+        // Wide enough for them all, they fill it from the left.
+        QVERIFY(rig.widen(1900));
+        QTRY_COMPARE(rig.left(0), 0.0);
+        QVERIFY(rig.shown(14));
+    }
+
+    void aTabDraggedInAScrolledStrip() {
+        StripRig rig;
+        QVERIFY(rig.open(20));
+        const auto drag = [&](QPoint from, QPoint to) {
+            QTest::mousePress(rig.window, Qt::LeftButton, {}, from);
+            for (int i = 1; i <= 8; ++i) QTest::mouseMove(rig.window, from + (to - from) * i / 8, 10);
+        };
+        const auto drop = [&](QPoint at) { QTest::mouseRelease(rig.window, Qt::LeftButton, {}, at, 10); };
+
+        // Two slots to the right, among tabs scrolled to.
+        rig.wheel(-4);
+        QStringList order = rig.titles();
+        QPoint to = rig.at(rig.left(9) + 60);
+        drag(rig.at(rig.left(7) + 60), to);
+        drop(to);
+        order.move(7, 9);
+        QCOMPARE(rig.titles(), order);
+        QCOMPARE(rig.current(), 9);
+
+        // Held at the right edge, and at the left: from one end to the other.
+        rig.wheel(50);
+        to = rig.at(rig.strip->width() - 10);
+        drag(rig.at(rig.left(0) + 60), to);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.current(), 19, 10000);
+        QTRY_VERIFY(rig.shown(19));
+        drop(to);
+        order.move(0, 19);
+        QCOMPARE(rig.titles(), order);
+
+        to = rig.at(10);
+        drag(rig.at(rig.left(18) + 60), to);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.current(), 0, 10000);
+        drop(to);
+        order.move(18, 0);
+        QCOMPARE(rig.titles(), order);
+        QTRY_VERIFY(rig.shown(0));
+
+        // Let go on the way, it stays in the slot under the pointer.
+        to = rig.at(rig.strip->width() - 10);
+        drag(rig.at(rig.left(3) + 60), to);
+        QTRY_VERIFY(rig.current() > 13);
+        drop(to);
+        const int landed = rig.current();
+        QVERIFY(landed < 19);
+        order.move(3, landed);
+        QCOMPARE(rig.titles(), order);
+        QTRY_VERIFY(rig.shown(landed));
+        QTest::qWait(100);
+        QCOMPARE(rig.current(), landed);
+    }
+
+    void fadesShowWhereThereAreMoreTabs() {
+        StripRig rig;
+        QVERIFY(rig.open(20));
+        QVERIFY(!rig.fade("fadeLeft") && rig.fade("fadeRight"));
+        rig.wheel(-4);
+        QVERIFY(rig.fade("fadeLeft") && rig.fade("fadeRight"));
+        // A click on a fade is for the tab under it.
+        int i = 0;
+        while (rig.right(i) < 16) ++i;
+        QTest::mouseClick(rig.window, Qt::LeftButton, {}, rig.at(12));
+        QCOMPARE(rig.current(), i);
+        rig.wheel(-50);
+        QVERIFY(rig.fade("fadeLeft") && !rig.fade("fadeRight"));
     }
 
     // The tab's ● for unsaved edits, and its tooltip's last command.
