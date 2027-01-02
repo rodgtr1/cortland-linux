@@ -181,7 +181,7 @@ public:
     // A headless session's reopen descriptor (as MultiWindowState gives
     // them), for opening it in a pane; empty when there is none.
     Q_INVOKABLE QVariantMap headlessDescriptor(const QString& paneId) const;
-    // The agent ("claude", "codex", "agy", "pi") whose hook last reported the
+    // The agent ("claude", "codex", "agy", "pi", "grok") whose hook last reported the
     // pane's usage, told from the log it named. Empty when none has, or that
     // agent's session is over.
     QString reportedAgent(const QString& paneId) const;

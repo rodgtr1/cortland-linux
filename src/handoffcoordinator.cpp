@@ -22,7 +22,7 @@ void HandoffCoordinator::start(const QString& paneId, const QString& tabTitle) {
     case handoff::StartCheck::NoAgent:
         return emit alert(tr("No agent is running in this pane"),
                           tr("Continue in Fresh Session hands an agent's work to a new session. Start Claude Code, "
-                             "Codex, agy, or Pi in the pane first."));
+                             "Codex, agy, Pi, or Grok in the pane first."));
     case handoff::StartCheck::AgentBusy:
         return emit alert(tr("The agent is still working"),
                           tr("Wait for the agent to finish its current turn, then try again. The original session is "
@@ -46,7 +46,7 @@ void HandoffCoordinator::start(const QString& paneId, const QString& tabTitle) {
     if (!m_automation->sendToAgent(paneId, handoff::prompt(path, m_prompt)))
         return emit alert(tr("No agent is running in this pane"),
                           tr("Continue in Fresh Session hands an agent's work to a new session. Start Claude Code, "
-                             "Codex, agy, or Pi in the pane first."));
+                             "Codex, agy, Pi, or Grok in the pane first."));
     auto* r = new Running{paneId, path, cwd, agent, tabTitle, handoff::WaitMachine(now), new QTimer(this)};
     m_running.insert(paneId, r);
     // With no hooks, the paste counts as input and has already made the pane

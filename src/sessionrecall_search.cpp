@@ -111,6 +111,10 @@ QList<Record> dedupeSessions(const QList<Record>& records) {
     out.reserve(order.size());
     for (const QString& key : order) {
         const QList<qsizetype>& group = groups[key];
+        // A Grok subagent's whose parent's session is gone is nobody's to list.
+        if (records[group.first()].agent == Agent::Grok &&
+            std::none_of(group.begin(), group.end(), [&](qsizetype i) { return records[i].isRootThread; }))
+            continue;
         if (group.size() == 1) {
             out.append(records[group.first()]);
             continue;
@@ -223,6 +227,7 @@ void appendText(const QJsonObject& object, QStringList& lines) {
 Extraction extract(const QString& path, qint64 byteBudget) {
     Extraction ex;
     QSet<qint64> agySteps;
+    detail::GrokTurns grok;
     // The budget doubles as the per-line ceiling, so a log written as one giant
     // record is dropped past the budget instead of assembled and then parsed.
     const bool opened = forEachLine(path, std::max<qint64>(byteBudget, 1),
@@ -231,7 +236,8 @@ Extraction extract(const QString& path, qint64 byteBudget) {
         if (cut) {
             ex.truncated = true;
         } else if (const auto object = detail::jsonObject(line)) {
-            if (!detail::isAgyStep(*object) || firstSighting(*object, agySteps)) appendText(*object, ex.lines);
+            if (detail::isGrokLine(*object)) grok.add(*object);
+            else if (!detail::isAgyStep(*object) || firstSighting(*object, agySteps)) appendText(*object, ex.lines);
         }
         if (ex.bytesRead >= byteBudget || cut) {
             ex.truncated = true;
@@ -240,6 +246,8 @@ Extraction extract(const QString& path, qint64 byteBudget) {
         return true;
     });
     if (!opened) return {};
+    grok.finish();
+    for (const transcript::Turn& t : grok.turns) add(t.text, ex.lines);
     for (const QString& l : ex.lines) ex.characters += l.size();
     return ex;
 }
@@ -478,24 +486,37 @@ void appendTurns(const QJsonObject& object, QList<Turn>& turns, bool whole = fal
 QList<Turn> turns(const QString& logPath) {
     QList<Turn> out;
     QSet<qint64> agySteps;
+    detail::GrokTurns grok;
     // No caps: the preview exists to read the whole session.
     forEachLine(logPath, std::numeric_limits<qint64>::max(), [&](const QByteArray& line, qint64, bool) {
         auto object = detail::jsonObject(line);
         // Invalid UTF-8 fails a strict parse; decoding lossily first (bad bytes
         // become U+FFFD) keeps the rest of the turn readable.
         if (!object) object = detail::jsonObject(QString::fromUtf8(line).toUtf8());
-        if (object && (!detail::isAgyStep(*object) || firstSighting(*object, agySteps))) appendTurns(*object, out);
+        if (!object) return true;
+        if (detail::isGrokLine(*object)) grok.add(*object);
+        else if (!detail::isAgyStep(*object) || firstSighting(*object, agySteps)) appendTurns(*object, out);
         return true;
     });
+    grok.finish();
+    for (const Turn& t : grok.turns) {
+        if (t.role == Role::Tool) addTool(t.text, out);
+        else addProse(t.text, t.role, out, false);
+    }
     return out;
 }
 
 QList<Turn> discussion(const QString& logPath) {
     QList<Turn> out;
     QSet<qint64> agySteps;
+    detail::GrokTurns grok;
     forEachLine(logPath, std::numeric_limits<qint64>::max(), [&](const QByteArray& line, qint64, bool) {
         auto object = detail::jsonObject(line);
         if (!object) object = detail::jsonObject(QString::fromUtf8(line).toUtf8());
+        if (object && detail::isGrokLine(*object)) {
+            grok.add(*object);
+            return true;
+        }
         if (!object || (detail::isAgyStep(*object) && !firstSighting(*object, agySteps))) return true;
         // Claude's own marks: a subagent's lines, text it put in itself, and
         // its summary of what's all here.
@@ -522,6 +543,13 @@ QList<Turn> discussion(const QString& logPath) {
         }
         return true;
     });
+    grok.finish();
+    for (const Turn& t : grok.turns) {
+        if (t.role == Role::Tool) continue;
+        const qsizetype before = out.size();
+        addProse(t.text, t.role, out, true);
+        if (out.size() > before) out.last().when = t.when;
+    }
     return out;
 }
 
@@ -554,6 +582,22 @@ QList<Turn> tail(const QString& logPath, Agent agent, int exchanges, qsizetype m
     QList<Turn> newestFirst;
     QSet<qint64> agySteps;
     int prompts = 0;
+    if (agent == Agent::Grok) {
+        detail::forEachGrokMessageFromEnd(logPath, kMaxTailBytes, [&](const Turn& t) {
+            if (t.role == Role::User) {
+                const QString prompt = detail::askedFor(t.text);
+                if (prompt.isEmpty()) return true;
+                newestFirst.append({Role::User, capped(prompt), t.when});
+                return ++prompts < exchanges;
+            }
+            // As below: the last thing said before the next prompt.
+            if (newestFirst.isEmpty() || newestFirst.last().role == Role::User)
+                newestFirst.append({Role::Assistant, capped(t.text), t.when});
+            return true;
+        });
+        std::reverse(newestFirst.begin(), newestFirst.end());
+        return newestFirst;
+    }
     forEachLineFromEnd(logPath, scanner::kMaxBytesPerLine, kMaxTailBytes, [&](const QByteArray& line) {
         // Tool output is most of a log, and none of it is shown.
         if (line.contains("\"tool_result\"") || line.contains("\"function_call_output\"") ||

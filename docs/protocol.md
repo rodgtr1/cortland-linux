@@ -928,11 +928,13 @@ refreshes the tab, and emits a `telemetry` event with zero usage: no `model`,
 **Session titles (Linux only).** Either request may carry `log_path` and
 `agent` (§3.24). When `agent` names a known agent and `log_path` is a `.jsonl`
 under that user's `~/.claude/projects`, `~/.codex/sessions`,
-`~/.gemini/antigravity-cli` or `~/.pi/agent/sessions` (symlinks resolved), the server records it as the
+`~/.gemini/antigravity-cli` or `~/.pi/agent/sessions`, or an `updates.jsonl` under
+`~/.grok/sessions` (symlinks resolved), the server records it as the
 pane's current session and, in the background, reads the agent's own title
-for it (Claude's `ai-title`, agy's summary, a Pi session's name) for the
+for it (Claude's `ai-title`, agy's summary, a Pi session's name, Grok's title) for the
 Agents panel, cut to 60 characters. A session with none yet is read again at
-its next report; until then the panel shows the tab's title. The panel never
+its next report, and a Grok session at each, as Grok rewrites its title over the
+first turns; until then the panel shows the tab's title. The panel never
 shows a prompt as the title.
 A `reset_telemetry` without a usable `log_path`, a pane's shell command
 finishing, and the pane closing all end the pane's session, and its title
@@ -1779,6 +1781,29 @@ later turn's or another session's (§3.24). Any other `reason`, and a subagent's
 `Stop` or `SessionStart`, report nothing. `SessionStart` reports at once: the
 transcript of a resumed session (`source` `load`), or a reset for a new one,
 whose payload names none.
+
+**Session Recall.** Each session is one row, read from
+`~/.grok/sessions/<folder, percent-encoded>/<id>/`:
+
+- `updates.jsonl` has the text. A message's `user_message_chunk` lines (those of
+  one prompt share `_meta.promptIndex`), or its `agent_message_chunk` lines, are
+  joined and read as one; a thought, a tool call or the turn's end closes it. A
+  `tool_call` is shown by its `title`, or a later `tool_call_update`'s. Tool output
+  and thoughts aren't read, nor are prompts Grok marks `syntheticPrompt` or
+  `hideFromScrollback`. A line's time is `timestamp_us`, else `timestamp`.
+- `summary.json` has the id and cwd (`info`), the title (`generated_title`, else
+  `session_summary`, else the first prompt is shown), the start (`created_at`) and,
+  when no prompt's line has a time, the last activity (`last_active_at`). Without
+  it the row still lists, cwd unknown. The cwd is never taken from the folder's name.
+- A session with no prompt in it isn't listed.
+- A subagent has a session of its own in the same tree, maybe under another folder,
+  with its task logged as a prompt. Its `session_kind` is `subagent`, and only the
+  parent names it, in `<parent>/subagents/<id>/meta.json`. It takes its parent's
+  session id and is not a root, so it folds into the parent's row; with no parent
+  found it isn't listed. `grok -p` sessions (`headless`) and forks, which have a
+  `parent_session_id`, are the person's own.
+
+Resume is `grok --resume <id>`.
 
 **Which hook speaks.** Grok also runs the hooks in `~/.claude/settings.json`, so
 someone with both integrations has two Cortland hooks for each event. Only the

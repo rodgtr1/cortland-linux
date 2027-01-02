@@ -15,7 +15,7 @@
 class QThreadPool;
 
 // Session Recall (Ctrl+Shift+S): every past Claude Code, Codex, agy
-// (Antigravity), and Pi session on the machine, read straight from the agents' own logs behind an mtime-keyed
+// (Antigravity), Pi, and Grok session on the machine, read straight from the agents' own logs behind an mtime-keyed
 // cache. Nothing here touches the network, and nothing is kept but the cache
 // and the launch ledger.
 //
@@ -25,10 +25,10 @@ class QThreadPool;
 // one QObject: it owns a background thread and reports back by signal.
 namespace sessionrecall {
 
-enum class Agent { Claude, Codex, Agy, Pi };
+enum class Agent { Claude, Codex, Agy, Pi, Grok };
 
-QString agentName(Agent agent);                 // "claude" / "codex" / "agy" / "pi"
-QString agentLabel(Agent agent);                // "Claude" / "Codex" / "Antigravity" / "Pi"
+QString agentName(Agent agent);                 // "claude" / "codex" / "agy" / "pi" / "grok"
+QString agentLabel(Agent agent);                // "Claude" / "Codex" / "Antigravity" / "Pi" / "Grok"
 std::optional<Agent> agentFromName(const QString& name);
 
 // One past agent session, unified across Claude Code and Codex CLI logs. An
@@ -43,11 +43,12 @@ struct Record {
     // Last path component of cwd; empty when cwd is.
     QString repo;
     // The agent's own session id: the Claude file stem, Codex's session_id,
-    // agy's conversation id, Pi's session id. Codex writes one rollout per thread, all sharing
-    // this id; an agy subagent conversation carries its parent's.
+    // agy's conversation id, Pi's and Grok's session id. Codex writes one rollout per thread, all sharing
+    // this id; an agy subagent conversation carries its parent's, and so does a
+    // Grok subagent's session.
     QString sessionId;
     // What resumes the session: the Claude file stem, the Codex rollout uuid,
-    // the agy conversation id, the Pi session id.
+    // the agy conversation id, the Pi or Grok session id.
     QString resumeId;
     // Session start, from the log, falling back to the file's mtime. UTC.
     QDateTime timestamp;
@@ -55,7 +56,8 @@ struct Record {
     // collapsed and cut to 100 characters, or "(no prompt found)".
     QString title;
     // The agent's own generated title: Claude's `ai-title` line, agy's
-    // conversation summary title, the name given to a Pi session (/name).
+    // conversation summary title, the name given to a Pi session (/name),
+    // Grok's generated title or else its summary of the session.
     // Always empty for Codex.
     QString aiTitle;
     // The last thing the person asked: their last typed prompt of more than a
@@ -71,8 +73,8 @@ struct Record {
     // Absolute path of the source log. Unique per record, so it is the key the
     // cache and the deep index use.
     QString logPath;
-    // False for Codex subagent rollouts, which share a sessionId with their
-    // root thread; dedupeSessions() keeps the root.
+    // False for a subagent's log (Codex's, agy's, Grok's), which shares a
+    // sessionId with its root thread; dedupeSessions() keeps the root.
     bool isRootThread = true;
 
     // What a row shows: the agent's own title, else the first prompt.
@@ -102,17 +104,19 @@ struct Roots {
     // panes, one or more for each workspace (agysandbox.h). agyRoot has links to
     // their conversations while no sandbox runs; those are read here instead.
     QString agySandboxes;
+    QString grokSessions;    // <home>/.grok/sessions
     static Roots forHome(const QString& home);
 };
 
 // The agent whose log `path` is: a .jsonl under its root in `roots` (symlinks
-// resolved; the file itself may not exist yet). Nullopt when it's nobody's.
+// resolved; the file itself may not exist yet), and for Grok, which keeps others
+// beside it, an updates.jsonl. Nullopt when it's nobody's.
 std::optional<Agent> agentForLog(const QString& path, const Roots& roots);
 // Whether it is any agent's. Guards a log path a pane reports before Cortland
 // reads it.
 bool isAgentLog(const QString& path, const Roots& roots);
 
-// The log of `conversation` ("claude:<id>", "codex:<id>", "agy:<id>"), held open:
+// The log of `conversation` ("claude:<id>", "codex:<id>", "agy:<id>", "grok:<id>"), held open:
 // found by its id under that agent's own folders in `roots`. Not ok when there's
 // none, or it's not a plain file there (nothing in the way is a link). Read it at
 // path(); `logPath` is where it is.
@@ -124,7 +128,8 @@ struct HeldLog {
     QString path() const { return QStringLiteral("/proc/self/fd/%1").arg(*fd); }
 };
 HeldLog findConversation(const QString& conversation, const Roots& roots);
-// The folder it began in, as its log says; for agy, its sandbox's workspace.
+// The folder it began in, as its log says; for agy, its sandbox's workspace; for
+// Grok, as the summary.json beside the log says.
 // Empty when that isn't known.
 QString conversationFolder(const HeldLog& log);
 
@@ -178,11 +183,20 @@ std::optional<Record> parseAgyTranscript(const QString& path);
 // <sessions>/<folder per directory>/<timestamp>_<id>.jsonl. The name given to
 // the session is its aiTitle.
 std::optional<Record> parsePiSession(const QString& path);
+// <sessions>/<folder, percent-encoded>/<id>/updates.jsonl, with the cwd, the
+// titles and the times from the summary.json beside it when that is readable.
+// Nullopt too for a session nobody typed a prompt in, as Grok leaves one each
+// time it's opened and closed, and for a subagent's whose parent isn't found.
+std::optional<Record> parseGrokSession(const QString& path);
+// The title Grok has for the session logged at `path`: the generated one, else
+// its summary. Empty while it has none.
+QString grokTitle(const QString& path);
 std::optional<Record> parse(const DiscoveredLog& log);
 
 // Every Claude log (<projects>/<dir>/*.jsonl), then every Codex rollout
 // (rollout-*.jsonl anywhere under the sessions root), then every agy
-// conversation's transcript, then every Pi log (<sessions>/<dir>/*.jsonl).
+// conversation's transcript, then every Pi log (<sessions>/<dir>/*.jsonl), then
+// every Grok session's updates.jsonl.
 // Missing roots add nothing.
 QList<DiscoveredLog> discoverLogs(const Roots& roots);
 // discoverLogs + parse, uncached.
@@ -200,7 +214,8 @@ QString buildResumeCommand(Agent agent, const QString& resumeId, const QString& 
 
 namespace cache {
 
-// One cached session and its log's mtime at parse time, the freshness key.
+// One cached session and its log's mtime at parse time, the freshness key. For
+// Grok, the later of that and its summary.json's, which has the title.
 struct Entry {
     QString path;
     qint64 mtimeNs = 0;
@@ -224,7 +239,7 @@ std::optional<qint64> modificationTimeNs(const QString& path);
 
 // MARK: - The launch ledger
 
-// An append-only record of every claude/codex/agy/pi process Cortland starts,
+// An append-only record of every claude/codex/agy/pi/grok process Cortland starts,
 // with the directory it started in. It fills in the cwd of sessions whose log never
 // recorded one, which the scanner alone cannot recover.
 namespace ledger {
@@ -234,18 +249,18 @@ inline constexpr int kTrimTo = 1000;      // ...to this many newest entries
 inline constexpr qint64 kMatchWindowSecs = 180;
 
 struct Entry {
-    QString agent;  // "claude", "codex", "agy", or "pi"
+    QString agent;  // "claude", "codex", "agy", "pi", or "grok"
     QString cwd;
     QString branch;  // empty when unknown
     QDateTime timestamp;
     bool operator==(const Entry&) const = default;
 };
 
-// "claude"/"codex"/"agy"/"pi" from argv[0]'s basename, else empty.
+// "claude"/"codex"/"agy"/"pi"/"grok" from argv[0]'s basename, else empty.
 QString agentNameForCommand(const QStringList& argv);
 
 // Records a launch on a background thread (one at a time, in order) and returns
-// at once; a no-op for anything but claude/codex/agy/pi. Call it where a pane spawns
+// at once; a no-op for anything but those agents. Call it where a pane spawns
 // its command.
 void record(const QStringList& argv, const QString& cwd, const QString& ledgerPath = {});
 // The synchronous core of record(), for tests: resolves the branch with
@@ -280,8 +295,9 @@ QList<Record> run(const QList<Record>& records, std::optional<Agent> agent = std
                   const QString& repo = {}, const QString& search = {}, int limit = -1);
 
 // One row per logical session: Codex's root and subagent rollouts share a
-// sessionId, so each group keeps its root thread, or else its newest record,
-// dated by the group's latest activity.
+// sessionId, so each group keeps its root thread, or else its newest record
+// (none of Grok's: with no root they are a subagent's), dated by the group's
+// latest activity.
 // First-seen order is kept.
 QList<Record> dedupeSessions(const QList<Record>& records);
 
@@ -360,7 +376,7 @@ namespace transcript {
 enum class Role { User, Assistant, Tool };
 
 // One turn, with case and line breaks kept. A tool turn is the command the
-// agent ran, never its output.
+// agent ran (Grok's own title for the call), never its output.
 struct Turn {
     Role role = Role::User;
     QString text;
@@ -388,7 +404,7 @@ inline constexpr qint64 kMaxTailBytes = qint64(64) << 20;
 // the last thing the agent said to it, with no tool calls. Reads back from the
 // end of the log until it has them. Text past `maxChars` is cut with an ellipsis.
 QList<Turn> tail(const QString& logPath, Agent agent, int exchanges = 4, qsizetype maxChars = 1000);
-// "You", "Claude"/"Codex"/"Antigravity"/"Pi", "› tool": the header the Mac preview
+// "You", "Claude"/"Codex"/"Antigravity"/"Pi"/"Grok", "› tool": the header the Mac preview
 // puts on a turn.
 QString roleLabel(Role role, Agent agent);
 
@@ -397,7 +413,7 @@ QString roleLabel(Role role, Agent agent);
 // MARK: - Resuming
 
 struct ResumeCommand {
-    QStringList argv;          // ["claude", "--resume", id], ["codex", "resume", id], ["agy", "--conversation", id], ["pi", "--session", id]
+    QStringList argv;          // ["claude", "--resume", id], ["codex", "resume", id], ["agy", "--conversation", id], ["pi", "--session", id], ["grok", "--resume", id]
     QString workingDirectory;  // the session's cwd; empty means the caller picks
 };
 
@@ -465,9 +481,10 @@ private:
 };
 
 // Reads live agent sessions' own titles (Claude's ai-title, agy's summary, a
-// Pi session's name) for the Agents panel, in the background. Once a log has a
-// title it keeps it. A log with none yet may be asked again: an agent can write
-// its title turns later.
+// Pi session's name, Grok's title) for the Agents panel, in the background. Once
+// a log has a title it keeps it, except Grok's, which Grok rewrites over the first
+// turns. A log with none yet may be asked again: an agent can write its title
+// turns later.
 class LiveTitleQueue : public QObject {
     Q_OBJECT
 public:
@@ -478,7 +495,7 @@ public:
 
     // Asks for the title of the session logged at `logPath`. Emits `titled`
     // (later, on this object's thread) when there is one; a known title is
-    // emitted again.
+    // emitted again, and for Grok looked for again.
     void request(const QString& logPath, Agent agent);
     // The title found for `logPath`, or empty.
     QString title(const QString& logPath) const { return m_titles.value(logPath); }

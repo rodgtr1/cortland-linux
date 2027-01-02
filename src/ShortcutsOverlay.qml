@@ -85,7 +85,7 @@ Popup {
             ["Ctrl+Enter", qsTr("Commit the staged changes")]]],
         [qsTr("Session Recall"), [
             ["Enter  ·  Ctrl+Enter", qsTr("Resume the selected session / show its transcript")],
-            ["Ctrl+1 … Ctrl+5", qsTr("Show all sessions / Claude / Codex / Antigravity / Pi")]]],
+            ["Ctrl+1 … Ctrl+6", qsTr("Show all sessions / Claude / Codex / Antigravity / Pi / Grok")]]],
         [qsTr("Changes pane"), [
             ["j  ·  k", qsTr("Next / previous change")],
             ["Shift+J  ·  Shift+K", qsTr("Next / previous file")],
