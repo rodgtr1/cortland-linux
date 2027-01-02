@@ -23,6 +23,7 @@ HEADERS += \
     ../src/config.h \
     ../src/daemoncontrolclient.h \
     ../src/multiwindow.h \
+    ../src/buildid.h \
     ../src/daemonprotocol.h \
     ../src/daemonpty.h \
     ../src/portableruntime.h \
@@ -86,6 +87,7 @@ HEADERS += \
     ../tools/daemon/headlessvt.h
 
 SOURCES += \
+    ../src/buildid.cpp \
     ../src/sandboxproxy.cpp \
     ../src/streamscanner.cpp \
     daemon_tests.cpp \

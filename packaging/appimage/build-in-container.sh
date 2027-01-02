@@ -106,7 +106,7 @@ install -Dm644 "$SRC/THIRD_PARTY_NOTICES.md" "$APPDIR/usr/share/licenses/cortlan
 
 # Sanity: the GUI's build id matches the daemon's, and nothing needs a newer
 # glibc than this base's.
-gui_id="$(strings -el "$APPDIR/usr/bin/cortland" | grep -m1 "^${VERSION}-" || true)"
+gui_id="$(strings -el "$APPDIR/usr/bin/cortland" | grep -oE -m1 "${VERSION}-[0-9A-Za-z-]+" || true)"
 daemon_id="$("$APPDIR/usr/bin/cortlandd" --build-id)"
 if [ "$gui_id" != "$BUILD_ID" ] || [ "$daemon_id" != "$BUILD_ID" ]; then
     echo "error: build id mismatch (want $BUILD_ID, cortland '$gui_id', cortlandd '$daemon_id')" >&2

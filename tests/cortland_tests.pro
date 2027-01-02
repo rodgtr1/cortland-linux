@@ -87,6 +87,7 @@ HEADERS += \
     ../src/ipcserver.h \
     ../src/ptybackend.h \
     ../src/ptyprocess.h \
+    ../src/buildid.h \
     ../src/daemonprotocol.h \
     ../src/daemonpty.h \
     ../src/portableruntime.h \
@@ -115,6 +116,7 @@ HEADERS += \
     ../tools/barstatus.h
 
 SOURCES += \
+    ../src/buildid.cpp \
     ../src/allowedhosts.cpp \
     ../src/sandboxproxy.cpp \
     ../tools/daemon/egressproxy.cpp ../tools/daemon/codexlogin.cpp \
