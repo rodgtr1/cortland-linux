@@ -18,6 +18,7 @@
 #include "sandboxsessions.h"
 #include "shellintegration.h"
 #include "verify.h"
+#include "weblink.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -1503,6 +1504,32 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             action == QLatin1String("worktree_prune")) {
             return refuse();
         }
+    }
+
+    // A web link for the person's browser. Decided here from the caller's own
+    // sandbox, and again in the window, which opens it.
+    if (action == QLatin1String("open_url")) {
+        if (!r.value(QStringLiteral("url")).isString()) return invalid();
+        std::optional<Sandbox::Confinement> confined;
+        if (callerSession && callerSession->isSandboxed())
+            confined = Sandbox::Confinement{true, callerSession->sandboxRoot(), callerSession->sandboxAllowNetwork(),
+                                            callerSession->sandboxHosts()};
+        const weblink::Decision link = weblink::decide(r.value(QStringLiteral("url")).toString(), restricted, confined);
+        if (!link.error.isEmpty()) {
+            conn->reply(ipcFail(link.error));
+            return;
+        }
+        // The window that shows the pane knows its sandbox. For a headless
+        // session or a shell outside Cortland, one on this machine: a remote
+        // window refuses.
+        DaemonClient* window = windowForSession(callerSession, false);
+        if (!window) window = localWindowClient();
+        if (!window) window = activeWindowClient(false);
+        if (!window) {
+            conn->reply(ipcFail(weblink::noWindow(), true));
+            return;
+        }
+        return forwardToWindow(conn, r, callerPaneId, {}, window);
     }
 
     QJsonObject req = r;

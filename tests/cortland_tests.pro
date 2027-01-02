@@ -16,6 +16,7 @@ LIBS += $$PWD/../third_party/tree-sitter-grammars/libgrammars.a -ltree-sitter
 
 HEADERS += \
     ../src/allowedhosts.h \
+    ../src/weblink.h \
     ../src/sandboxnet.h \
     ../src/sandboxproxy.h \
     ../tools/daemon/egressproxy.h ../tools/daemon/codexlogin.h \
@@ -117,6 +118,7 @@ HEADERS += \
 
 SOURCES += \
     ../src/allowedhosts.cpp \
+    ../src/weblink.cpp \
     ../src/sandboxproxy.cpp \
     ../tools/daemon/egressproxy.cpp ../tools/daemon/codexlogin.cpp \
     ../src/singleinstance.cpp \

@@ -17,6 +17,7 @@ HEADERS += \
     ../src/agentmail.h \
     ../src/agytrust.h \
     ../src/allowedhosts.h \
+    ../src/weblink.h \
     ../src/sandboxnet.h \
     ../src/agentstate.h \
     ../src/approvals.h \
@@ -93,6 +94,7 @@ SOURCES += \
     ../src/agentmail.cpp \
     ../src/agytrust.cpp \
     ../src/allowedhosts.cpp \
+    ../src/weblink.cpp \
     ../src/agentstate.cpp \
     ../src/approvals.cpp \
     ../src/config.cpp \

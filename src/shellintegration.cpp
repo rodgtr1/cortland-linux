@@ -581,6 +581,24 @@ fi
 exec codex "$@"
 )SH";
 
+// Mounted over xdg-open in sandboxed panes, and their BROWSER (linkOpener()).
+const char* kLinkOpener = R"SH(#!/bin/sh
+# Cortland: written and refreshed at launch. A sandboxed pane has no browser and
+# no desktop to ask for one, so Cortland opens its web links.
+if [ $# -eq 1 ]; then
+    case "$1" in
+        [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*)
+            # A remote host's is beside the worker shims.
+            ctl=cortland-ctl
+            [ -x "$CORTLAND_SHIM_DIR/cortland-ctl" ] && ctl=$CORTLAND_SHIM_DIR/cortland-ctl
+            command -v "$ctl" >/dev/null || { echo "xdg-open: cortland-ctl: command not found" >&2; exit 127; }
+            exec "$ctl" open-url "$1" ;;
+    esac
+fi
+echo "xdg-open: a sandboxed pane can open only web links (http and https). Open anything else from an ordinary pane." >&2
+exit 1
+)SH";
+
 bool writeFile(const QString& path, const QString& contents, bool executable = false) {
     QFile existing(path);
     if (existing.open(QIODevice::ReadOnly) && existing.readAll() == contents.toUtf8()) return true;
@@ -669,6 +687,8 @@ QString directory() { return baseDirectory() + QStringLiteral("/shell-integratio
 QString shimDirectory() { return baseDirectory() + QStringLiteral("/shims"); }
 QString agentsDirectory() { return baseDirectory() + QStringLiteral("/agents"); }
 
+QString linkOpener() { return directory() + QStringLiteral("/xdg-open"); }
+
 QString bashScript() {
     QString out = QString::fromUtf8(kBash) + QString::fromUtf8(kAgyElsewhere) + QString::fromUtf8(kGrokGate) +
                   QString::fromUtf8(kWrappers);
@@ -690,6 +710,7 @@ void install() {
     writeFile(dir + "/cortland.zsh", zshScript());
     writeFile(dir + "/bashrc", bashRcScript(dir));
     writeFile(dir + "/zsh/.zshenv", zshEnvScript(dir));
+    writeFile(linkOpener(), QString::fromUtf8(kLinkOpener), true);
     QDir().mkpath(shimDirectory());
     writeFile(shimDirectory() + "/claude", shim("claude", g_remoteManagedMode ? kClaudeRemoteShim : kClaudeShim), true);
     writeFile(shimDirectory() + "/codex", shim("codex", g_remoteManagedMode ? QByteArray(kCodexProof) + kCodexRemoteShim

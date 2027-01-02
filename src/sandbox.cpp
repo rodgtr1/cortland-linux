@@ -975,6 +975,9 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         }
     }
 
+    // Already there with its folder, but on a managed remote host.
+    if (!opts.linkOpener.isEmpty() && !m.enclosed(opts.linkOpener)) m.add(opts.linkOpener, false);
+
     // The cortlandd PTY daemon socket must never be reachable from a sandboxed
     // pane, even if its parent directory is exposed via extra_rw/extra_ro.
     if (!opts.daemonSocketPath.isEmpty() && QFileInfo::exists(opts.daemonSocketPath))
@@ -991,8 +994,15 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         if (mount.flag == QLatin1String("--tmpfs")) out << mount.flag << mount.destination;
         else out << mount.flag << mount.source << mount.destination;
     }
-    // Over everything mounted above, so nothing uncovers one. The -try only
-    // tells these from the sockets' covers (withoutVanishedProtects).
+    // bwrap can't mount over a link, and a file outside the system's folders
+    // isn't there to mount over. With -try, a check in this sandbox starts
+    // without the script too.
+    const QString xdgOpen = opts.linkOpener.isEmpty() ? QString() : QFileInfo(opts.xdgOpen).canonicalFilePath();
+    if (QFileInfo::exists(opts.linkOpener) && QFileInfo(xdgOpen).isFile() &&
+        std::any_of(systemMounts.cbegin(), systemMounts.cend(), [&](const Mount& s) { return within(xdgOpen, s.destination); }))
+        out << "--ro-bind-try" << opts.linkOpener << xdgOpen;
+    // Over everything mounted above, so nothing uncovers one. The -try tells
+    // these from the sockets' covers (withoutVanishedProtects).
     for (const QString& path : exposures(systemMounts + mounts, hidden)) out << "--ro-bind-try" << "/dev/null" << path;
     for (const QString& path : std::as_const(foreign)) out << "--ro-bind-try" << "/dev/null" << path;
     // Nor the other sandboxes' proxies, which may allow more hosts than this one's.

@@ -898,6 +898,10 @@ QJsonObject makeRequest(const QStringList& args) {
         if (args.size() != 2) throw CliError{"open-diff requires a file path"};
         return {{"action", "show_diff"}, {"path", expandTilde(args[1])}, {"old", ""}, {"new", ""}};
     }
+    if (cmd == "open-url") {
+        if (args.size() != 2) throw CliError{"open-url requires a link"};
+        return {{"action", "open_url"}, {"url", args[1]}};
+    }
     if (cmd == "agent-list") return {{"action", "agent_list"}};
     if (cmd == "agent-summary") {
         if (args.size() > 2) throw CliError{"agent-summary takes at most one pane"};
@@ -978,6 +982,7 @@ QJsonObject makeRequest(const QStringList& args) {
 [[noreturn]] void usage() {
     puts(R"(Usage: cortland-ctl <command>
   ping | new-tab [cwd] | open-diff <file>
+  open-url <url>                                   open an http or https link in your browser
   agent-ready | agent-busy | agent-done | agent-idle
   agent-list                                       fleet status for every agent pane as JSON
   agent-summary [pane]                             detailed status (title, repo, last message, question) as JSON

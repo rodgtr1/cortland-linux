@@ -80,6 +80,7 @@ Every request on the sandbox socket is **restricted**, whatever it claims:
 | Worktrees | `worktree_list` only for its own repository, listed from its workspace root, and only when that repository's git config is mounted read-only in the caller; `worktree_remove` and `worktree_prune` always fail. |
 | Diffs | `show_diff` needs a `pane_id` the caller may drive (an unscoped request is refused), and its `path` must be inside the caller's workspace, whether it asks for an approval or only opens the file. |
 | Tasks | A sandboxed pane manages only tasks it leads; it never counts as the person. Tasks it neither leads nor works on don't exist for it (`task_note`, `task_status` say `No task ...`). |
+| Web links (`open_url`) | Only where the caller's own network goes: none from an offline pane, and from one limited to listed hosts only links to those, by host and port. Fails when the caller's pane isn't found, as for a check running in a sandbox (§13.10). |
 | Other | `focus_attention` fails. `show_diff` with empty `old` and `new` (open a file to read) works only for a file inside the caller's workspace. |
 
 The same rule holds in the window: a split of a sandboxed pane, a sandboxed
@@ -215,6 +216,7 @@ ignored. `null` counts as absent.
 | `exec` | string | `new_tab` (Linux only) |
 | `raise` | bool | `new_tab` (Linux only) |
 | `force` | bool | `worktree_remove` |
+| `url` | string | `open_url` (Linux only) |
 | `type` | string | `events` |
 | `backlog` | bool | `events` |
 | `telemetry` | string (a JSON document *encoded as a string*) | `report_telemetry` |
@@ -231,7 +233,8 @@ Bools must be JSON `true` or `false`, not `0` or `1`. **[ambiguous]** It is
 unclear whether an integer key accepts a number with a fractional part such as
 `10.0`; that depends on the Foundation version. The helpers always send plain
 integers. Accept integers only, or accept integral floats, but reject
-non-integral values.
+non-integral values. On Linux a `url` of the wrong type gets
+`"Invalid arguments for command: open_url"` instead.
 
 ### 2.2 Response object (`IPCResponse`)
 
@@ -1831,6 +1834,7 @@ terminal library's default environment:
 | `CORTLAND_APPROVAL_MODE_FILE` | `$HOME/.config/cortland/approval-mode`, a file holding one word (`ask`, `auto`, `review`, `bypass`), mode `0600` | Shell wrappers and shims read it every time an agent starts. |
 | `CORTLAND_SHIM_DIR` | `$HOME/.config/cortland/shims` (holds `claude`, `codex`, `agy`, and `grok` shims, mode `0755`) | The worker launch script prepends it to `PATH`. |
 | `CORTLAND_PROOF_DIR` | **[linux]** The pane's proof folder, `$XDG_RUNTIME_DIR/cortland/proof/<pane id>` (else under the cache folder, or on a managed remote host `~/.local/share/cortland/remote/shell/proof/`; `/tmp/cortland-proof-<uid>/` if that's inside a repository), mode `0700`, made before the pane starts and mounted at the same path in a sandboxed pane. Empty if it can't be made. `cortlandd` deletes one unused for a week. | Agents building proof; the `codex` wrapper and shims |
+| `BROWSER` | **[linux]** In a sandboxed pane only: `$HOME/.config/cortland/shell-integration/xdg-open`, a script that sends web links to `open_url` (§13.10). Not set when `[sandbox] env` passes the person's own in. | Programs that open a web page |
 | `CORTLAND_ACTIVE_APPROVAL_REVIEWER` | `auto_review` or `user`. Set **only** for a `command` worker whose program is `codex` and whose argv Cortland injects approval flags into (§8.3). | `cortland-agent-status` (`ready` becomes `gated`) |
 
 Inherited from the terminal library's defaults (**[mac]**, from SwiftTerm's
@@ -3555,3 +3559,38 @@ ms, base 36), no `needs`, the station's status "Waiting for the lead to decide" 
 or `lead_timeout` passes, it's the person's with a `needs` event of `kind`
 `review` and `lead_note` saying why. Accepting, sending back, dropping or
 retrying the item clears `lead_asked`.
+
+### 13.10 Web links (`open_url`)
+
+Opens a link in the person's browser. `cortland-ctl open-url <url>`.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `url` | string | yes | the link |
+
+Replies `{"ok":true}` once the desktop has been asked to open it. Only `http` and
+`https` links (in any case) with `://` and a host, at most 8192 bytes of UTF-8.
+Refused: a user name or password (any `@` before the first `/`, `?` or `#`), a
+`\` in that part, control characters (C0, DEL, C1), and a port above 65535.
+
+An ordinary pane, or a program outside Cortland, may open any such link. For a
+sandboxed pane the link may only go where its own network does, as a link can
+carry data out. `cortlandd` decides this from the pane's own sandbox, and the
+window decides again before it opens the link.
+
+| When | `error` |
+|---|---|
+| `url` missing or not a string | `Invalid arguments for command: open_url` |
+| Not such a link | `Only web links can be opened: http or https with a host, no user name or password, no control characters, and at most 8192 bytes` |
+| From an offline pane | `Not allowed from an offline pane: open_url` |
+| From a pane limited to listed hosts, to another host or port (80 for `http` and 443 for `https` when the link has none) | `Not allowed from this pane: its sandbox reaches only the hosts in allow_hosts, and <host>:<port> isn't one` |
+| On the sandbox socket, from no pane Cortland finds | `Not allowed from a sandboxed pane Cortland can't find: open_url` |
+| No window is open | `Couldn't open the link: Cortland has no window open.` (with `no_window`) |
+| The desktop can't open it | `Couldn't open the link: <why>` |
+| The window is a remote one (`--remote`) | `Not available in remote windows: the link is from a program on <host>.` |
+
+Programs in a sandboxed pane get here without knowing about it. A script,
+`~/.config/cortland/shell-integration/xdg-open`, is their `BROWSER`, and is mounted
+read-only over the system's `/usr/bin/xdg-open` (or the file that links to) when
+there is one. Given one `http` or `https` link it runs `cortland-ctl open-url`;
+given anything else it says so and exits 1.
