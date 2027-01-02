@@ -164,7 +164,6 @@ cortland-ctl queue propose - <<'SPEC'
 ---
 title: Sort search results by updated_at
 worker: claude --model opus          # your suggestion; the person picks
-review_by: agy --model gemini-4-neon-medium -i  # Neon; leave out for their default
 ---
 When no sort is given, search results are sorted newest first by updated_at.
 Touch src/search/ only. Don't change the API's response shape.

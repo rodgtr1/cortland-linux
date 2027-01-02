@@ -1618,9 +1618,10 @@ side by side, `{"<set>": {"<Event>": [...]}}`; a file without the set level
 fails to parse and agy loads no hooks at all. The installer owns the set
 named `cortland` and rewrites only that one, leaving other sets alone.
 Detection is `~/.gemini/antigravity-cli/`, since `~/.gemini` alone may be the
-old Gemini CLI. The `cortland-panes` skill (and the opt-in `delegate` skill
-when `[skills] delegate = true`, guarded so an unmarked user copy is never
-overwritten or removed) goes to `~/.gemini/config/skills`.
+old Gemini CLI. All four skills go to `~/.gemini/config/skills`:
+`cortland-panes` and `cortland-queue` always, `delegate` and `second-opinion`
+unless turned off in `[skills]` (a copy of those two that Cortland didn't
+install is never overwritten or removed).
 
 ```json
 {
