@@ -230,7 +230,7 @@ struct Item {
     QString unsentNote;  // unsent_note
     // Added by Cortland once it knows them (docs/queue.md, "Resume"): the
     // worker's agent conversation ("claude:<session id>", "codex:<id>",
-    // "agy:<id>", as lead_conversation) and, sandboxed, its workspace; the
+    // "agy:<id>", "grok:<id>", as lead_conversation) and, sandboxed, its workspace; the
     // same for this run's reviewer.
     QString workerConversation;    // worker_conversation
     QString workerWorkspace;       // worker_workspace
@@ -894,13 +894,20 @@ using Installed = std::function<bool(const QString& program)>;
 // reviewer), else defaultReviewer of the worker's command. As argv.
 QStringList reviewerArgv(const Item& item, const QString& configured, const QString& workerCommand,
                          const Installed& installed = {});
+// Why an item's agents can't run sandboxed: one of `commands` (its worker's and
+// reviewer's, as argv) runs Grok, whose login Cortland's sandbox doesn't carry
+// yet. Empty when they can, or when it isn't `sandboxed`. `drafting`: for the
+// agent that drafts an answer, which the item's sandbox setting doesn't change.
+// The whole rule is here: once the sandbox supports Grok, this and its callers go.
+QString sandboxAgentError(bool sandboxed, const QList<QStringList>& commands, bool drafting = false);
 // A reviewer at least as capable as the worker, from another family when one
 // is installed; never a smaller model of the worker's family. A Claude worker
 // (any model, or bare claude) gets Neon via agy ("agy --model
 // gemini-4-neon-medium -i"), else Codex's top model ("codex"), else "claude
 // --model opus"; a Codex or agy/Gemini worker gets "claude --model opus" when
 // claude is installed, else the other family that is (Codex worker: Neon via
-// agy; agy/Gemini worker: codex), else "claude --model opus".
+// agy; agy/Gemini worker: codex), else "claude --model opus". Any other worker
+// (Grok, a script) is treated as a Claude one. Never Grok.
 // `installed` empty: nothing is known to be, so Opus.
 QString defaultReviewer(const QString& workerCommand, const Installed& installed = {});
 // The reviewer's model as the sign-off names it: shortWorker of its command
@@ -1530,13 +1537,14 @@ bool leadHas(const Item& item);
 // The agent conversation a pane was launched into, from the argv Cortland
 // started it with: "claude:<id>" for `claude --resume <id>` (also -r,
 // --resume=<id>, --session-id <id>), "codex:<id>" for `codex resume <id>`,
-// "agy:<id>" for `agy --conversation <id>`. Empty for anything else (a bare
-// `claude` starts a conversation whose id Cortland doesn't choose).
+// "agy:<id>" for `agy --conversation <id>`, "grok:<id>" for `grok --resume <id>`
+// (also -r, --session-id, -s, and the long ones with =). Empty for anything
+// else (a bare `claude` starts a conversation whose id Cortland doesn't choose).
 QString launchConversation(const QStringList& argv);
 // The argv that resumes a gone worker in `conversation` (as launchConversation
 // gives it), typing `prompt` to it first: the worker's own command
 // (`workerArgv`, its brief not included) when it runs that agent, without a
-// conversation it named, else the bare agent; then `--resume <id>` (claude),
+// conversation it named, else the bare agent; then `--resume <id>` (claude, grok),
 // `resume <id>` (codex) or `--conversation <id>` (agy), then the prompt.
 // Empty for a conversation that isn't one of those.
 QStringList resumeArgv(const QStringList& workerArgv, const QString& conversation, const QString& prompt);
@@ -1554,7 +1562,8 @@ QString goneReason(const QString& why, int autoResumes);
 QString resumeBlocker(const Item& item, bool worktreeExists);
 // The conversation an agent's transcript file belongs to: "claude:<uuid>"
 // for ~/.claude/projects/<dir>/<uuid>.jsonl, "codex:<uuid>" for a Codex
-// rollout-…-<uuid>.jsonl; empty otherwise. The pane's own telemetry reports
+// rollout-…-<uuid>.jsonl, "grok:<uuid>" for
+// ~/.grok/sessions/<folder>/<uuid>/updates.jsonl; empty otherwise. The pane's own telemetry reports
 // the path, so it records a lead's conversation (the lead is who it says),
 // but never makes another pane the lead.
 QString transcriptConversation(const QString& path);

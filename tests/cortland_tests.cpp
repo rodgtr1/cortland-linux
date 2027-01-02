@@ -7310,6 +7310,51 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(r.home.started(), QStringList{"pi --session epsilon"}, 15000);
     }
 
+    // Ctrl+6 lists Grok's alone. One is resumed in its own folder, and one
+    // running in a pane goes there.
+    void recallListsGrokSessions() {
+        RecallRig r;
+        const QString folder = r.home.dir.filePath("Mes projets/café");
+        QVERIFY(QDir().mkpath(folder));
+        r.home.write("bin/grok", "#!/bin/sh\necho \"grok $@ in $(pwd)\" >> \"" + QFile::encodeName(r.home.dir.path()) + "/started\"\nexec cat\n");
+        QFile::setPermissions(r.home.dir.filePath("bin/grok"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const auto log = [&](const QString& name) { return ".grok/sessions/Mes%20projets%2Fcaf%C3%A9/" + name + "/updates.jsonl"; };
+        for (const QString name : {"delta", "epsilon"}) {
+            const auto line = [](const QString& kind, const QString& text) {
+                return QJsonDocument(QJsonObject{{"timestamp", 1798884000}, {"params", QJsonObject{{"update", QJsonObject{
+                           {"sessionUpdate", kind}, {"content", QJsonObject{{"type", "text"}, {"text", text}}}}}}}}).toJson(QJsonDocument::Compact) + "\n";
+            };
+            r.home.write(log(name), line("user_message_chunk", "Start on ") + line("user_message_chunk", name) +
+                                        line("agent_message_chunk", "I've started") + line("agent_message_chunk", " on it."));
+            r.home.write(log(name).replace("updates.jsonl", "summary.json"),
+                         QJsonDocument(QJsonObject{{"info", QJsonObject{{"id", name}, {"cwd", folder}}}, {"generated_title", name + " work"}}).toJson());
+        }
+        QVERIFY(r.w.ready());
+        const QString first = r.w.pane(0);
+        QVERIFY(!r.newTab().isEmpty());
+        QVERIFY(r.report(first, r.home.dir.filePath(log("delta")), "grok"));
+        QCOMPARE(r.w.automation.reportedAgent(first), QString("grok"));
+
+        QTest::keyClick(r.w.window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(r.w.eval("sessions.opened").toBool() && !r.recall.loading());
+        QTRY_COMPARE(r.recall.rows().size(), 5);
+        QTest::keyClick(r.w.window, Qt::Key_6, Qt::ControlModifier);
+        QCOMPARE(r.recall.agentFilter(), QString("grok"));
+        QCOMPARE(r.recall.rows().size(), 2);
+        QTRY_COMPARE(r.recall.tailTurns().size(), 2);
+        QCOMPARE(r.recall.tailTurns().last().toMap().value("text").toString(), QString("I've started on it."));
+        r.w.shot("grok-filter");
+        QTest::keyClick(r.w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!r.w.eval("sessions.visible").toBool());
+
+        r.pick("delta");
+        QCOMPARE(r.w.tabs(), 2);
+        QCOMPARE(r.w.pane(r.w.current()), first);
+        QCOMPARE(r.home.started(), QStringList());
+        r.pick("epsilon");
+        QTRY_COMPARE_WITH_TIMEOUT(r.home.started(), QStringList{"grok --resume epsilon in " + folder}, 15000);
+    }
+
     // Going to a pane in another tab gives it the keys, also when the split's
     // other half was the last one used there. Switching to the tab doesn't
     // change which half that is.
@@ -17833,6 +17878,10 @@ private slots:
         // The agent that reported the pane's usage comes before both.
         QCOMPARE(handoff::agentFor("claude-opus-5-5", "node", "pi"), QString("pi"));
         QCOMPARE(handoff::agentFor("gpt-5.5", "", "agy"), QString("agy"));
+        QCOMPARE(handoff::agentFor("", "grok"), QString("grok"));
+        QCOMPARE(handoff::agentFor("claude-opus-5-5", "node", "grok"), QString("grok"));
+        QCOMPARE(handoff::agentFor("Grok-4.7"), QString("grok"));
+        QCOMPARE(handoff::continuationArgv("grok", "/x.md").first(), QString("grok"));
         const QStringList pi = handoff::continuationArgv("pi", "/x.md");
         QCOMPARE(pi.size(), 2);
         QCOMPARE(pi.first(), QString("pi"));
@@ -17848,16 +17897,21 @@ private slots:
     // asked for that, and presses Enter on its own afterwards.
     void handoffPastesItsPrompt_data() {
         QTest::addColumn<bool>("bracketed");
-        QTest::newRow("bracketed paste") << true;
-        QTest::newRow("plain") << false;
+        QTest::addColumn<QString>("agent");  // whose log the pane's hook names
+        QTest::newRow("bracketed paste") << true << "claude";
+        QTest::newRow("plain") << false << "claude";
+        QTest::newRow("from Grok to Grok") << true << "grok";
     }
     void handoffPastesItsPrompt() {
         QFETCH(bool, bracketed);
+        QFETCH(QString, agent);
         struct TestTerminalView : TerminalView {
             using TerminalView::classBegin;
             using TerminalView::componentComplete;
         };
         QTemporaryDir dir;
+        const auto home = qScopeGuard([old = qgetenv("HOME")] { qputenv("HOME", old); });
+        qputenv("HOME", QFile::encodeName(dir.path()));
         const QString got = dir.filePath("got");
         Automation automation;
         TestTerminalView view;
@@ -17871,6 +17925,12 @@ private slots:
         view.componentComplete();
         QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("READY"), 15000);
         view.applyDaemonAgentState({{"state", "done"}, {"changedAtMs", QDateTime::currentMSecsSinceEpoch()}});
+        if (agent == "grok") {
+            const QString log = dir.filePath(".grok/sessions/%2Ftmp/s1/updates.jsonl");
+            QVERIFY(QDir().mkpath(QFileInfo(log).path()));
+            automation.applyDaemonStateEvent({{"kind", "telemetry"}, {"paneId", "pane-handoff"}, {"agent", "grok"}, {"logPath", log},
+                                              {"telemetry", QJsonObject{{"model", "some-model"}}}});
+        }
 
         HandoffCoordinator handoffs(&automation);
         handoffs.setConfiguredPrompt("Dump to {path} now.");
@@ -17903,6 +17963,8 @@ private slots:
         written.close();
         QSignalSpy opened(&handoffs, &HandoffCoordinator::openSession);
         QTRY_COMPARE_WITH_TIMEOUT(opened.size(), 1, 15000);
+        QCOMPARE(opened.first().at(1).toStringList(), handoff::continuationArgv(agent, handoff));
+        QCOMPARE(opened.first().at(1).toStringList().first(), agent);
         QCOMPARE(view.agentState(), QString("done"));
         QCOMPARE(alerts.size(), 0);
     }
@@ -17922,6 +17984,9 @@ private slots:
         handoffs.start("pane-stopped", "tab");  // a kept one would make this silent
         QCOMPARE(alerts.size(), 2);
         QCOMPARE(alerts.last().first().toString(), QString("No agent is running in this pane"));
+        QVERIFY(alerts.last().at(1).toString().contains("Grok"));
+        handoffs.start("no-such-pane", "tab");  // no agent there at all
+        QVERIFY(alerts.last().at(1).toString().contains("Grok"));
     }
 
     void handoffWaitMachine() {

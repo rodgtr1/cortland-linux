@@ -64,3 +64,25 @@ Point the Swift parser's Claude/Codex roots at `home/.claude/projects` and
 `home/.codex/sessions`, parse, and assert each result against `expected.json`.
 Assert `cwd`/`repo` only where `cwd_recovery == "in-record"`; for `ambiguous`,
 assert everything except cwd/repo.
+
+## Grok
+
+`grok-home/` is a second fake `$HOME`, with Grok's sessions alone: Linux only, and
+not part of `expected.json`. `tests/sessionrecall_tests.cpp` says what each must
+give. The lines follow Grok 1.0.116's own description of its files; they weren't
+copied from a real session. Text that must never show has `SECRET` in it.
+
+| Session (last digits) | Edge case |
+|---|---|
+| `…1` | Normal: a thought, tool calls with output, hooks, three prompts, the system prompt beside it |
+| `…2` | No `generated_title`: `session_summary` |
+| `…3` | Neither: the first prompt |
+| `…4` | Nobody typed a prompt: not listed |
+| `…5` | A prompt and an answer in several chunks, with other lines among them |
+| `…6` | A half-written last line |
+| `…7`, `…8` | No `summary.json`; a broken one |
+| `…9` | A folder with spaces and non-ASCII letters |
+| `…10` | `grok -p`, with a subagent |
+| `…11` | That subagent's, under another folder: folds into `…10` |
+| `…12` | A subagent's whose parent is gone: not listed |
+| `…13` | A fork of `…10`: listed |

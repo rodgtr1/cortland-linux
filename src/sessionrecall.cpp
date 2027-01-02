@@ -120,19 +120,21 @@ void LiveTitleQueue::request(const QString& logPath, Agent agent) {
     if (const auto it = m_titles.constFind(logPath); it != m_titles.constEnd()) {
         const QString t = *it;
         QMetaObject::invokeMethod(this, [this, logPath, t] { emit titled(logPath, t); }, Qt::QueuedConnection);
-        return;
+        if (agent != Agent::Grok) return;
     }
     if (m_inFlight.contains(logPath)) return;
     m_inFlight.insert(logPath);
     m_pool->start([this, logPath, agent] {
         QString title;
-        if (const auto record = scanner::parse({logPath, agent}))
-            title = detail::leftGraphemes(record->aiTitle, kMaxTitleChars).trimmed();
+        if (agent == Agent::Grok) title = scanner::grokTitle(logPath);
+        else if (const auto record = scanner::parse({logPath, agent})) title = record->aiTitle;
+        title = detail::leftGraphemes(title, kMaxTitleChars).trimmed();
         QMetaObject::invokeMethod(
             this,
             [this, logPath, title] {
                 m_inFlight.remove(logPath);
-                if (title.isEmpty()) return;  // nothing yet: a later turn asks again
+                // Nothing yet: a later turn asks again. Or the one already told.
+                if (title.isEmpty() || m_titles.value(logPath) == title) return;
                 m_titles.insert(logPath, title);
                 emit titled(logPath, title);
             },

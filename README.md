@@ -32,9 +32,9 @@ and building from source.
   inbox](#agent-inbox)). It shows each agent's state (working,
   waiting for you, done), what it's doing ("Running tests · 6m", when it says)
   and which queue work it's for, context usage, and cost, under the pane's name
-  or a worker's role, else the agent's own title for the session (Claude Code
-  and Antigravity write one, and a Pi session has the name you give it), else
-  the tab's title.
+  or a worker's role, else the agent's own title for the session (Claude Code,
+  Antigravity and Grok write one, and a Pi session has the name you give it),
+  else the tab's title.
   `Ctrl+Shift+J` jumps to the next agent that needs you, and a desktop
   notification focuses that pane when you click it. A command that fails in a
   pane you aren't looking at joins the same cycle. What each closed tab's
@@ -80,7 +80,8 @@ and building from source.
   Uses your `gh` login; see [Pull requests](#pull-requests).
 - **Continue in Fresh Session** (right-click a tab): the agent writes a
   handoff file, and a new tab starts a fresh session of the same CLI that
-  picks up from it. The original tab is left alone.
+  picks up from it. Works with Claude Code, Codex, Pi, Antigravity and Grok. The
+  original tab is left alone.
 - **Worktrees and git in one panel.** The Changes panel (Ctrl+Shift+G) lists
   the repository's worktrees with each one's agent, changed files, checks and
   PR. It shows the focused pane's; click another to see its files, stage,
@@ -291,8 +292,8 @@ and building from source.
   Markdown reader. Formatters run in a sandbox with no network, and can't
   change files. Unsaved edits to local files survive a crash: open the file
   again to recover or discard them.
-- **Session Recall** (`Ctrl+Shift+S`): search past Claude, Codex, Pi, and
-  Antigravity sessions, most recently used first. Each shows the last thing
+- **Session Recall** (`Ctrl+Shift+S`): search past Claude, Codex, Pi,
+  Antigravity, and Grok sessions, most recently used first. Each shows the last thing
   you asked; arrow through them to read their last few exchanges beside the
   list, and resume one in the right directory, or go to it where it's still
   running. A session is listed under the agent's own title; one without (Codex

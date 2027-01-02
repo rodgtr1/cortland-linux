@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -81,9 +82,113 @@ QString agyUserText(const QString& content) {
 }
 
 QDateTime lineTime(const QJsonObject& object) {
+    if (isGrokLine(object)) {
+        // Since the epoch, in microseconds and whole seconds; older logs have
+        // only the second.
+        const QJsonValue us = object.value(QLatin1String("timestamp_us")), secs = object.value(QLatin1String("timestamp"));
+        const double ms = us.isDouble() ? us.toDouble() / 1000 : secs.toDouble() * 1000;
+        // Up to the year 9999: anything else isn't a time.
+        return ms > 0 && ms < 253402300800000.0 ? QDateTime::fromMSecsSinceEpoch(qint64(ms), QTimeZone::UTC) : QDateTime();
+    }
     QString raw = object.value(QLatin1String("timestamp")).toString();
     if (raw.isEmpty()) raw = object.value(QLatin1String("created_at")).toString();  // agy
     return scanner::parseTimestamp(raw);
+}
+
+QString askedFor(const QString& text) {
+    // "/compact", "/model opus"; not "/home/me/shot.png what is this?".
+    static const QRegularExpression slashCommand(QStringLiteral("^/[A-Za-z][\\w:.-]*(\\s|$)"));
+    const QString trimmed = text.trimmed();
+    return isWrapper(collapse(trimmed)) || slashCommand.match(trimmed).hasMatch() ? QString() : trimmed;
+}
+
+bool isGrokLine(const QJsonObject& object) {
+    return object.value(QLatin1String("params")).toObject().value(QLatin1String("update")).isObject();
+}
+
+void GrokTurns::add(const QJsonObject& line) {
+    const QJsonObject update = line.value(QLatin1String("params")).toObject().value(QLatin1String("update")).toObject();
+    const QString kind = update.value(QLatin1String("sessionUpdate")).toString();
+    const bool user = kind == QLatin1String("user_message_chunk");
+    if (user || kind == QLatin1String("agent_message_chunk")) {
+        const QJsonObject meta = update.value(QLatin1String("_meta")).toObject();
+        // Prompts Grok sends itself, as when a background task ends.
+        auto marked = [&meta](const char* key) {
+            const QJsonValue v = meta.value(QLatin1String(key));
+            return !v.isUndefined() && !v.isNull() && v != QJsonValue(false);
+        };
+        if (user && (marked("syntheticPrompt") || marked("hideFromScrollback"))) return finish();
+        const QJsonValue index = meta.value(QLatin1String("promptIndex"));
+        const std::optional<double> prompt = user && index.isDouble() ? std::optional(index.toDouble()) : std::nullopt;
+        const transcript::Role role = user ? transcript::Role::User : transcript::Role::Assistant;
+        if (!m_open || m_role != role || m_prompt != prompt) {
+            finish();
+            m_open = true;
+            m_role = role;
+            m_prompt = prompt;
+            m_when = lineTime(line);
+        } else if (m_backwards) {
+            m_when = lineTime(line);
+        }
+        const QJsonObject content = update.value(QLatin1String("content")).toObject();
+        const QString text = content.value(QLatin1String("text")).toString();
+        m_pieces << text;
+        const QString type = content.value(QLatin1String("type")).toString();
+        if (user && (!text.trimmed().isEmpty() || (!type.isEmpty() && type != QLatin1String("text")))) prompted = true;
+        return;
+    }
+    const bool call = kind == QLatin1String("tool_call");
+    // What else is logged while a message is being written, such as a hook or
+    // news of an earlier tool call, doesn't end it.
+    if (call || kind == QLatin1String("agent_thought_chunk") || kind == QLatin1String("turn_completed")) finish();
+    if (m_backwards || (!call && kind != QLatin1String("tool_call_update"))) return;
+    const QString title = update.value(QLatin1String("title")).toString().trimmed();
+    if (title.isEmpty()) return;
+    const QString id = update.value(QLatin1String("toolCallId")).toString();
+    if (const auto known = m_tools.constFind(id); !id.isEmpty() && known != m_tools.constEnd()) {
+        turns[*known].text = title;
+        return;
+    }
+    // One whose call had no title is shown where it got one.
+    if (!call) finish();
+    m_tools.insert(id, turns.size());
+    turns.append({transcript::Role::Tool, title, lineTime(line)});
+}
+
+void GrokTurns::finish() {
+    if (!m_open) return;
+    m_open = false;
+    if (m_backwards) std::reverse(m_pieces.begin(), m_pieces.end());
+    const QString text = m_pieces.join(QString()).trimmed();
+    m_pieces.clear();
+    if (!text.isEmpty()) turns.append({m_role, text, m_when});
+}
+
+bool mayMatterToGrokMessages(const QByteArray& line) {
+    // Quotes inside a JSON string are escaped, so these are whole values.
+    for (const char* kind : {"\"agent_message_chunk\"", "\"user_message_chunk\"", "\"agent_thought_chunk\"", "\"tool_call\"",
+                             "\"turn_completed\""})
+        if (line.contains(kind)) return true;
+    return false;
+}
+
+void forEachGrokMessageFromEnd(const QString& path, qint64 byteBudget,
+                               const std::function<bool(const transcript::Turn&)>& handle) {
+    GrokTurns log(true);
+    bool more = true;
+    auto passOn = [&] {
+        for (const transcript::Turn& t : std::exchange(log.turns, {}))
+            if (more) more = handle(t);
+        return more;
+    };
+    forEachLineFromEnd(path, scanner::kMaxBytesPerLine, byteBudget, [&](const QByteArray& line) {
+        if (!mayMatterToGrokMessages(line)) return true;
+        if (const auto object = jsonObject(line)) log.add(*object);
+        return passOn();
+    });
+    if (!more) return;
+    log.finish();
+    passOn();
 }
 
 QString typedPrompt(const QJsonObject& object, Agent agent) {
@@ -149,11 +254,10 @@ QString typedPrompt(const QJsonObject& object, Agent agent) {
             addContent(message.value(QLatin1String("content")));
         break;
     }
+    case Agent::Grok:
+        break;  // a prompt can be in several lines: see GrokTurns
     }
-    const QString text = pieces.join(QLatin1Char('\n'));
-    // "/compact", "/model opus"; not "/home/me/shot.png what is this?".
-    static const QRegularExpression slashCommand(QStringLiteral("^/[A-Za-z][\\w:.-]*(\\s|$)"));
-    return slashCommand.match(text).hasMatch() ? QString() : text;
+    return askedFor(pieces.join(QLatin1Char('\n')));
 }
 
 } // namespace detail
@@ -169,6 +273,7 @@ QString agentName(Agent agent) {
     case Agent::Codex: return QStringLiteral("codex");
     case Agent::Agy: return QStringLiteral("agy");
     case Agent::Pi: return QStringLiteral("pi");
+    case Agent::Grok: return QStringLiteral("grok");
     }
     return {};
 }
@@ -179,6 +284,7 @@ QString agentLabel(Agent agent) {
     case Agent::Codex: return QStringLiteral("Codex");
     case Agent::Agy: return QStringLiteral("Antigravity");
     case Agent::Pi: return QStringLiteral("Pi");
+    case Agent::Grok: return QStringLiteral("Grok");
     }
     return {};
 }
@@ -188,6 +294,7 @@ std::optional<Agent> agentFromName(const QString& name) {
     if (name == QLatin1String("codex")) return Agent::Codex;
     if (name == QLatin1String("agy")) return Agent::Agy;
     if (name == QLatin1String("pi")) return Agent::Pi;
+    if (name == QLatin1String("grok")) return Agent::Grok;
     return std::nullopt;
 }
 
@@ -214,6 +321,7 @@ QStringList Record::resumeArgv() const {
     case Agent::Codex: return {QStringLiteral("codex"), QStringLiteral("resume"), resumeId};
     case Agent::Agy: return {QStringLiteral("agy"), QStringLiteral("--conversation"), resumeId};
     case Agent::Pi: return {QStringLiteral("pi"), QStringLiteral("--session"), resumeId};
+    case Agent::Grok: return {QStringLiteral("grok"), QStringLiteral("--resume"), resumeId};
     }
     return {};
 }
@@ -258,6 +366,78 @@ QVariantMap Record::toVariantMap() const {
 
 namespace {
 
+// Grok's log, in the session's own folder.
+const QString kGrokLog = QStringLiteral("/updates.jsonl");
+
+// What the summary.json beside a Grok log says of the session; empty fields
+// when it's missing, broken, or doesn't say.
+struct GrokSummary {
+    QString id, cwd, title, kind;
+    QDateTime created, lastActive;
+};
+
+QString grokSummaryPath(const QString& logPath) {
+    return logPath.section(QLatin1Char('/'), 0, -2) + QStringLiteral("/summary.json");
+}
+
+GrokSummary grokSummary(const QString& logPath) {
+    const QString path = grokSummaryPath(logPath);
+    // Only the plain file Grok writes: a link leads elsewhere, and a pipe
+    // would keep the reader waiting.
+    QFile f(path);
+    if (const QFileInfo info(path); !info.isFile() || info.isSymLink() || !f.open(QIODevice::ReadOnly)) return {};
+    const QJsonObject o = QJsonDocument::fromJson(f.read(scanner::kMaxBytesPerLine)).object();
+    const QJsonObject info = o.value(QLatin1String("info")).toObject();
+    GrokSummary s{info.value(QLatin1String("id")).toString(), info.value(QLatin1String("cwd")).toString(),
+                  collapse(o.value(QLatin1String("generated_title")).toString()),
+                  o.value(QLatin1String("session_kind")).toString(),
+                  scanner::parseTimestamp(o.value(QLatin1String("created_at")).toString()),
+                  scanner::parseTimestamp(o.value(QLatin1String("last_active_at")).toString())};
+    if (s.title.isEmpty()) s.title = collapse(o.value(QLatin1String("session_summary")).toString());
+    return s;
+}
+
+// Grok keeps a subagent's session among the person's, its task logged as a
+// prompt is. (`grok -p` is "headless", and a fork isn't marked so.)
+bool isGrokSubagent(const GrokSummary& s) { return s.kind == QLatin1String("subagent"); }
+
+// The log of the session that started the one logged at `logPath`, or empty.
+// Only the parent says so, in subagents/<the child's id>/meta.json, and it can
+// be under another working directory.
+QString grokParentLog(const QString& logPath) {
+    const QString root = logPath.section(QLatin1Char('/'), 0, -4);
+    const QString meta = QStringLiteral("/subagents/") + logPath.section(QLatin1Char('/'), -2, -2) + QStringLiteral("/meta.json");
+    const auto folders = QDir::Dirs | QDir::NoDotAndDotDot;
+    for (const QString& folder : QDir(root).entryList(folders, QDir::Name)) {
+        const QString dir = root + QLatin1Char('/') + folder + QLatin1Char('/');
+        for (const QString& id : QDir(dir).entryList(folders, QDir::Name)) {
+            QFile f(dir + id + meta);
+            if (!QFileInfo(f).isFile() || !f.open(QIODevice::ReadOnly)) continue;
+            // One copied along with a session names the first.
+            const QString parent = QJsonDocument::fromJson(f.read(scanner::kMaxBytesPerLine)).object()
+                                       .value(QLatin1String("parent_session_id")).toString();
+            if (parent.isEmpty() || parent == id) return dir + id + kGrokLog;
+        }
+    }
+    return {};
+}
+
+QString grokSessionId(const QString& logPath, const GrokSummary& summary) {
+    return summary.id.isEmpty() ? logPath.section(QLatin1Char('/'), -2, -2) : summary.id;
+}
+
+// The session that a subagent's belongs to: its parent's, or that one's if it is
+// a subagent's too. Empty when it can't be told.
+QString grokRootSession(QString logPath) {
+    for (int depth = 0; depth < 16; ++depth) {
+        logPath = grokParentLog(logPath);
+        if (logPath.isEmpty()) return {};
+        const GrokSummary summary = grokSummary(logPath);
+        if (!isGrokSubagent(summary)) return grokSessionId(logPath, summary);
+    }
+    return {};
+}
+
 // <sandboxes>/<workspace>/agy/<n>/.gemini/antigravity-cli
 const QString kSandboxAgyRoot = QStringLiteral("/.gemini/antigravity-cli");
 
@@ -296,7 +476,7 @@ bool isPlainFile(const QString& path) {
 Roots Roots::forHome(const QString& home) {
     return {home + QStringLiteral("/.claude/projects"), home + QStringLiteral("/.codex/sessions"),
             home + QStringLiteral("/.gemini/antigravity-cli"), home + QStringLiteral("/.pi/agent/sessions"),
-            pathutil::stateDir(home) + QStringLiteral("/sandbox-agents")};
+            pathutil::stateDir(home) + QStringLiteral("/sandbox-agents"), home + QStringLiteral("/.grok/sessions")};
 }
 
 std::optional<Agent> agentForLog(const QString& path, const Roots& roots) {
@@ -309,10 +489,13 @@ std::optional<Agent> agentForLog(const QString& path, const Roots& roots) {
     const std::pair<QString, Agent> all[] = {{roots.claudeProjects, Agent::Claude},
                                              {roots.codexSessions, Agent::Codex},
                                              {roots.agyRoot, Agent::Agy},
-                                             {roots.piSessions, Agent::Pi}};
+                                             {roots.piSessions, Agent::Pi},
+                                             {roots.grokSessions, Agent::Grok}};
     for (const auto& [root, agent] : all) {
         const QString r = QFileInfo(root).canonicalFilePath();
-        if (!r.isEmpty() && resolved.startsWith(r + QLatin1Char('/'))) return agent;
+        if (r.isEmpty() || !resolved.startsWith(r + QLatin1Char('/'))) continue;
+        if (agent == Agent::Grok && !resolved.endsWith(kGrokLog)) return std::nullopt;
+        return agent;
     }
     for (const QString& root : sandboxAgyRoots(roots.agySandboxes))
         if (resolved.startsWith(QFileInfo(root).canonicalFilePath() + QLatin1Char('/'))) return Agent::Agy;
@@ -520,6 +703,7 @@ bool mayHoldPrompt(const QByteArray& line, Agent agent) {
     case Agent::Codex: return line.contains("\"user_message\"") || line.contains("\"user\"");
     case Agent::Agy: return line.contains("\"USER_EXPLICIT\"");
     case Agent::Pi: return line.contains("\"user\"");
+    case Agent::Grok: return line.contains("\"user_message_chunk\"");
     }
     return true;
 }
@@ -527,6 +711,21 @@ bool mayHoldPrompt(const QByteArray& line, Agent agent) {
 // Fills in lastPrompt and lastActivity, reading back from the end of the log.
 void findLastPrompt(Record& r) {
     bool found = false;
+    // The last one stands unless it is short and an earlier one isn't.
+    auto take = [&](const QString& prompt, const QDateTime& when) {
+        if (!found) r.lastActivity = when;
+        if (!found || (!isSubstantial(r.lastPrompt) && isSubstantial(prompt)))
+            r.lastPrompt = detail::leftGraphemes(prompt, 200);
+        found = true;
+    };
+    if (r.agent == Agent::Grok) {
+        detail::forEachGrokMessageFromEnd(r.logPath, kMaxLastPromptBytes, [&](const transcript::Turn& t) {
+            if (t.role != transcript::Role::User) return true;
+            if (const QString prompt = collapse(detail::askedFor(t.text)); !prompt.isEmpty()) take(prompt, t.when);
+            return !isSubstantial(r.lastPrompt);
+        });
+        return;
+    }
     forEachLineFromEnd(r.logPath, kMaxBytesPerLine, kMaxLastPromptBytes, [&](const QByteArray& line) {
         // A prompt that doesn't say when it was sent takes the time of the
         // closest line before it that does.
@@ -536,13 +735,7 @@ void findLastPrompt(Record& r) {
         if (!object) return true;
         if (needsTime) r.lastActivity = detail::lineTime(*object);
         const QString prompt = collapse(detail::typedPrompt(*object, r.agent));
-        if (!prompt.isEmpty()) {
-            if (!found) r.lastActivity = detail::lineTime(*object);
-            // The last one stands unless it is short and an earlier one isn't.
-            if (!found || (!isSubstantial(r.lastPrompt) && isSubstantial(prompt)))
-                r.lastPrompt = detail::leftGraphemes(prompt, 200);
-            found = true;
-        }
+        if (!prompt.isEmpty()) take(prompt, detail::lineTime(*object));
         return !(r.lastActivity.isValid() && isSubstantial(r.lastPrompt));
     });
 }
@@ -694,6 +887,7 @@ QString buildResumeCommand(Agent agent, const QString& resumeId, const QString& 
     case Agent::Codex: verb = QStringLiteral("codex resume"); break;
     case Agent::Agy: verb = QStringLiteral("agy --conversation"); break;
     case Agent::Pi: verb = QStringLiteral("pi --session"); break;
+    case Agent::Grok: verb = QStringLiteral("grok --resume"); break;
     }
     const QString command = verb + QLatin1Char(' ') + shellQuoted(resumeId);
     // With no known cwd the person has to cd there themselves.
@@ -884,12 +1078,58 @@ std::optional<Record> parsePiSession(const QString& path) {
     return r;
 }
 
+QString grokTitle(const QString& path) { return grokSummary(path).title; }
+
+std::optional<Record> parseGrokSession(const QString& path) {
+    detail::GrokTurns log;
+    std::optional<QString> title;
+    QDateTime timestamp;
+    qsizetype seen = 0;
+    auto findTitle = [&] {
+        for (; seen < log.turns.size() && !title; ++seen)
+            if (const QString text = collapse(log.turns[seen].text);
+                log.turns[seen].role == transcript::Role::User && !isWrapper(text))
+                title = text;
+    };
+    // No cap on the lines: an answer takes many, so the first prompt that counts
+    // can be far in. Only those that can matter are parsed.
+    const bool opened = forEachLine(path, kMaxBytesPerLine, [&](const QByteArray& line, qint64, bool truncated) {
+        if (truncated || (timestamp.isValid() && !detail::mayMatterToGrokMessages(line))) return true;
+        const auto object = detail::jsonObject(line);
+        if (!object) return true;
+        if (!timestamp.isValid()) timestamp = detail::lineTime(*object);
+        log.add(*object);
+        findTitle();
+        return !title;
+    });
+    if (!opened) return std::nullopt;
+    log.finish();
+    findTitle();
+    if (!log.prompted) return std::nullopt;
+
+    const GrokSummary summary = grokSummary(path);
+    const QString id = grokSessionId(path, summary);
+    // A subagent's joins its parent's session, as agy's does; with no parent to
+    // be found it's left out, never shown as the person's.
+    const bool isRoot = !isGrokSubagent(summary);
+    const QString session = isRoot ? id : grokRootSession(path);
+    if (session.isEmpty()) return std::nullopt;
+    if (summary.created.isValid()) timestamp = summary.created;
+    if (!timestamp.isValid()) timestamp = fileModificationDate(path);
+    Record r = makeRecord(Agent::Grok, summary.cwd, session, id, timestamp, title, summary.title, path, isRoot);
+    if (!isRoot) return r;  // its prompts are the agent's
+    findLastPrompt(r);
+    if (!r.lastActivity.isValid()) r.lastActivity = summary.lastActive;
+    return r;
+}
+
 std::optional<Record> parse(const DiscoveredLog& log) {
     switch (log.agent) {
     case Agent::Claude: return parseClaudeSession(log.path);
     case Agent::Codex: return parseCodexRollout(log.path);
     case Agent::Agy: return parseAgyTranscript(log.path);
     case Agent::Pi: return parsePiSession(log.path);
+    case Agent::Grok: return parseGrokSession(log.path);
     }
     return std::nullopt;
 }
@@ -926,13 +1166,21 @@ QList<DiscoveredLog> discoverLogs(const Roots& roots) {
         for (const QString& id : visibleEntries(root + QStringLiteral("/brain"), QDir::Dirs | QDir::NoSymLinks))
             if (const QString p = root + QStringLiteral("/brain/") + id + transcript; isPlainFile(p)) logs.append({p, Agent::Agy});
     addFolders(roots.piSessions, Agent::Pi);
+    // A folder for each working directory, and in it one for each session.
+    if (!roots.grokSessions.isEmpty()) {
+        for (const QString& folder : visibleEntries(roots.grokSessions, QDir::Dirs)) {
+            const QString dir = roots.grokSessions + QLatin1Char('/') + folder;
+            for (const QString& id : visibleEntries(dir, QDir::Dirs))
+                if (const QString p = dir + QLatin1Char('/') + id + kGrokLog; QFileInfo(p).isFile()) logs.append({p, Agent::Grok});
+        }
+    }
     return logs;
 }
 
 } // namespace scanner
 
 HeldLog findConversation(const QString& conversation, const Roots& roots) {
-    static const QRegularExpression valid(QStringLiteral("^(claude|codex|agy):([A-Za-z0-9][A-Za-z0-9._-]{0,127})$"));
+    static const QRegularExpression valid(QStringLiteral("^(claude|codex|agy|grok):([A-Za-z0-9][A-Za-z0-9._-]{0,127})$"));
     const auto m = valid.match(conversation);
     if (!m.hasMatch()) return {};
     const Agent agent = *agentFromName(m.captured(1));
@@ -940,14 +1188,16 @@ HeldLog findConversation(const QString& conversation, const Roots& roots) {
     QStringList under;
     if (agent == Agent::Claude) under << roots.claudeProjects;
     else if (agent == Agent::Codex) under << roots.codexSessions;
+    else if (agent == Agent::Grok) under << roots.grokSessions;
     else under << roots.agyRoot << sandboxAgyRoots(roots.agySandboxes);
     for (const scanner::DiscoveredLog& log : scanner::discoverLogs(roots)) {
         if (log.agent != agent) continue;
         const QString file = log.path.section(QLatin1Char('/'), -1);
         const bool named = agent == Agent::Claude  ? file == id + QStringLiteral(".jsonl")
                            : agent == Agent::Codex ? file.endsWith(QLatin1Char('-') + id + QStringLiteral(".jsonl"))
+                           : agent == Agent::Grok  ? log.path.section(QLatin1Char('/'), -2, -2) == id
                                                    : log.path.section(QLatin1Char('/'), -4, -4) == id;
-        if (!named) continue;
+        if (!named || (agent == Agent::Grok && isGrokSubagent(grokSummary(log.path)))) continue;
         const int fd = ::open(QFile::encodeName(log.path).constData(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
         HeldLog held{std::shared_ptr<int>(new int(fd), [](int* p) { ::close(*p); delete p; }), agent, log.path};
@@ -969,6 +1219,7 @@ QString conversationFolder(const HeldLog& log) {
         const qsizetype at = log.logPath.indexOf(kSandboxAgyRoot + QStringLiteral("/brain/"));
         return at < 0 ? QString() : sandboxWorkspace(log.logPath.left(at + kSandboxAgyRoot.size()));
     }
+    if (log.agent == Agent::Grok) return grokSummary(log.logPath).cwd;
     QString cwd;
     int lines = 0;
     forEachLine(log.path(), scanner::kMaxBytesPerLine, [&](const QByteArray& line, qint64, bool) {
@@ -1126,7 +1377,10 @@ QList<Record> refresh(const Roots& roots, const QString& cachePath) {
 
     QList<Entry> entries;
     for (const scanner::DiscoveredLog& log : scanner::discoverLogs(roots)) {
-        const auto mtime = modificationTimeNs(log.path);
+        auto mtime = modificationTimeNs(log.path);
+        // Grok can write the title, or the person change it, after the log.
+        if (log.agent == Agent::Grok && mtime)
+            mtime = std::max(*mtime, modificationTimeNs(grokSummaryPath(log.path)).value_or(0));
         if (mtime) {
             const auto cached = byPath.constFind(log.path);
             if (cached != byPath.constEnd() && cached->mtimeNs == *mtime) {

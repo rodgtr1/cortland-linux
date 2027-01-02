@@ -1,0 +1,8 @@
+{
+  "subagent_id": "01a2d3f4-0000-7000-8000-000000000011",
+  "child_session_id": "01a2d3f4-0000-7000-8000-000000000011",
+  "parent_session_id": "01a2d3f4-0000-7000-8000-000000000010",
+  "subagent_type": "general-purpose",
+  "description": "Count the tests",
+  "status": "completed"
+}
