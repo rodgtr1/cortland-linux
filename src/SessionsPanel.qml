@@ -140,7 +140,7 @@ Popup {
                     delegate: Rectangle {
                         required property var modelData
                         readonly property bool on: recall.agentFilter === modelData.key
-                        // Closer together where all six and Deep barely fit.
+                        // Closer together, and agy by its short name, where all six and Deep barely fit.
                         width: filterLabel.implicitWidth + (panel.width < 400 ? 8 : 16)
                         height: 26
                         radius: Math.min(4, appTheme.radius)
@@ -148,7 +148,7 @@ Popup {
                         Label {
                             id: filterLabel
                             anchors.centerIn: parent
-                            text: modelData.label
+                            text: panel.width < 400 && modelData.key === "agy" ? "Agy" : modelData.label
                             color: parent.on ? appTheme.accent : appTheme.foreground
                             opacity: parent.on ? 1 : 0.7
                             font.pixelSize: 12
