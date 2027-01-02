@@ -30,6 +30,7 @@ HEADERS += \
     ../../src/agentstate.h \
     ../../src/approvals.h \
     ../../src/config.h \
+    ../../src/buildid.h \
     ../../src/daemonprotocol.h \
     ../../src/droppaths.h \
     ../../src/gitbranch.h \
@@ -69,6 +70,7 @@ HEADERS += \
     ../telemetrycore.h
 
 SOURCES += \
+    ../../src/buildid.cpp \
     ../../src/sandboxproxy.cpp \
     ../../src/streamscanner.cpp \
     main.cpp \

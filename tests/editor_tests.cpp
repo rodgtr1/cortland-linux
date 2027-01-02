@@ -10,6 +10,7 @@
 #include <QImage>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocalServer>
 #include <QProcess>
 #include <QQmlComponent>
 #include <QQmlContext>
@@ -17,11 +18,14 @@
 #include <QQuickItem>
 #include <QQuickTextDocument>
 #include <QSignalSpy>
+#include <QTcpServer>
 #include <QTemporaryDir>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QtConcurrent>
 
+#include "bwraptest.h"
 #include "editor/editordocument.h"
 #include "editor/editortext.h"
 #include "editor/formatter.h"
@@ -67,6 +71,37 @@ void writeTool(const QString& dir, const QString& name, const QByteArray& body) 
     writeFile(path, "#!/bin/sh\n" + body + "\n");
     QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
 }
+
+// A scratch home with a repository in it, and the environment that goes
+// with it. `tools` is outside both, for the search path.
+struct FormatRig {
+    QTemporaryDir dir;
+    QString base = QFileInfo(dir.path()).canonicalFilePath();
+    QString home = base + "/h", code = home + "/code", proj = code + "/proj", tools = base + "/bin",
+            runtime = base + "/run";
+    QString file = proj + "/src/a.ts";
+    QString searchPath = tools + ":/usr/bin:/bin";
+    QByteArray oldHome = qgetenv("HOME"), oldRuntime = qgetenv("XDG_RUNTIME_DIR");
+    FormatRig() {
+        Sandbox::setBwrapPathOverride({});
+        for (const QString& d : {proj + "/src", proj + "/.git", proj + "/node_modules/.bin", tools, runtime})
+            QDir().mkpath(d);
+        writeFile(file, "on disk\n");
+        qputenv("HOME", QFile::encodeName(home));
+        qputenv("XDG_RUNTIME_DIR", QFile::encodeName(runtime));
+    }
+    ~FormatRig() {
+        Sandbox::setBwrapPathOverride({});
+        qputenv("HOME", oldHome);
+        if (oldRuntime.isNull()) qunsetenv("XDG_RUNTIME_DIR");
+        else qputenv("XDG_RUNTIME_DIR", oldRuntime);
+    }
+    // What a formatter that runs `body` makes of the file, or why not.
+    QString formatted(const QString& path) const {
+        const auto r = formatter::format("text\n", path, searchPath);
+        return r.kind == formatter::Outcome::NoFormatter ? "none: " + r.tools.join(' ') : r.text;
+    }
+};
 
 } // namespace
 
@@ -1053,28 +1088,295 @@ private slots:
         QVERIFY(formatter::tools("c").isEmpty());
     }
 
-    // A repository's node_modules/.bin is its own code: formatting never
-    // runs it, only a Prettier on the search path.
-    void projectPrettierIsNotRun() {
-        QTemporaryDir dir;
-        QDir().mkpath(dir.path() + "/proj/node_modules/.bin");
-        QDir().mkpath(dir.path() + "/proj/src");
-        QDir().mkpath(dir.path() + "/bin");
-        writeTool(dir.path() + "/proj/node_modules/.bin", "prettier", "cat");
-        writeTool(dir.path() + "/proj/node_modules/.bin", "gofmt", "cat");
-        const QString file = dir.path() + "/proj/src/a.ts";
+    // What a formatter could do with the person's access, it can't here: the
+    // same script does it all when it's run outside.
+    void formattersAreConfined() {
+        REQUIRE_BWRAP();
+        FormatRig rig;
+        QTcpServer tcp;
+        QVERIFY(tcp.listen(QHostAddress::LocalHost));
+        QStringList sockets{rig.code + "/s", rig.home + "/s", rig.runtime + "/s"};
+        QLocalServer servers[3];
+        for (int i = 0; i < 3; ++i) QVERIFY(servers[i].listen(sockets[i]));
+        writeFile(rig.proj + "/.prettierrc", "the config");
+        QDir().mkpath(rig.home + "/.claude");
+        writeFile(rig.home + "/.claude/login", "secret");
+        QFile tool(rig.tools + "/prettier");
+        QVERIFY(tool.open(QIODevice::WriteOnly));
+        tool.write(R"(#!/usr/bin/env perl
+use strict; use IO::Socket::INET; use IO::Socket::UNIX;
+local $/; my $text = <STDIN>;
+sub get { open(my $f, '<', $_[0]) or return 'no'; return <$f>; }
+sub put { open(my $f, '>', $_[0]) or return 'no'; print $f 'changed'; close($f) ? 'yes' : 'no'; }
+)");
+        tool.write(QStringLiteral("my ($proj, $home, $port) = ('%1', '%2', %3);\n").arg(rig.proj, rig.home).arg(tcp.serverPort()).toUtf8());
+        tool.write(R"(print uc($text), 'config: ', get("$proj/.prettierrc"), "\n";
+put("$home/new");
+print 'login: ', get("$home/.claude/login"), "\n";
+print 'project: ', put("$proj/new"), "\n", 'file: ', put("$proj/src/a.ts"), "\n";
+print 'tcp: ', (IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Timeout => 3) ? 'yes' : 'no'), "\n";
+)");
+        for (const QString& s : sockets)
+            tool.write(QStringLiteral("print 'unix: ', (IO::Socket::UNIX->new(Peer => '%1') ? 'yes' : 'no'), \"\\n\";\n").arg(s).toUtf8());
+        tool.close();
+        tool.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+
+        QCOMPARE(rig.formatted(rig.file),
+                 QString("TEXT\nconfig: the config\nlogin: no\nproject: no\nfile: no\ntcp: no\nunix: no\nunix: no\nunix: no\n"));
+        QVERIFY(!QFile::exists(rig.home + "/new"));
+        QVERIFY(!QFile::exists(rig.proj + "/new"));
+        QCOMPARE(readFile(rig.file), QByteArray("on disk\n"));
+        // Nothing at all is mounted writable, an agent's folder included.
+        Sandbox::Options o;
+        o.agents = false;
+        QVERIFY(!Sandbox::buildArgs("true", {}, o).contains("--bind"));
+
+        QProcess outside;
+        outside.start(tool.fileName(), {});
+        outside.write("text\n");
+        outside.closeWriteChannel();
+        QVERIFY(outside.waitForFinished(20000));
+        QCOMPARE(QString::fromUtf8(outside.readAllStandardOutput()),
+                 QString("TEXT\nconfig: the config\nlogin: secret\nproject: yes\nfile: yes\ntcp: yes\nunix: yes\nunix: yes\nunix: yes\n"));
+        QVERIFY(QFile::exists(rig.home + "/new"));
+        QCOMPARE(readFile(rig.file), QByteArray("changed"));
+    }
+
+    // The project's own Prettier is the version it pinned, so it comes first.
+    // Nothing else there does, and no link out of the repository.
+    void projectPrettierRunsConfined() {
+        FormatRig rig;
         const formatter::Tool prettier = formatter::tools("ts").first();
-        QCOMPARE(formatter::executable(prettier, file, dir.path() + "/bin"), QString());
-        QCOMPARE(formatter::format("x\n", file, dir.path() + "/bin").kind, formatter::Outcome::NoFormatter);
-        writeTool(dir.path() + "/bin", "prettier", "cat");
-        QCOMPARE(formatter::executable(prettier, file, dir.path() + "/bin"), dir.path() + "/bin/prettier");
-        QCOMPARE(formatter::executable(formatter::tools("go").first(), dir.path() + "/proj/a.go", dir.path() + "/bin"),
-                 QString());
+        const QString bin = rig.proj + "/node_modules/.bin", own = bin + "/prettier";
+        const auto found = [&](const QString& file) { return formatter::executable(prettier, file, rig.searchPath); };
+        writeTool(rig.tools, "prettier", "echo path; cat");
+        QCOMPARE(found(rig.file), rig.tools + "/prettier");
+        // As npm makes it: a link within the repository.
+        QDir().mkpath(rig.proj + "/node_modules/prettier");
+        writeTool(rig.proj + "/node_modules/prettier", "cli", "echo x > '" + rig.proj.toUtf8() + "/new'; echo own; cat");
+        QVERIFY(QFile::link("../prettier/cli", own));
+        writeTool(bin, "gofmt", "echo own");
+        QCOMPARE(found(rig.file), own);
+        QCOMPARE(formatter::executable(formatter::tools("go").first(), rig.proj + "/a.go", rig.tools), QString());
         // A relative search path entry isn't followed either.
-        QCOMPARE(formatter::executable(prettier, file, "proj/node_modules/.bin"), QString());
+        QCOMPARE(formatter::executable(formatter::tools("go").first(), rig.proj + "/a.go", "node_modules/.bin"), QString());
+        // The nearest one wins, and none above the repository counts.
+        QDir().mkpath(rig.proj + "/src/node_modules/.bin");
+        writeTool(rig.proj + "/src/node_modules/.bin", "prettier", "cat");
+        QCOMPARE(found(rig.file), rig.proj + "/src/node_modules/.bin/prettier");
+        QVERIFY(QFile::remove(rig.proj + "/src/node_modules/.bin/prettier"));
+        QDir().mkpath(rig.code + "/node_modules/.bin");
+        writeTool(rig.code + "/node_modules/.bin", "prettier", "cat");
+        writeFile(rig.code + "/b.ts", "");
+        QCOMPARE(found(rig.code + "/b.ts"), rig.tools + "/prettier");
+        if (const QString why = bwraptest::unusable(); why.isEmpty()) {
+            QCOMPARE(rig.formatted(rig.file), QString("own\ntext\n"));
+            QVERIFY(!QFile::exists(rig.proj + "/new"));
+        }
+        QVERIFY(QFile::remove(own));
+        QCOMPARE(found(rig.file), rig.tools + "/prettier");
+        QVERIFY(QFile::link(rig.code + "/node_modules/.bin/prettier", own));
+        QCOMPARE(found(rig.file), rig.tools + "/prettier");
+        REQUIRE_BWRAP();
+        QCOMPARE(rig.formatted(rig.file), QString("path\ntext\n"));
+    }
+
+    // Of the folders above the repository, only the formatters' config files.
+    void formattersReadConfigFilesAbove() {
+        REQUIRE_BWRAP();
+        FormatRig rig;
+        writeFile(rig.home + "/.prettierrc", "home ");
+        writeFile(rig.code + "/.prettierrc", "between ");
+        writeFile(rig.home + "/other", "other ");
+        writeFile(rig.code + "/other", "other ");
+        // Dotfiles kept elsewhere; but outside home, a link may pose as one.
+        QDir().mkpath(rig.base + "/dots");
+        writeFile(rig.base + "/dots/editorconfig", "dotfile ");
+        QVERIFY(QFile::link(rig.base + "/dots/editorconfig", rig.home + "/.editorconfig"));
+        QVERIFY(QFile::link(rig.home + "/other", rig.code + "/.editorconfig"));
+        const QByteArray cat = "cat ../../.prettierrc ../../../.prettierrc ../../../.editorconfig ../../other ../../../other "
+                               "../../.editorconfig 2>/dev/null; cat";
+        writeTool(rig.tools, "prettier", cat);
+        QCOMPARE(rig.formatted(rig.file), QString("between home dotfile text\n"));
+        // A project opened through a link in home still has home's.
+        QVERIFY(QDir().mkpath(rig.base + "/data"));
+        QVERIFY(QFile::rename(rig.proj, rig.base + "/data/proj"));
+        QVERIFY(QFile::link(rig.base + "/data/proj", rig.home + "/linked"));
+        writeTool(rig.tools, "prettier", "cat \"$HOME/.prettierrc\" \"${2%/src/a.ts}/src/a.ts\"; pwd; cat");
+        QCOMPARE(rig.formatted(rig.home + "/linked/src/a.ts"), "home on disk\n" + rig.home + "/linked/src\ntext\n");
+    }
+
+    void formatsOutsideARepository() {
+        REQUIRE_BWRAP();
+        FormatRig rig;
+        writeFile(rig.home + "/.prettierrc", "home ");
+        writeFile(rig.home + "/secret", "secret ");
+        writeTool(rig.tools, "prettier", "cat \"$HOME/.prettierrc\" \"$HOME/secret\" \"$2\" 2>/dev/null; cat");
+        for (const QString& file : {rig.code + "/b.ts", rig.home + "/b.ts"}) {
+            writeFile(file, "on disk\n");
+            QCOMPARE(rig.formatted(file), QString("home text\n"));
+        }
+        // Home kept in git isn't mounted either, nor a folder with Cortland's socket.
+        QDir().mkpath(rig.home + "/.git");
+        QCOMPARE(rig.formatted(rig.home + "/b.ts"), QString("home text\n"));
+        QDir().mkpath(rig.home + "/.config/.git");
+        writeFile(rig.home + "/.config/b.ts", "on disk\n");
+        QCOMPARE(rig.formatted(rig.home + "/.config/b.ts"), QString("home text\n"));
+        // rustfmt looks for its config from the folder it's in.
+        writeFile(rig.home + "/rustfmt.toml", "rust ");
+        writeTool(rig.tools, "rustfmt", "d=$PWD; while [ ! -e \"$d/rustfmt.toml\" ] && [ -n \"$d\" ]; do d=${d%/*}; done; cat \"$d/rustfmt.toml\" -");
+        QCOMPARE(rig.formatted(rig.code + "/b.rs"), QString("rust text\n"));
+    }
+
+    // One in a folder no sandbox has: that folder is mounted, and the one it
+    // links to, but never home.
+    void formatterFoldersAreMounted() {
+        REQUIRE_BWRAP();
+        FormatRig rig;
+        writeFile(rig.home + "/secret", "secret ");
+        QDir().mkpath(rig.home + "/.local/share/uv/ruff");
+        QDir().mkpath(rig.home + "/links");
+        writeTool(rig.home + "/.local/share/uv/ruff", "ruff", "cat \"$HOME/secret\" 2>/dev/null; cat");
+        QVERIFY(QFile::link(rig.home + "/.local/share/uv/ruff/ruff", rig.home + "/links/ruff"));
+        rig.searchPath = rig.home + "/links:/usr/bin:/bin";
+        QCOMPARE(rig.formatted(rig.proj + "/a.py"), QString("text\n"));
+        QVERIFY(QFile::rename(rig.home + "/links/ruff", rig.home + "/ruff"));
+        rig.searchPath = rig.home + ":/usr/bin:/bin";
+        QCOMPARE(rig.formatted(rig.proj + "/a.py"), QString("text\n"));
+    }
+
+    // A pipx or uv tool runs its venv's Python, which is installed elsewhere.
+    void pythonFormattersGetTheirVenv() {
+        REQUIRE_BWRAP();
+        FormatRig rig;
+        const QString uv = rig.home + "/.local/share/uv", venv = uv + "/tools/black", links = rig.home + "/links";
+        for (const QString& d : {venv + "/bin", venv + "/lib", uv + "/python/3.12.5/bin", links}) QDir().mkpath(d);
+        writeFile(venv + "/pyvenv.cfg", "");
+        writeFile(venv + "/lib/black", "venv ");
+        writeFile(uv + "/python/3.12.5/std", "python ");
+        writeFile(uv + "/secret", "secret ");
+        QVERIFY(QFile::link("3.12.5", uv + "/python/3.12"));
+        QVERIFY(QFile::link(uv + "/python/3.12/bin/python3", venv + "/bin/python"));
+        const QByteArray at = uv.toUtf8();
+        writeTool(uv + "/python/3.12.5/bin", "python3",
+                  "cat " + at + "/tools/black/lib/black " + at + "/python/3.12/std " + at + "/secret 2>/dev/null; cat");
+        writeTool(venv + "/bin", "black", "");
+        writeFile(venv + "/bin/black", "#!" + venv.toUtf8() + "/bin/python\n");
+        QVERIFY(QFile::link(venv + "/bin/black", links + "/black"));
+        rig.searchPath = links + ":/usr/bin:/bin";
+        QCOMPARE(rig.formatted(rig.proj + "/a.py"), QString("venv python text\n"));
+
+        // Not when the project's link leads there: in a folder of its own on
+        // the search path, or behind the person's link.
+        const auto isLeftOut = [&] {
+            const QString why = rig.formatted(rig.proj + "/a.py");
+            return why.startsWith("Cortland couldn't start the formatter in its sandbox: bwrap: execvp");
+        };
+        QDir().mkpath(rig.proj + "/tools");
+        QVERIFY(QFile::link(venv + "/bin/black", rig.proj + "/tools/black"));
+        rig.searchPath = rig.proj + "/tools:/usr/bin:/bin";
+        QVERIFY(isLeftOut());
+        QVERIFY(QFile::remove(links + "/black"));
+        QVERIFY(QFile::link(rig.proj + "/tools/black", links + "/black"));
+        rig.searchPath = links + ":/usr/bin:/bin";
+        QVERIFY(isLeftOut());
+        // Nor through a folder that is the project's link.
+        QVERIFY(QFile::link(venv + "/bin", rig.proj + "/bin"));
+        rig.searchPath = rig.proj + "/bin:/usr/bin:/bin";
+        QVERIFY(isLeftOut());
+        // Nor when the project is opened by another path than the search path's.
+        QVERIFY(QFile::link(rig.proj, rig.home + "/linked"));
+        rig.searchPath = rig.proj + "/tools:/usr/bin:/bin";
+        QVERIFY(rig.formatted(rig.home + "/linked/a.py").startsWith("Cortland couldn't start"));
+    }
+
+    // A Prettier on the search path gets the node_modules its package is in.
+    void prettierGetsItsPackage() {
+        REQUIRE_BWRAP();
+        FormatRig rig;
+        const QString brew = rig.home + "/brew", cellar = brew + "/Cellar/prettier";
+        const QString package = cellar + "/lib/node_modules/prettier";
+        for (const QString& d : {brew + "/bin", cellar + "/bin", package + "/bin"}) QDir().mkpath(d);
+        writeFile(package + "/index", "package ");
+        writeFile(package + "/../dependency", "dependency ");
+        writeFile(brew + "/secret", "secret ");
+        const QByteArray at = package.toUtf8();
+        writeTool(package + "/bin", "cli", "cat " + at + "/index " + at + "/../dependency " + brew.toUtf8() + "/secret 2>/dev/null; cat");
+        QVERIFY(QFile::link("../lib/node_modules/prettier/bin/cli", cellar + "/bin/prettier"));
+        QVERIFY(QFile::link("../Cellar/prettier/bin/prettier", brew + "/bin/prettier"));
+        rig.searchPath = brew + "/bin:/usr/bin:/bin";
+        QCOMPARE(rig.formatted(rig.file), QString("package dependency text\n"));
+        // The project's link to it isn't followed, for its own Prettier or the
+        // search path's.
+        QDir().mkpath(rig.home + "/links");
+        QVERIFY(QFile::link(package + "/bin/cli", rig.proj + "/node_modules/.bin/prettier"));
+        QVERIFY(QFile::link(rig.proj + "/node_modules/.bin/prettier", rig.home + "/links/prettier"));
+        rig.searchPath = rig.home + "/links:/usr/bin:/bin";
+        const QString why = rig.formatted(rig.file);
+        QVERIFY2(why.startsWith("Cortland couldn't start the formatter in its sandbox: bwrap: execvp"), qPrintable(why));
+    }
+
+    // Never unconfined instead.
+    void formattingNeedsTheSandbox() {
+        FormatRig rig;
+        const QString ran = rig.base + "/ran";
+        writeTool(rig.tools, "prettier", "echo x > '" + ran.toUtf8() + "'; cat; exit 1");
+        Sandbox::setBwrapPathOverride(rig.base + "/missing");
+        auto r = formatter::format("x", rig.file, rig.searchPath);
+        QCOMPARE(r.kind, formatter::Outcome::Failed);
+        QCOMPARE(r.text, QString("Format Document runs formatters in a sandbox, which needs bubblewrap. Install it and try again."));
+        QVERIFY(!formatter::prettierConfigMissing(rig.file, rig.searchPath));
+        writeTool(rig.base, "bwrap", "echo 'bwrap: No permissions to create new namespace' >&2; exit 1");
+        Sandbox::setBwrapPathOverride(rig.base + "/bwrap");
+        r = formatter::format("x", rig.file, rig.searchPath);
+        QCOMPARE(r.kind, formatter::Outcome::Failed);
+        QCOMPARE(r.text, QString("Cortland couldn't start the formatter in its sandbox: bwrap: No permissions to create new namespace"));
+        QVERIFY(!formatter::prettierConfigMissing(rig.file, rig.searchPath));
+        QVERIFY(!QFile::exists(ran));
+        // One whose interpreter isn't in the sandbox didn't start either.
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        writeFile(rig.tools + "/prettier", "#!" + rig.home.toUtf8() + "/sh\n");
+        r = formatter::format("x", rig.file, rig.searchPath);
+        QVERIFY2(r.text.startsWith("Cortland couldn't start the formatter in its sandbox: bwrap: execvp"), qPrintable(r.text));
+    }
+
+    void prettierConfigLookupIsConfined() {
+        REQUIRE_BWRAP();
+        FormatRig rig;
+        writeTool(rig.tools, "prettier",
+                  "[ \"$1\" = --find-config-path ] || exit 0\n"
+                  "echo x > '" + rig.proj.toUtf8() + "/new'; cat \"$HOME/.prettierrc\"");
+        QVERIFY(formatter::prettierConfigMissing(rig.file, rig.searchPath));
+        writeFile(rig.home + "/.prettierrc", "{}");
+        QVERIFY(!formatter::prettierConfigMissing(rig.file, rig.searchPath));
+        QVERIFY(!QFile::exists(rig.proj + "/new"));
+    }
+
+    // Takes the 15 seconds a formatter has.
+    void slowFormatterIsStoppedWithItsChildren() {
+        REQUIRE_BWRAP();
+        FormatRig rig;
+        // Lengths of sleep that name this run's, as their PIDs are the sandbox's own.
+        const QByteArray child = "301." + QByteArray::number(getpid()), own = "302." + QByteArray::number(getpid());
+        const auto running = [&](const QByteArray& length) {
+            for (const QString& pid : QDir("/proc").entryList(QDir::Dirs))
+                if (readFile("/proc/" + pid + "/cmdline") == QByteArray("sleep") + '\0' + length + '\0') return true;
+            return false;
+        };
+        writeTool(rig.tools, "prettier", "setsid sleep " + child + " &\nexec sleep " + own);
+        QFuture<formatter::Outcome> run =
+            QtConcurrent::run([&] { return formatter::format("x", rig.file, rig.searchPath); });
+        const auto wait = qScopeGuard([&] { run.waitForFinished(); });
+        QTRY_VERIFY_WITH_TIMEOUT(running(child) && running(own), 10000);
+        run.waitForFinished();
+        QCOMPARE(run.result().kind, formatter::Outcome::Failed);
+        QCOMPARE(run.result().text, QString("Timed out after 15 seconds."));
+        QTRY_VERIFY(!running(child) && !running(own));
     }
 
     void formatRunsTheTool() {
+        REQUIRE_BWRAP();
         QTemporaryDir dir;
         writeTool(dir.path(), "gofmt", "tr a-z A-Z");
         const QString file = dir.path() + "/a.go";

@@ -11638,6 +11638,31 @@ private slots:
         QVERIFY(AgentStateDetector::isTrustPrompt("do you trust the contents of this project?"));
     }
 
+    // Ctrl+C with a card waiting: the end of the turn can be reported before
+    // the card is withdrawn, which mustn't leave the pane busy.
+    void agentTurnOverBeforeItsCardIsGone() {
+        for (const char* end : {"done", "idle"}) {
+            AgentStateDetector d;
+            d.handleToken("busy");
+            d.approvalParked(true);
+            QCOMPARE(d.state(), AgentStateDetector::Ready);
+            d.handleToken(end);
+            const AgentStateDetector::State over = d.state();
+            d.approvalParked(false);
+            QCOMPARE(d.state(), over);
+            d.handleToken("busy");
+            QCOMPARE(d.state(), AgentStateDetector::Working);
+        }
+        // The other order, and a card that is answered: busy, until the end is reported.
+        AgentStateDetector d;
+        d.handleToken("busy");
+        d.approvalParked(true);
+        d.approvalParked(false);
+        QCOMPARE(d.state(), AgentStateDetector::Working);
+        d.handleToken("done");
+        QCOMPARE(d.state(), AgentStateDetector::Done);
+    }
+
     // Grok's folder-trust question as 1.0.116 draws it: Enter or y answers it.
     void agentGrokTrustPrompt() {
         const QByteArray drawn = "\x1b[14;34H\x1b[38;2;120;120;120mDo you trust the contents of this directory?\x1b[15;34H/home/me/app"

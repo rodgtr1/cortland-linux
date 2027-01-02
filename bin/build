@@ -34,8 +34,11 @@ if [ -z "$version" ]; then
     echo "error: couldn't read the version from bin/build-id" >&2
     exit 1
 fi
-gui_id="$(strings -el "$ROOT/build/cortland" | grep -m1 "^${version}-" || true)"
-daemon_id="$(strings -el "$ROOT/build/tools/cortlandd" | grep -m1 "^${version}-" || true)"
+# Not only at the start of a string: whatever the linker puts before the id can
+# look like a character of it.
+id_in() { strings -el "$1" | grep -oE -m1 "${version}-[0-9A-Za-z-]+" || true; }
+gui_id="$(id_in "$ROOT/build/cortland")"
+daemon_id="$(id_in "$ROOT/build/tools/cortlandd")"
 if [ -z "$gui_id" ] || [ -z "$daemon_id" ] || [ "${gui_id%-dev}" != "$gui_id" ] || [ "${daemon_id%-dev}" != "$daemon_id" ] || [ "$gui_id" != "$daemon_id" ]; then
     echo "error: build id mismatch or missing (cortland='$gui_id', cortlandd='$daemon_id')" >&2
     exit 1
