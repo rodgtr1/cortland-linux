@@ -275,16 +275,7 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
                 return;
             }
             if (!resp.value(QStringLiteral("ok")).toBool()) {
-                const QString why = resp.value(QStringLiteral("error")).toString();
-                fresh->verdict = queue::verdictName(queue::Verdict::NeedsYou);
-                fresh->verdictText = QStringLiteral("The reviewer couldn't start: %1").arg(why);
-                fresh->verdictGiven = QStringLiteral("none");
-                fresh->reviewModel.clear();  // no agent reviewed it
-                queue::saveItem(qdir, *fresh);
-                if (m_tasks.contains(taskId))
-                    logToTask(m_tasks[taskId], QStringLiteral("Cortland"), QString(), QStringLiteral("review"),
-                              fresh->verdictText);
-                queueNeedsYou(root, *fresh, QString(), QStringLiteral("review"), fresh->verdictText);
+                queueReviewerCantStart(root, *fresh, resp.value(QStringLiteral("error")).toString());
                 return;
             }
             const QString workerId = pane.value(QStringLiteral("worker")).toString();
@@ -707,6 +698,18 @@ void DaemonServer::queueStopReview(const QString& root, queue::Item& item, const
     item.reviewStarted.clear();
     item.reviewer.clear();
     item.reviewModel.clear();
+}
+
+void DaemonServer::queueReviewerCantStart(const QString& root, queue::Item& item, const QString& why) {
+    item.reviewPending.clear();
+    item.verdict = queue::verdictName(queue::Verdict::NeedsYou);
+    item.verdictText = QStringLiteral("The reviewer couldn't start: %1").arg(why);
+    item.verdictGiven = QStringLiteral("none");
+    item.reviewModel.clear();  // no agent reviewed it
+    queue::saveItem(queue::queueDir(root), item);
+    if (m_tasks.contains(item.task))
+        logToTask(m_tasks[item.task], QStringLiteral("Cortland"), QString(), QStringLiteral("review"), item.verdictText);
+    queueNeedsYou(root, item, QString(), QStringLiteral("review"), item.verdictText);
 }
 
 bool DaemonServer::queueCanReview(const queue::Item& item) const {

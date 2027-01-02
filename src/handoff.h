@@ -19,7 +19,7 @@ enum class StartCheck { Ok, NoAgent, AgentBusy };
 // handoff would run anyway.
 StartCheck startCheck(const QString& agentState);
 
-// claude, codex, agy, or pi. `reported`, the agent whose hook reported the
+// claude, codex, agy, pi, or grok. `reported`, the agent whose hook reported the
 // pane's usage, decides when it is known; then the pane's foreground program,
 // when it is one of them. The model comes last, since agy and Pi can run
 // anyone's; unknown means claude.

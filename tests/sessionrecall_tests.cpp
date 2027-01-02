@@ -1029,7 +1029,7 @@ private slots:
         QCOMPARE(scanner::buildResumeCommand(Agent::Claude, "x", "-rf"), QString("cd -- -rf && claude --resume x"));
         QVERIFY(scanner::buildResumeCommand(Agent::Claude, "--dangerously-skip-permissions", "/r").isEmpty());
         QVERIFY(scanner::buildResumeCommand(Agent::Claude, {}, "/r").isEmpty());
-        for (Agent a : {Agent::Claude, Agent::Codex, Agent::Agy, Agent::Pi}) {
+        for (Agent a : {Agent::Claude, Agent::Codex, Agent::Agy, Agent::Pi, Agent::Grok}) {
             QVERIFY(makeRecord(a, "/r", "t", {}, "--dangerously-skip-permissions").resumeArgv().isEmpty());
             QVERIFY(makeRecord(a, "/r", "t", {}, "-c").resumeArgv().isEmpty());
             QVERIFY(SessionIndex::resumeCommand(makeRecord(a, "/r", "t", {}, "-x")).argv.isEmpty());
@@ -1230,6 +1230,333 @@ private slots:
         QCOMPARE(spy.size(), 1);
         QCOMPARE(live.title(named), QString("Crash hunt"));
         QVERIFY(live.title(plain).isEmpty());
+    }
+
+    // MARK: - Grok
+
+    // The Grok sessions under fixtures/sessionrecall/grok-home (its README says
+    // what each is for), by the last digits of their id.
+    static QString grokId(int n) { return QStringLiteral("01a2d3f4-0000-7000-8000-%1").arg(n, 12, 10, QLatin1Char('0')); }
+    static QString grokHome() { return fixtures() + "/grok-home"; }
+    static QString grokLog(int n) {
+        return grokHome() + "/.grok/sessions/" +
+               (n == 9    ? "%2Fhome%2Falice%2FMes%20projets%2Fcaf%C3%A9%20%E6%97%A5%E6%9C%AC/"
+                : n == 11 ? "%2Fhome%2Falice%2Facme-web%2Ftests/"
+                          : "%2Fhome%2Falice%2Facme-web/") +
+               grokId(n) + "/updates.jsonl";
+    }
+    static Record grokRecord(int n) { return scanner::parseGrokSession(grokLog(n)).value_or(Record()); }
+    // A line of updates.jsonl; `meta` is the update's own.
+    static QJsonObject grokLine(const QString& kind, const QString& text, const QJsonObject& meta = {}, qint64 secs = 0) {
+        QJsonObject update{{"sessionUpdate", kind}, {"content", QJsonObject{{"type", "text"}, {"text", text}}}};
+        if (!meta.isEmpty()) update.insert("_meta", meta);
+        QJsonObject o{{"method", "session/update"}, {"params", QJsonObject{{"update", update}}}};
+        if (secs) o.insert("timestamp", secs);
+        return o;
+    }
+    static QJsonObject grokPrompt(int index, const QString& text, qint64 secs = 0) {
+        return grokLine("user_message_chunk", text, {{"promptIndex", index}}, secs);
+    }
+    QString writeGrokLog(const QString& id, const QByteArray& data, const QJsonObject& summary = {}) {
+        const QString dir = tmp("home/.grok/sessions/%2Fw%2Fapp/" + id);
+        writeFile(dir + "/updates.jsonl", data);
+        if (!summary.isEmpty()) writeFile(dir + "/summary.json", QJsonDocument(summary).toJson());
+        return dir + "/updates.jsonl";
+    }
+    static QStringList texts(const QList<transcript::Turn>& turns) {
+        QStringList out;
+        for (const transcript::Turn& t : turns)
+            out << (t.role == transcript::Role::User ? "> " : t.role == transcript::Role::Tool ? "$ " : "") + t.text;
+        return out;
+    }
+
+    void grokNormalSession() {
+        const Record r = grokRecord(1);
+        QCOMPARE(r.agent, Agent::Grok);
+        QCOMPARE(r.sessionId, grokId(1));
+        QCOMPARE(r.cwd, QStringLiteral("/home/alice/acme-web"));
+        QCOMPARE(r.repo, QStringLiteral("acme-web"));
+        QCOMPARE(r.title, QStringLiteral("Fix the login redirect loop"));
+        QCOMPARE(r.displayTitle(), QStringLiteral("Login redirect loop"));
+        QCOMPARE(r.timestamp, QDateTime::fromString("2027-01-02T09:59:58.123Z", Qt::ISODateWithMs));
+        // "thanks" was the last thing typed, and says too little to show.
+        QCOMPARE(r.lastPrompt, QStringLiteral("Now add a regression test for it"));
+        QCOMPARE(r.lastActivity, QDateTime::fromString("2027-01-02T10:02:20.250Z", Qt::ISODateWithMs));
+        QCOMPARE(r.toVariantMap().value("agentName").toString(), QStringLiteral("Grok"));
+        QCOMPARE(agentFromName("grok"), std::optional<Agent>(Agent::Grok));
+    }
+
+    void grokTitleFallsBackToTheSummaryThenThePrompt() {
+        QCOMPARE(grokRecord(2).displayTitle(), QStringLiteral("Cart module rename"));
+        QVERIFY(grokRecord(3).aiTitle.isEmpty());
+        QCOMPARE(grokRecord(3).displayTitle(), QStringLiteral("Why is the build slow?"));
+    }
+
+    void grokListsOnlySessionsWithAPrompt() {
+        QVERIFY(!scanner::parseGrokSession(grokLog(4)));
+        QStringList ids;
+        for (const Record& r : SessionIndex(grokHome(), cachePath(), ledgerPath()).scan()) ids << r.resumeId;
+        ids.sort();
+        QStringList want;
+        for (int n : {1, 2, 3, 5, 6, 7, 8, 9, 10, 13}) want << grokId(n);
+        QCOMPARE(ids, want);
+        // Grok's own prompts aren't typed ones; a picture sent alone is.
+        QJsonObject own = grokLine("user_message_chunk", "A task ended", {{"promptIndex", 0}, {"syntheticPrompt", true}});
+        QVERIFY(!scanner::parseGrokSession(writeGrokLog("own", jsonl({own}))));
+        QVERIFY(transcript::turns(tmp("home/.grok/sessions/%2Fw%2Fapp/own/updates.jsonl")).isEmpty());
+        QJsonObject picture{{"params", QJsonObject{{"update", QJsonObject{{"sessionUpdate", "user_message_chunk"},
+                                                                          {"content", QJsonObject{{"type", "image"}}}}}}}};
+        QCOMPARE(scanner::parseGrokSession(writeGrokLog("picture", jsonl({picture}))).value_or(Record()).title,
+                 QStringLiteral("(no prompt found)"));
+        QVERIFY(!scanner::parseGrokSession(tmp("nope/updates.jsonl")));
+    }
+
+    void grokMessagesInSeveralChunksReadAsOne() {
+        const QString prompt = "Explain the payment flow\n\n<html> and all", answer = "It starts in checkout.ts, then calls the gateway.";
+        QCOMPARE(grokRecord(5).title, QStringLiteral("Explain the payment flow <html> and all"));
+        QCOMPARE(grokRecord(5).lastPrompt, QStringLiteral("Explain the payment flow <html> and all"));
+        QCOMPARE(texts(transcript::turns(grokLog(5))), QStringList({"> " + prompt, answer}));
+        QCOMPARE(texts(transcript::tail(grokLog(5), Agent::Grok)), QStringList({"> " + prompt, answer}));
+        // Found across the chunks' edges.
+        const QList<Record> records{grokRecord(5)};
+        const deep::Index index = deep::buildIndex(records);
+        QCOMPARE(deep::search("payment flow <html>", records, index).matches.size(), 1);
+        QCOMPARE(deep::search("in checkout.ts", records, index).matches.size(), 1);
+        // Two prompts with nothing between them stay two.
+        QCOMPARE(texts(transcript::turns(writeGrokLog("two", jsonl({grokPrompt(0, "one"), grokPrompt(1, "two")})))),
+                 QStringList({"> one", "> two"}));
+    }
+
+    void grokHalfWrittenLastLine() {
+        QCOMPARE(grokRecord(6).displayTitle(), QStringLiteral("Changelog update"));
+        QCOMPARE(texts(transcript::turns(grokLog(6))), QStringList({"> Update the changelog", "Updated."}));
+        QCOMPARE(texts(transcript::tail(grokLog(6), Agent::Grok)), QStringList({"> Update the changelog", "Updated."}));
+        QCOMPARE(body::extract(grokLog(6)).lines, QStringList({"update the changelog", "updated."}));
+    }
+
+    void grokWithoutAUsableSummary() {
+        for (int n : {7, 8}) {
+            const Record r = grokRecord(n);
+            QCOMPARE(r.resumeId, grokId(n));  // from its folder
+            QVERIFY(r.cwd.isEmpty());         // never from the encoded name
+            QVERIFY(r.aiTitle.isEmpty());
+            QCOMPARE(r.displayTitle(), n == 7 ? QStringLiteral("Session without a summary") : QStringLiteral("Session with a broken summary"));
+            QCOMPARE(r.timestamp, QDateTime::fromString("2027-01-02T10:00:00.250Z", Qt::ISODateWithMs));
+        }
+        for (const char* summary : {"", "[]", "{\"info\":7,\"generated_title\":[1]}"}) {
+            const QString log = writeGrokLog("odd", jsonl({grokPrompt(0, "hi there")}));
+            writeFile(log.section('/', 0, -2) + "/summary.json", summary);
+            QCOMPARE(scanner::parseGrokSession(log).value_or(Record()).displayTitle(), QStringLiteral("hi there"));
+        }
+    }
+
+    void grokFolderWithSpacesAndOtherLetters() {
+        const Record r = grokRecord(9);
+        QCOMPARE(r.cwd, QStringLiteral("/home/alice/Mes projets/café 日本"));
+        QCOMPARE(r.repo, QStringLiteral("café 日本"));
+        QCOMPARE(r.resumeCommand, "cd '/home/alice/Mes projets/café 日本' && grok --resume " + grokId(9));
+        QCOMPARE(SessionIndex::resumeCommand(r).workingDirectory, r.cwd);
+        QCOMPARE(findConversation("grok:" + grokId(9), Roots::forHome(grokHome())).logPath, grokLog(9));
+    }
+
+    // A sandboxed pane's are in its workspace's folder: read from there as the
+    // workspace's, whatever the sandbox wrote, and never through a link.
+    void grokConversationsOfSandboxedPanes() {
+        const QString workspace = "home/.local/state/cortland/sandbox-agents/abc", sessions = workspace + "/grok/.grok/sessions/%2Fcode%2Fshop/";
+        writeFile(tmp(workspace + "/workspace.json"), QJsonDocument(QJsonObject{{"home", tmp("home")}, {"root", "/code/shop"}}).toJson());
+        const auto add = [&](const QString& id, const QString& text, const QJsonObject& summary) {
+            writeFile(tmp(sessions + id + "/updates.jsonl"), jsonl({grokPrompt(0, text)}));
+            if (!summary.isEmpty()) writeFile(tmp(sessions + id + "/summary.json"), QJsonDocument(summary).toJson());
+            return tmp(sessions + id + "/updates.jsonl");
+        };
+        const QString outside = writeGrokLog(grokId(1), jsonl({grokPrompt(0, "an ordinary one")}),
+                                             {{"info", QJsonObject{{"id", grokId(1)}, {"cwd", "/w/app"}}}, {"generated_title", "Ordinary"}});
+        const QString mine = add(grokId(2), "a sandboxed one", {{"info", QJsonObject{{"id", grokId(1)}, {"cwd", "/secret/project"}}}, {"generated_title", "Its title"}});
+        const QString bare = add(grokId(3), "no summary", {});
+        const Roots roots = Roots::forHome(tmp("home"));
+        const auto found = [&] {
+            QHash<QString, Record> out;
+            for (const Record& r : scanner::scan(roots)) out.insert(r.resumeId, r);
+            return out;
+        };
+        auto all = found();
+        QCOMPARE(all.size(), 3);
+        QCOMPARE(all[grokId(1)].logPath, outside);
+        QCOMPARE(all[grokId(2)].logPath, mine);
+        QCOMPARE(all[grokId(2)].displayTitle(), QStringLiteral("Its title"));
+        QCOMPARE(all[grokId(2)].cwd, QStringLiteral("/code/shop"));
+        QCOMPARE(all[grokId(3)].cwd, QStringLiteral("/code/shop"));
+        QCOMPARE(agentForLog(mine, roots), std::optional<Agent>(Agent::Grok));
+        QCOMPARE(agentForLog(tmp(sessions + grokId(2) + "/later.jsonl"), roots), std::nullopt);
+        const HeldLog held = findConversation("grok:" + grokId(2), roots);
+        QCOMPARE(held.logPath, mine);
+        QCOMPARE(conversationFolder(held), QStringLiteral("/code/shop"));
+        // Searched and previewed as any other.
+        const SessionIndex index(tmp("home"), cachePath(), ledgerPath());
+        const deep::Index text = SessionIndex::buildDeepIndex(index.scan());
+        QCOMPARE(SessionIndex::filter(index.scan(), "a sandboxed one", true, &text, Agent::Grok).rows.size(), 1);
+        QCOMPARE(texts(transcript::turns(mine)), QStringList{"> a sandboxed one"});
+
+        // A log, a summary, a session and a working directory's folder that are links.
+        QVERIFY(QFile::remove(bare) && QFile::link(outside, bare));
+        const QString summary = tmp(sessions + grokId(2) + "/summary.json");
+        QVERIFY(QFile::remove(summary) && QFile::link(QFileInfo(outside).path() + "/summary.json", summary));
+        QVERIFY(QFile::link(QFileInfo(outside).path(), tmp(sessions + grokId(4))));
+        QVERIFY(QFile::link(tmp("home/.grok/sessions/%2Fw%2Fapp"), tmp(workspace + "/grok/.grok/sessions/linked")));
+        all = found();
+        QCOMPARE(all.size(), 2);
+        QCOMPARE(all[grokId(2)].displayTitle(), QStringLiteral("a sandboxed one"));
+        QVERIFY(scanner::grokTitle(mine).isEmpty());
+        for (const QString& link : {bare, tmp(sessions + grokId(4) + "/updates.jsonl"), tmp(workspace + "/grok/.grok/sessions/linked/" + grokId(1) + "/updates.jsonl")})
+            QCOMPARE(agentForLog(link, roots), std::nullopt);
+        QVERIFY(!findConversation("grok:" + grokId(3), roots).ok() && !findConversation("grok:" + grokId(4), roots).ok());
+        // A parent of a subagent's, through a link, neither.
+        add(grokId(5), "a task", {{"session_kind", "subagent"}});
+        writeFile(tmp("meta.json"), QJsonDocument(QJsonObject{{"parent_session_id", grokId(2)}}).toJson());
+        QVERIFY(QDir().mkpath(tmp(sessions + grokId(2) + "/subagents/" + grokId(5))));
+        const QString meta = tmp(sessions + grokId(2) + "/subagents/" + grokId(5) + "/meta.json");
+        QVERIFY(QFile::link(tmp("meta.json"), meta));
+        QVERIFY(!found().contains(grokId(5)));
+        QVERIFY(QFile::remove(meta) && QFile::copy(tmp("meta.json"), meta));
+        QCOMPARE(found()[grokId(5)].sessionId, grokId(2));
+        // The whole folder a link.
+        const QString real = tmp(workspace + "/grok/.grok/sessions");
+        QVERIFY(QDir().rename(real, tmp("moved")) && QFile::link(tmp("moved"), real));
+        QCOMPARE(found().size(), 1);
+    }
+
+    void grokSearchAndPreviewSkipOutputThoughtsAndSetup() {
+        QCOMPARE(texts(transcript::turns(grokLog(1))),
+                 QStringList({"> Fix the login redirect loop", "I'll look at the router.", "$ Read src/router.ts", "$ npm test",
+                              "The guard sent signed-in people back to /login. Fixed.", "> Now add a regression test for it",
+                              "Added tests/router.test.ts.", "> thanks", "Any time."}));
+        QVERIFY(!body::extract(grokLog(1)).lines.join(' ').contains("secret"));
+        QCOMPARE(transcript::roleLabel(transcript::Role::Assistant, Agent::Grok), QStringLiteral("Grok"));
+        QCOMPARE(texts(transcript::tail(grokLog(1), Agent::Grok, 2)),
+                 QStringList({"> Now add a regression test for it", "Added tests/router.test.ts.", "> thanks", "Any time."}));
+        QCOMPARE(texts(transcript::tail(grokLog(1), Agent::Grok)).first(), QStringLiteral("> Fix the login redirect loop"));
+        QCOMPARE(transcript::tail(grokLog(1), Agent::Grok, 1).value(0).when,
+                 QDateTime::fromString("2027-01-02T10:02:20.250Z", Qt::ISODateWithMs));
+
+        // By prompt, by answer and by a tool's title, as the panel searches.
+        const SessionIndex sessions(grokHome(), cachePath(), ledgerPath());
+        const QList<Record> records = sessions.scan();
+        const deep::Index index = SessionIndex::buildDeepIndex(records);
+        const auto found = [&](const QString& query, bool deep) {
+            QStringList ids;
+            for (const auto& row : SessionIndex::filter(records, query, deep, deep ? &index : nullptr, Agent::Grok).rows) ids << row.record.resumeId;
+            return ids;
+        };
+        QCOMPARE(found("LOGIN redirect", false), QStringList{grokId(1)});  // the prompt and the title
+        QCOMPARE(found("regression test", false), QStringList{grokId(1)});
+        QCOMPARE(found("fix the login", true), QStringList{grokId(1)});
+        QCOMPARE(found("guard sent signed-in people", true), QStringList{grokId(1)});
+        QCOMPARE(found("read src/router.ts", true), QStringList{grokId(1)});
+        QCOMPARE(found("secret", true), QStringList());
+    }
+
+    // A subagent's session sits among the person's, its task logged as a prompt.
+    void grokSubagentsJoinTheirParent() {
+        const Record child = grokRecord(11);
+        QVERIFY(!child.isRootThread);
+        QCOMPARE(child.sessionId, grokId(10));
+        QVERIFY(child.lastPrompt.isEmpty());
+        const QList<Record> records = SessionIndex(grokHome(), cachePath(), ledgerPath()).scan();
+        const auto titled = [&](const QString& query) {
+            QStringList out;
+            for (const Record& r : query::run(records, Agent::Grok, {}, query)) out << r.displayTitle();
+            out.sort();
+            return out;
+        };
+        QCOMPARE(titled("audit the test suite"), QStringList({"Slow tests", "Test suite audit"}));  // with its fork
+        QCOMPARE(titled("count"), QStringList());
+        QVERIFY(!findConversation("grok:" + grokId(11), Roots::forHome(grokHome())).ok());
+
+        // Its parent gone: never there, or since it was cached.
+        QVERIFY(!scanner::parseGrokSession(grokLog(12)));
+        const auto add = [&](const QString& id, const QString& kind, const QString& startedBy) {
+            QJsonObject summary{{"info", QJsonObject{{"id", id}, {"cwd", "/w/app"}}}};
+            if (!kind.isEmpty()) summary.insert("session_kind", kind);
+            writeGrokLog(id, jsonl({grokPrompt(0, "Prompt of " + id)}), summary);
+            if (!startedBy.isEmpty())
+                writeFile(tmp("home/.grok/sessions/%2Fw%2Fapp/" + startedBy + "/subagents/" + id + "/meta.json"),
+                          QJsonDocument(QJsonObject{{"parent_session_id", startedBy}}).toJson());
+        };
+        add("top", {}, {});
+        add("sub", "subagent", "top");
+        add("subsub", "subagent", "sub");  // folds all the way up
+        // A copy of top's folder isn't the parent.
+        writeFile(tmp("home/.grok/sessions/%2Fw%2Fapp/copy/subagents/sub/meta.json"), "{\"parent_session_id\":\"top\"}");
+        QCOMPARE(refresh().size(), 3);
+        QCOMPARE(resumeIds(query::dedupeSessions(refresh())), QStringList{"top"});
+        QVERIFY(QFile::remove(tmp("home/.grok/sessions/%2Fw%2Fapp/top/updates.jsonl")));
+        QCOMPARE(resumeIds(query::dedupeSessions(refresh())), QStringList());
+    }
+
+    void grokResumeArgv() {
+        QCOMPARE(grokRecord(1).resumeArgv(), QStringList({"grok", "--resume", grokId(1)}));
+        QCOMPARE(SessionIndex::resumeCommand(grokRecord(1)).workingDirectory, QStringLiteral("/home/alice/acme-web"));
+        QVERIFY(makeRecord(Agent::Grok, "/r", "t", {}, "--always-approve").resumeArgv().isEmpty());
+    }
+
+    void grokLastActivityFallsBackToTheSummary() {
+        const QString log = writeGrokLog("old", jsonl({grokPrompt(0, "hello there")}), {{"last_active_at", "2027-01-02T11:30:00.5Z"}});
+        QCOMPARE(scanner::parseGrokSession(log)->lastActivity, QDateTime::fromString("2027-01-02T11:30:00.500Z", Qt::ISODateWithMs));
+        // A line from before Grok wrote microseconds.
+        QCOMPARE(scanner::parseGrokSession(writeGrokLog("secs", jsonl({grokPrompt(0, "hi", 1'798'884'000)})))->lastActivity, epoch(1'798'884'000));
+    }
+
+    void grokLedgerLogAndConversation() {
+        QCOMPARE(ledger::agentNameForCommand({"/usr/bin/grok", "--resume", "x"}), QStringLiteral("grok"));
+        const QString log = writeGrokLog("cafe-1", jsonl({grokPrompt(0, "Plan it"), grokLine("agent_thought_chunk", "SECRET"),
+                                                          grokLine("agent_message_chunk", "Plan"), grokLine("agent_message_chunk", "ned")}),
+                                         {{"info", QJsonObject{{"id", "cafe-1"}, {"cwd", "/w/app"}}}});
+        QCOMPARE(agentForLog(log, roots()), std::optional<Agent>(Agent::Grok));
+        writeFile(tmp("home/.grok/sessions/%2Fw%2Fapp/sandbox-events.jsonl"), "{}\n");
+        QVERIFY(!agentForLog(tmp("home/.grok/sessions/%2Fw%2Fapp/sandbox-events.jsonl"), roots()));
+
+        const HeldLog held = findConversation("grok:cafe-1", roots());
+        QVERIFY(held.ok());
+        QCOMPARE(held.logPath, log);
+        QCOMPARE(conversationFolder(held), QStringLiteral("/w/app"));
+        QCOMPARE(transcript::discussionText(transcript::discussion(held.path()), held.agent),
+                 QStringLiteral("## The person\n\nPlan it\n\n## Grok\n\nPlanned\n\n"));
+        QVERIFY(QFile::link(tmp("home/.grok/sessions/%2Fw%2Fapp/cafe-1"), tmp("home/.grok/sessions/%2Fw%2Fapp/cafe-2")));
+        for (const char* id : {"grok:cafe-2", "grok:cafe", "claude:cafe-1", "grok:../cafe-1"}) QVERIFY2(!findConversation(id, roots()).ok(), id);
+
+        // A launch says where a session with no summary ran.
+        const QString bare = writeGrokLog("bare", jsonl({grokPrompt(0, "hi", 1'798'884'000)}));
+        QVERIFY(ledger::recordSync({"grok"}, "/w/launched", ledgerPath(), epoch(1'798'883'990), noBranch));
+        const QList<Record> filled = ledger::backfillCwds({*scanner::parseGrokSession(bare)}, ledger::entries(ledgerPath()));
+        QCOMPARE(filled.first().cwd, QStringLiteral("/w/launched"));
+    }
+
+    // Grok writes its title beside the log, and again over the first turns.
+    void grokTitlesAreFollowed() {
+        const QByteArray prompt = jsonl({grokPrompt(0, "fix it")});
+        const QString log = writeGrokLog("live", prompt);
+        QCOMPARE(refresh().value(0).displayTitle(), QStringLiteral("fix it"));
+        LiveTitleQueue live;
+        QSignalSpy spy(&live, &LiveTitleQueue::titled);
+        const auto turn = [&] {
+            live.request(log, Agent::Grok);
+            QVERIFY(live.waitForDone(5000));
+            QCoreApplication::processEvents();
+        };
+        turn();  // never the prompt
+        QVERIFY(live.title(log).isEmpty());
+        for (const char* title : {"First try", "Retry backoff"}) {
+            writeGrokLog("live", prompt, {{"generated_title", title}});
+            turn();
+            QCOMPARE(live.title(log), QString(title));
+            QCOMPARE(spy.last().at(1).toString(), QString(title));
+            // The log's own time is as it was, for the cache too.
+            QFile summary(log.section('/', 0, -2) + "/summary.json");
+            QVERIFY(summary.open(QIODevice::ReadWrite));
+            QVERIFY(summary.setFileTime(QDateTime::currentDateTimeUtc().addSecs(60 + spy.size()), QFileDevice::FileModificationTime));
+            summary.close();
+            QCOMPARE(refresh().value(0).displayTitle(), QString(title));
+        }
     }
 
     void codexResumeArgv() {

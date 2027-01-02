@@ -80,6 +80,7 @@ Every request on the sandbox socket is **restricted**, whatever it claims:
 | Worktrees | `worktree_list` only for its own repository, listed from its workspace root, and only when that repository's git config is mounted read-only in the caller; `worktree_remove` and `worktree_prune` always fail. |
 | Diffs | `show_diff` needs a `pane_id` the caller may drive (an unscoped request is refused), and its `path` must be inside the caller's workspace, whether it asks for an approval or only opens the file. |
 | Tasks | A sandboxed pane manages only tasks it leads; it never counts as the person. Tasks it neither leads nor works on don't exist for it (`task_note`, `task_status` say `No task ...`). |
+| Web links (`open_url`) | Only where the caller's own network goes: none from an offline pane, and from one limited to listed hosts only links to those, by host and port. Fails when the caller's pane isn't found, as for a check running in a sandbox (§13.10). |
 | Other | `focus_attention` fails. `show_diff` with empty `old` and `new` (open a file to read) works only for a file inside the caller's workspace. |
 
 The same rule holds in the window: a split of a sandboxed pane, a sandboxed
@@ -188,7 +189,7 @@ ignored. `null` counts as absent.
 | Key | JSON type | Used by |
 |---|---|---|
 | `action` | string, **required** | all |
-| `path` | string | `show_diff`, `extension_validate` |
+| `path` | string | `show_diff` |
 | `old` | string | `show_diff` |
 | `new` | string | `show_diff` |
 | `cwd` | string | `new_tab`, `pane_split`, `worktree_*` |
@@ -215,6 +216,7 @@ ignored. `null` counts as absent.
 | `exec` | string | `new_tab` (Linux only) |
 | `raise` | bool | `new_tab` (Linux only) |
 | `force` | bool | `worktree_remove` |
+| `url` | string | `open_url` (Linux only) |
 | `type` | string | `events` |
 | `backlog` | bool | `events` |
 | `telemetry` | string (a JSON document *encoded as a string*) | `report_telemetry` |
@@ -222,8 +224,6 @@ ignored. `null` counts as absent.
 | `agent` | string | `report_telemetry`, `reset_telemetry` (Linux only) |
 | `age_ms` | integer | `report_telemetry`, `reset_telemetry` (Linux only) |
 | `protocol_version` | integer | `agent_status` |
-| `url` | string | `extension_install` |
-| `id` | string | `extension_update` |
 
 **Type strictness.** Swift's `JSONDecoder` is strict. If *any* listed key has
 the wrong JSON type, the whole request is rejected with
@@ -233,7 +233,8 @@ Bools must be JSON `true` or `false`, not `0` or `1`. **[ambiguous]** It is
 unclear whether an integer key accepts a number with a fractional part such as
 `10.0`; that depends on the Foundation version. The helpers always send plain
 integers. Accept integers only, or accept integral floats, but reject
-non-integral values.
+non-integral values. On Linux a `url` of the wrong type gets
+`"Invalid arguments for command: open_url"` instead.
 
 ### 2.2 Response object (`IPCResponse`)
 
@@ -263,15 +264,12 @@ dictionary. Swift's encoder escapes `/` as `\/`, and both forms are valid JSON.
 | `panes` | array of PaneInfo (§9.2) | `pane_list` |
 | `pane` | PaneInfo | `pane_current`, `pane_split`, `pane_focus` |
 | `agents` | array of AgentInfo (§3.10) | `agent_list` |
-| `text` | string | `pane_read` (text formats), `worktree_prune`, `extension_update` |
+| `text` | string | `pane_read` (text formats), `worktree_prune` |
 | `matched` | bool | `wait_agent_status`, `wait_output` |
 | `commands` | array of CommandRecord (§3.18) | `pane_read` with `format:"json"` |
 | `worktrees` | array of WorktreeInfo (§3.21) | `worktree_list` |
 | `cursor` | string | `pane_read` with `source:"recent"` |
 | `truncated` | bool, only ever `true` | `pane_read` with `source:"recent"` |
-| `validation` | object | `extension_validate` |
-| `installation` | object | `extension_install` |
-| `update` | object | `extension_update` |
 
 ### 2.3 Errors that apply to every action
 
@@ -334,9 +332,6 @@ Quick reference:
 | 23 | `worktree_prune` | yes (git) | none | `result.text` |
 | 24 | `report_telemetry` | no | `pane_id`, `telemetry` | `{"ok":true}` |
 | 25 | `reset_telemetry` | no | `pane_id` | `{"ok":true}` |
-| 26 | `extension_validate` | yes (runs the extension) | `path` | `result.validation` |
-| 27 | `extension_install` | yes (git clone) | `url` | `result.installation` |
-| 28 | `extension_update` | yes (git pull) | `id` | `result.update` (plus `text`) |
 | — | `events` | stream | none | JSONL stream (§4) |
 
 Pane lookup rules used below:
@@ -928,62 +923,19 @@ refreshes the tab, and emits a `telemetry` event with zero usage: no `model`,
 **Session titles (Linux only).** Either request may carry `log_path` and
 `agent` (§3.24). When `agent` names a known agent and `log_path` is a `.jsonl`
 under that user's `~/.claude/projects`, `~/.codex/sessions`,
-`~/.gemini/antigravity-cli` or `~/.pi/agent/sessions` (symlinks resolved), the server records it as the
+`~/.gemini/antigravity-cli` or `~/.pi/agent/sessions`, or an `updates.jsonl` under
+`~/.grok/sessions` (symlinks resolved), or in the folder a sandboxed pane has in
+place of agy's or Grok's (§7.6), the server records it as the
 pane's current session and, in the background, reads the agent's own title
-for it (Claude's `ai-title`, agy's summary, a Pi session's name) for the
+for it (Claude's `ai-title`, agy's summary, a Pi session's name, Grok's title) for the
 Agents panel, cut to 60 characters. A session with none yet is read again at
-its next report; until then the panel shows the tab's title. The panel never
+its next report, and a Grok session at each, as Grok rewrites its title over the
+first turns; until then the panel shows the tab's title. The panel never
 shows a prompt as the title.
 A `reset_telemetry` without a usable `log_path`, a pane's shell command
 finishing, and the pane closing all end the pane's session, and its title
 with it. Anything else in these fields is ignored, never an error. Servers
 that don't know the fields ignore them.
-
-### 3.26 `extension_validate`
-
-`path` (string) is required and checked with validatedExtensionFolder. The
-server runs the extension's `panel` command once, off the main thread.
-
-```json
-{"ok":true,"result":{"validation":{"valid":false,"errors":["…"],"warnings":[],
-  "manifest":{"id":"x","name":"X","version":"1.0.0","api_version":1,"panel_title":"X","palette":["Do thing"]},
-  "panel":{"sections":1,"rows":3,"actions":1,"message":"…"}}}}
-```
-
-`manifest` and `panel` are omitted when nil, and so are `panel_title` and
-`panel.message`. This command always replies `ok:true` once the arguments are
-valid. `cortland-ctl extension validate` exits 1 when `valid` is not true.
-The extension format itself is out of scope here; see
-`~/Repos/cortland/docs/extensions.md`.
-
-### 3.27 `extension_install`
-
-`url` (string) is required. It is trimmed; it must not be empty, must not
-start with `-`, and must contain no scalar below `0x20` and no `0x7F`. The
-server runs `git clone --depth 1 -- <url> <staging>` and installs the result
-to `~/.config/cortland/extensions/<id>`, **disabled**.
-
-```json
-{"ok":true,"result":{"installation":{"id":"x","name":"X","version":"1.0.0","enabled":false}}}
-```
-
-Errors are human-readable descriptions of the failure, such as git missing,
-the clone failing, a missing or invalid manifest, or the extension already
-being installed. The exact wording is in `ExtensionInstaller.swift`.
-
-### 3.28 `extension_update`
-
-`id` (string) is required. It must be non-empty, must not contain `/`, and
-must not be `.` or `..`. The server runs a `git pull` in that extension. An
-enabled extension whose code changed is **disabled**.
-
-```json
-{"ok":true,"result":{"text":"x was updated and has been disabled. Re-enable it in Cortland (Settings > Extensions) to run the new version.",
-  "update":{"id":"x","updated":true,"version_before":"1.0.0","version_after":"1.1.0","disabled":true}}}
-```
-
-`text` is present only when `disabled` is `true`. `version_before`,
-`version_after`, `invalid`, and `disabled` are each omitted when nil.
 
 ---
 
@@ -1784,6 +1736,68 @@ later turn's or another session's (§3.24). Any other `reason`, and a subagent's
 transcript of a resumed session (`source` `load`), or a reset for a new one,
 whose payload names none.
 
+**Session Recall.** Each session is one row, read from
+`~/.grok/sessions/<folder, percent-encoded>/<id>/`:
+
+- `updates.jsonl` has the text. A message's `user_message_chunk` lines (those of
+  one prompt share `_meta.promptIndex`), or its `agent_message_chunk` lines, are
+  joined and read as one; a thought, a tool call or the turn's end closes it. A
+  `tool_call` is shown by its `title`, or a later `tool_call_update`'s. Tool output
+  and thoughts aren't read, nor are prompts Grok marks `syntheticPrompt` or
+  `hideFromScrollback`. A line's time is `timestamp_us`, else `timestamp`.
+- `summary.json` has the id and cwd (`info`), the title (`generated_title`, else
+  `session_summary`, else the first prompt is shown), the start (`created_at`) and,
+  when no prompt's line has a time, the last activity (`last_active_at`). Without
+  it the row still lists, cwd unknown. The cwd is never taken from the folder's name.
+- A session with no prompt in it isn't listed.
+- A subagent has a session of its own in the same tree, maybe under another folder,
+  with its task logged as a prompt. Its `session_kind` is `subagent`, and only the
+  parent names it, in `<parent>/subagents/<id>/meta.json`. It takes its parent's
+  session id and is not a root, so it folds into the parent's row; with no parent
+  found it isn't listed. `grok -p` sessions (`headless`) and forks, which have a
+  `parent_session_id`, are the person's own.
+
+Resume is `grok --resume <id>`.
+
+**In a sandboxed pane** `~/.grok` is another folder, one for all the sandboxed
+panes of a workspace and kept between them:
+`~/.local/state/cortland/sandbox-agents/<workspace>/grok/.grok`, where
+`<workspace>` is the first 24 hex digits of the SHA-256 of its path and a
+`workspace.json` beside `grok/` has `home` and `root`. What's in it is taken as
+written by the sandbox: Cortland follows no link there and reads only plain files.
+
+- **Settings** and what Grok runs are mounted over it read-only from the real
+  folder: `config.toml`, `trusted_folders.toml`, `sandbox.toml`,
+  `requirements.toml`, `managed_config.toml`, `disabled-hooks`, `hooks-paths`,
+  `permission.toml`, `pager.toml`, `keybindings.toml`, `workspaced.toml`,
+  `mcp.json`, `lsp.json`, `settings.json`, `AGENTS.md`, `CLAUDE.md`, the signed
+  policies (`managed_*.sig.json`, `team_hooks*.json`), `hooks/`, `skills/`,
+  `commands/`, `plugins/`, `installed-plugins/`, `marketplace-cache/`,
+  `bundled/`, `bundles/`, `docs/`, `vendor/`, `bin/`, `agents/`, `roles/`,
+  `rules/`, `personas/`, `workflows/`, `extensions/`. For one that's missing an
+  empty file (`{}` for JSON settings) or folder of Cortland's is mounted; nothing
+  is made in the real folder. Grok and the gate's check above take an empty one
+  as a missing one. The rest of an install (`downloads/`, `runtime/`, …), scripts
+  and other `*.toml` and `*.md` files there are mounted when they exist.
+- **`daemon/`** is empty and private to each sandbox.
+- **`auth.json`** is a copy without any refresh token, mode `0600`, put there by
+  rename when a pane starts and whenever the person's own changes, and deleted
+  when they sign out. A file that isn't an object of logins, each with a `key`
+  and, if any, an ISO 8601 `expires_at`, gives no copy. Nor does one with a
+  refresh token's value under another name.
+- **Renewal.** 10 minutes before the login expires, or after, while a sandboxed
+  pane whose workspace has used Grok runs, cortlandd starts the person's own
+  `grok models` outside any sandbox, with no input, in an empty folder of its own,
+  with `GROK_HOME` set to `~/.grok` and
+  `GROK_AUTH_EARLY_INVALIDATION_SECS=10800`, without which Grok renews nothing
+  that early. Only a later `expires_at` counts as renewed: Grok can exit 0 or say
+  it's signed out either way. One login is tried three times at most, at least 5
+  minutes apart and twice as long after each failure.
+- **Conversations** begun inside stay there. Session Recall reads them from there,
+  with the workspace as their cwd and the folder's name as their id, whatever
+  `summary.json` says. `log_path` in a report names the path inside, which
+  cortlandd maps to the one outside.
+
 **Which hook speaks.** Grok also runs the hooks in `~/.claude/settings.json`, so
 someone with both integrations has two Cortland hooks for each event. Only the
 one that says `grok` reports. Every helper, the edit gate included, exits 0
@@ -1889,6 +1903,7 @@ terminal library's default environment:
 | `CORTLAND_APPROVAL_MODE_FILE` | `$HOME/.config/cortland/approval-mode`, a file holding one word (`ask`, `auto`, `review`, `bypass`), mode `0600` | Shell wrappers and shims read it every time an agent starts. |
 | `CORTLAND_SHIM_DIR` | `$HOME/.config/cortland/shims` (holds `claude`, `codex`, `agy`, and `grok` shims, mode `0755`) | The worker launch script prepends it to `PATH`. |
 | `CORTLAND_PROOF_DIR` | **[linux]** The pane's proof folder, `$XDG_RUNTIME_DIR/cortland/proof/<pane id>` (else under the cache folder, or on a managed remote host `~/.local/share/cortland/remote/shell/proof/`; `/tmp/cortland-proof-<uid>/` if that's inside a repository), mode `0700`, made before the pane starts and mounted at the same path in a sandboxed pane. Empty if it can't be made. `cortlandd` deletes one unused for a week. | Agents building proof; the `codex` wrapper and shims |
+| `BROWSER` | **[linux]** In a sandboxed pane only: `$HOME/.config/cortland/shell-integration/xdg-open`, a script that sends web links to `open_url` (§13.10). Not set when `[sandbox] env` passes the person's own in. | Programs that open a web page |
 | `CORTLAND_ACTIVE_APPROVAL_REVIEWER` | `auto_review` or `user`. Set **only** for a `command` worker whose program is `codex` and whose argv Cortland injects approval flags into (§8.3). | `cortland-agent-status` (`ready` becomes `gated`) |
 
 Inherited from the terminal library's defaults (**[mac]**, from SwiftTerm's
@@ -2171,7 +2186,7 @@ telemetry, and the edit gate working without changes:
 
 **Optional** (only `cortland-ctl` subcommands use these)
 
-- [ ] `show_diff` open-file mode, the legacy `agent_ready`/`agent_busy`/`agent_done`/`agent_idle` verbs (set the tab badge and reply `{"ok":true}`), and `extension_validate`/`extension_install`/`extension_update`.
+- [ ] `show_diff` open-file mode and the legacy `agent_ready`/`agent_busy`/`agent_done`/`agent_idle` verbs (set the tab badge and reply `{"ok":true}`).
 
 ---
 
@@ -3193,7 +3208,7 @@ commands resolve: name, short id, worker id; `none` for no lead; from the
 sandbox socket only the caller's pane or `none`). A fix item (`fix_of`) has
 its owner's lead. The reply adds `lead` when there is one. Beside it the
 stack file and each item get `lead_conversation` (`claude:<id>`,
-`codex:<id>`, `agy:<id>`: from the lead pane's launch argv, else its own
+`codex:<id>`, `agy:<id>`, `grok:<id>`: from the lead pane's launch argv, else its own
 telemetry's transcript path; never from the text) and, for a sandboxed lead,
 `lead_workspace` (its sandbox root). When another agent takes the lead over,
 `lead_discussion` keeps the first one's conversation. When a question comes and the lead's
@@ -3258,7 +3273,7 @@ item moves on), unsent_stage? (with `unsent`: `held`, never typed
 and waiting on you, or `unconfirmed`, typed but not seen taken),
 worker_conversation?, worker_workspace?,
 reviewer_conversation?, reviewer_workspace? (the run's worker's and reviewer's
-agent conversations, `claude:<id>` | `codex:<id>` | `agy:<id>`, and their sandbox
+agent conversations, `claude:<id>` | `codex:<id>` | `agy:<id>` | `grok:<id>`, and their sandbox
 workspaces: from the pane's launch argv, else its transcript telemetry; cleared
 by retry), auto_resumes? (times this run's gone worker was resumed by itself,
 `[queue] auto_resume`; cleared by retry), review_restarted? (true once this
@@ -3308,7 +3323,7 @@ that counts as a wait), began (the item's), progress? (while checks run, the que
 | `queue_rerun_ci` | `id` (stack, or a loose item) | Yours (not from an agent's pane). For Re-run CI: asks origin and GitHub about the unit's PR again, then has GitHub re-run its failed and cancelled jobs, `gh run rerun <run> --failed -R <host/repo>` once for each GitHub Actions run with a failing check (docs/queue.md, "A check GitHub stopped"). Replies `{unit, ci (what the checks come to now: "pending" once something was re-run), runs: [the runs re-run]}`; with nothing failing any more, `runs` is empty and nothing was re-run. Fails with "Nothing was re-run: …" when the unit isn't ready or has no PR, one is under way for it, GitHub can't be asked, the PR isn't open or isn't at the accepted commit, or no failing check is a GitHub Actions job of the PR's repository; with "Re-run CI failed: <GitHub's message>" when GitHub refuses a run (the others are still re-run), which the check then carries as `rerun_error`. |
 | `queue_update_branch` | `id` (stack, or a loose item) | Yours (not from an agent's pane). For Update branch: asks origin and GitHub about the unit's PR again, then has GitHub merge the PR's base into its branch, `gh api --hostname <host> repos/<owner>/<repo>/pulls/<n>/update-branch -X PUT` (docs/queue.md, "Update branch"). Replies `{unit, updating: true}`: GitHub makes the merge after it answers, so the PR is looked up often until its head moves, for 5 minutes at most, and the view's `pr` has `updating` meanwhile. Fails with "Nothing was updated: …" when the unit isn't ready or has no PR, one is under way for it, its PR is being published or a fix of it is under way, GitHub can't be asked, the PR isn't open, isn't at the accepted work (or that with only its base merged in) or isn't behind its base any more; with "Update branch failed: <GitHub's message>" when GitHub refuses, which the view's `pr` then carries as `update_error`. |
 | `queue_update_base` | `id`, `expect_head`, `expect_onto` (both required) | Yours (not from an agent's pane). For `checks_explain.update`: rebases the item's branch, in its worktree, from its pinned `base_commit` onto `expect_onto`, which must be its base branch's commit now (`base`, else the default branch), from `expect_head`, which must be the branch's commit now (`git rebase --no-update-refs --onto <expect_onto> <base_commit>`, no autostash); then `base_commit` is `expect_onto` and the checks run again as `queue_recheck`'s (`trigger: "update"`). Refused, nothing changed, when either commit moved ("look again"), the worktree has uncommitted or untracked files ("Cortland never discards them"), it isn't on the branch, the item has a PR or isn't in review, an agent reviews it, another item started on its branch, its worker's pane is gone, or the base branch doesn't hold the pinned base. A conflict is aborted (`git rebase --abort`) and fails with the conflicting files and the branch's commit, unchanged. Updates and conflicts are kept in `base_updates` and logged in the task file. Replies `{id, state: "checking", rechecking: true, base_commit, head_before, head_after}`. |
-| `queue_resume` | `id` | Yours (not from an agent's pane). review \| blocked → running, for an item whose worker's session is gone and whose `worker_conversation` is known: a new worker of the item's task, role `<id>`, launched in the queue's tab with the worker command's agent resume command (`claude … --resume <id>`, `codex … resume <id>`, `agy … --conversation <id>`) and, as its prompt, "Cortland restarted and your session ended. Carry on where you left off: queue item <id>, "<title>". Report with cortland-ctl report when done.", in the item's worktree and branch with its sandbox settings. Logged in the task file and the answers (`kind: "resume"`). The reply waits for the pane: `{id, state: "running", resumed: true}`. Refused with the reason when the conversation is unknown, the worktree or task is gone, the worker is live, the agent is reviewing it, or a sandboxed worker's recorded workspace isn't its worktree. |
+| `queue_resume` | `id` | Yours (not from an agent's pane). review \| blocked → running, for an item whose worker's session is gone and whose `worker_conversation` is known: a new worker of the item's task, role `<id>`, launched in the queue's tab with the worker command's agent resume command (`claude … --resume <id>`, `codex … resume <id>`, `agy … --conversation <id>`, `grok … --resume <id>`) and, as its prompt, "Cortland restarted and your session ended. Carry on where you left off: queue item <id>, "<title>". Report with cortland-ctl report when done.", in the item's worktree and branch with its sandbox settings. Logged in the task file and the answers (`kind: "resume"`). The reply waits for the pane: `{id, state: "running", resumed: true}`. Refused with the reason when the conversation is unknown, the worktree or task is gone, the worker is live, the agent is reviewing it, a sandboxed worker's recorded workspace isn't its worktree, or a `grok` worker's conversation was begun with the item's sandbox the other way (on, now off, or off, now on). |
 | `queue_allow` | `id`, `path` (absolute, existing) | After a sandbox denial: adds `path` to the item's `sandbox_allow` (mounted read-write on its runs) and retries it, as `queue_retry`. Refused for home itself, anything holding it, or `/`. Not from an agent's pane. |
 | `queue_drop` | `id` (item or stack), `remove_worktree` (bool) | → dropped (a stack: everything in it not done). Closes the pane and ends the task; `remove_worktree` removes the worktree even with changes. Started items after it go stale. |
 | `queue_order` | `ids` (item ids, in their new panel order) | Drag to reorder: the items get `order` 1, 2, 3, … in that order (others keep theirs). Replies `{order, changed}`. Not from an agent's pane. |
@@ -3613,3 +3628,38 @@ ms, base 36), no `needs`, the station's status "Waiting for the lead to decide" 
 or `lead_timeout` passes, it's the person's with a `needs` event of `kind`
 `review` and `lead_note` saying why. Accepting, sending back, dropping or
 retrying the item clears `lead_asked`.
+
+### 13.10 Web links (`open_url`)
+
+Opens a link in the person's browser. `cortland-ctl open-url <url>`.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `url` | string | yes | the link |
+
+Replies `{"ok":true}` once the desktop has been asked to open it. Only `http` and
+`https` links (in any case) with `://` and a host, at most 8192 bytes of UTF-8.
+Refused: a user name or password (any `@` before the first `/`, `?` or `#`), a
+`\` in that part, control characters (C0, DEL, C1), and a port above 65535.
+
+An ordinary pane, or a program outside Cortland, may open any such link. For a
+sandboxed pane the link may only go where its own network does, as a link can
+carry data out. `cortlandd` decides this from the pane's own sandbox, and the
+window decides again before it opens the link.
+
+| When | `error` |
+|---|---|
+| `url` missing or not a string | `Invalid arguments for command: open_url` |
+| Not such a link | `Only web links can be opened: http or https with a host, no user name or password, no control characters, and at most 8192 bytes` |
+| From an offline pane | `Not allowed from an offline pane: open_url` |
+| From a pane limited to listed hosts, to another host or port (80 for `http` and 443 for `https` when the link has none) | `Not allowed from this pane: its sandbox reaches only the hosts in allow_hosts, and <host>:<port> isn't one` |
+| On the sandbox socket, from no pane Cortland finds | `Not allowed from a sandboxed pane Cortland can't find: open_url` |
+| No window is open | `Couldn't open the link: Cortland has no window open.` (with `no_window`) |
+| The desktop can't open it | `Couldn't open the link: <why>` |
+| The window is a remote one (`--remote`) | `Not available in remote windows: the link is from a program on <host>.` |
+
+Programs in a sandboxed pane get here without knowing about it. A script,
+`~/.config/cortland/shell-integration/xdg-open`, is their `BROWSER`, and is mounted
+read-only over the system's `/usr/bin/xdg-open` (or the file that links to) when
+there is one. Given one `http` or `https` link it runs `cortland-ctl open-url`;
+given anything else it says so and exits 1.

@@ -1101,6 +1101,8 @@ private slots:
         writeFile(rig.proj + "/.prettierrc", "the config");
         QDir().mkpath(rig.home + "/.claude");
         writeFile(rig.home + "/.claude/login", "secret");
+        QDir().mkpath(rig.home + "/.grok");
+        writeFile(rig.home + "/.grok/config.toml", "secret");
         QFile tool(rig.tools + "/prettier");
         QVERIFY(tool.open(QIODevice::WriteOnly));
         tool.write(R"(#!/usr/bin/env perl
@@ -1113,6 +1115,7 @@ sub put { open(my $f, '>', $_[0]) or return 'no'; print $f 'changed'; close($f) 
         tool.write(R"(print uc($text), 'config: ', get("$proj/.prettierrc"), "\n";
 put("$home/new");
 print 'login: ', get("$home/.claude/login"), "\n";
+print 'grok: ', get("$home/.grok/config.toml"), "\n";
 print 'project: ', put("$proj/new"), "\n", 'file: ', put("$proj/src/a.ts"), "\n";
 print 'tcp: ', (IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Timeout => 3) ? 'yes' : 'no'), "\n";
 )");
@@ -1122,7 +1125,7 @@ print 'tcp: ', (IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port
         tool.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
 
         QCOMPARE(rig.formatted(rig.file),
-                 QString("TEXT\nconfig: the config\nlogin: no\nproject: no\nfile: no\ntcp: no\nunix: no\nunix: no\nunix: no\n"));
+                 QString("TEXT\nconfig: the config\nlogin: no\ngrok: no\nproject: no\nfile: no\ntcp: no\nunix: no\nunix: no\nunix: no\n"));
         QVERIFY(!QFile::exists(rig.home + "/new"));
         QVERIFY(!QFile::exists(rig.proj + "/new"));
         QCOMPARE(readFile(rig.file), QByteArray("on disk\n"));
@@ -1137,7 +1140,7 @@ print 'tcp: ', (IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port
         outside.closeWriteChannel();
         QVERIFY(outside.waitForFinished(20000));
         QCOMPARE(QString::fromUtf8(outside.readAllStandardOutput()),
-                 QString("TEXT\nconfig: the config\nlogin: secret\nproject: yes\nfile: yes\ntcp: yes\nunix: yes\nunix: yes\nunix: yes\n"));
+                 QString("TEXT\nconfig: the config\nlogin: secret\ngrok: secret\nproject: yes\nfile: yes\ntcp: yes\nunix: yes\nunix: yes\nunix: yes\n"));
         QVERIFY(QFile::exists(rig.home + "/new"));
         QCOMPARE(readFile(rig.file), QByteArray("changed"));
     }

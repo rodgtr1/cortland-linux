@@ -53,7 +53,7 @@ HEADERS += \
     ../src/proofcard.h \
     ../src/verify.h \
     ../src/sandbox.h \
-    ../src/sandboxsessions.h ../src/codexsandbox.h ../src/agysandbox.h ../src/privatefiles.h \
+    ../src/sandboxsessions.h ../src/codexsandbox.h ../src/agysandbox.h ../src/groksandbox.h ../src/privatefiles.h \
     ../src/worktrees.h
 
 SOURCES += \
@@ -95,5 +95,5 @@ SOURCES += \
     ../src/proofcard.cpp \
     ../src/verify.cpp \
     ../src/sandbox.cpp \
-    ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/agysandbox.cpp ../src/privatefiles.cpp \
+    ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/agysandbox.cpp ../src/groksandbox.cpp ../src/privatefiles.cpp \
     ../src/worktrees.cpp

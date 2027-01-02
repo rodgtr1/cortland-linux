@@ -1,6 +1,6 @@
 ---
 name: second-opinion
-description: Get an independent second opinion on a conclusion, finding or change from another agent (a different model or CLI) running in a visible Cortland pane. Use when the user says "get a second opinion", "double-check this with another model", "have codex review this", "sanity-check my conclusion", or names a reviewer ("second opinion from opus", "second-opinion codex"). The reviewer is a separate CLI process in the same tab; you wait for its verdict, read it off the pane, then weigh it yourself. Only runs when the user asks; it starts a second agent session.
+description: Get an independent second opinion on a conclusion, finding or change from another agent (a different model or CLI) running in a visible Cortland pane. Use when the user says "get a second opinion", "double-check this with another model", "have codex review this", "sanity-check my conclusion", or names a reviewer ("second opinion from opus", "second-opinion codex", "second opinion from grok"). The reviewer is a separate CLI process in the same tab; you wait for its verdict, read it off the pane, then weigh it yourself. Only runs when the user asks; it starts a second agent session.
 cortland-palette: true
 cortland-palette-label: Get a Second Opinion
 ---
@@ -55,8 +55,9 @@ Argument form: `[provider] [model]`. Prefer a different family from your own
 different mistakes.
 
 **Nothing named:** list the reviewer CLIs that are installed (`command -v
-claude codex agy`). If only one besides your own is there, use it; otherwise
-ask the user which provider, and only that. Use the provider's default model:
+claude codex agy`). If only one besides your own is there, use it; if none is
+but `grok` is installed, use Grok (otherwise it's used only when the user names
+it); otherwise ask the user which provider, and only that. Use the provider's default model:
 don't ask for a model, and don't pass one.
 
 **A model named** (`second opinion from opus`, `second-opinion hydrogen`,
@@ -68,6 +69,7 @@ change. Look the name up in the providers' own lists:
 | `claude` | short names `fable`, `opus`, `sonnet`, `haiku` always mean the latest; a full id like `claude-opus-5-5` also works | `claude [--model <name>] -- "<packet>"` (interactive) |
 | `agy` | `agy models` (id, then a display name) | `agy [--model <id>] -i "<packet>"` (interactive, `-i` last) |
 | `codex` | `codex debug models \| jq -r '.models[] \| select(.visibility=="list") \| .slug'` (newest first) | `codex exec [-m <slug>] "<packet>"` (one-shot) |
+| `grok` | `grok models` (the default is marked) | `grok [--model <id>] "<packet>"` (interactive, the packet last, no `-i`) |
 | `ollama` | `ollama list` | `ollama run <model> "<packet>"` (one-shot; a model is required) |
 
 Skip a provider whose CLI isn't installed, and skip a list command that fails.
@@ -86,8 +88,8 @@ Skip a provider whose CLI isn't installed, and skip a list command that fails.
 Say which reviewer and model you picked before you launch it.
 
 `-p` means `--print` to `claude` but `--profile` to `codex`; Codex's one-shot
-mode is the `exec` subcommand. Don't add permission flags: `claude`, `codex`
-and `agy` started with `--exec` get Cortland's.
+mode is the `exec` subcommand. Don't add permission flags: `claude`, `codex`,
+`agy` and `grok` started with `--exec` get Cortland's.
 
 ## 2. Check for room in the tab
 

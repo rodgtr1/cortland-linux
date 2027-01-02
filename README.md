@@ -32,9 +32,9 @@ and building from source.
   inbox](#agent-inbox)). It shows each agent's state (working,
   waiting for you, done), what it's doing ("Running tests · 6m", when it says)
   and which queue work it's for, context usage, and cost, under the pane's name
-  or a worker's role, else the agent's own title for the session (Claude Code
-  and Antigravity write one, and a Pi session has the name you give it), else
-  the tab's title.
+  or a worker's role, else the agent's own title for the session (Claude Code,
+  Antigravity and Grok write one, and a Pi session has the name you give it),
+  else the tab's title.
   `Ctrl+Shift+J` jumps to the next agent that needs you, and a desktop
   notification focuses that pane when you click it. A command that fails in a
   pane you aren't looking at joins the same cycle. What each closed tab's
@@ -80,7 +80,8 @@ and building from source.
   Uses your `gh` login; see [Pull requests](#pull-requests).
 - **Continue in Fresh Session** (right-click a tab): the agent writes a
   handoff file, and a new tab starts a fresh session of the same CLI that
-  picks up from it. The original tab is left alone.
+  picks up from it. Works with Claude Code, Codex, Pi, Antigravity and Grok. The
+  original tab is left alone.
 - **Worktrees and git in one panel.** The Changes panel (Ctrl+Shift+G) lists
   the repository's worktrees with each one's agent, changed files, checks and
   PR. It shows the focused pane's; click another to see its files, stage,
@@ -95,8 +96,9 @@ and building from source.
   panes aren't sandboxed unless you set `[sandbox] enabled = true`; queue
   workers are by default. What a sandboxed pane can still reach:
   - **Agents' own folders** (`~/.claude`, `~/.codex`, and the like), with
-    their logins (Codex's without the part that can renew it). Claude Code, Pi,
-    Codex and Antigravity's `agy` see only this project's conversations there
+    their logins (Codex's and Grok's without the part that can renew them).
+    Claude Code, Pi, Codex, Grok and Antigravity's `agy` see only this project's
+    conversations there
     (see below). What can still be read: the old Gemini CLI's own files,
     conversations included (all of `~/.gemini` but Antigravity's folders); a few
     files that name your other projects without their content (Codex's
@@ -109,6 +111,8 @@ and building from source.
     servers and Ollama. `allow_network = false` stops all of this, but a
     cloud agent then can't work. `allow_hosts` is the way between: only the
     hosts you list (see [Only the hosts you list](#only-the-hosts-you-list)).
+    Web links open in your browser through Cortland, except from an offline
+    pane. A pane limited to listed hosts can open only links to those.
   - **Secrets in shell and tool settings.** Shell startup files are readable,
     so secrets exported in them are too. So are tools' settings files, such as
     `~/.config/git/config` and `~/.cargo/config.toml`, with any token written
@@ -211,10 +215,31 @@ and building from source.
   - **Deleting one outside** (`agy conversations clean`) removes only the link,
     which comes back. Delete it in a sandboxed pane of the workspace.
 
+  xAI's Grok keeps every project's conversations, its memory and the login in
+  `~/.grok`. So the sandboxed panes of a workspace share a folder of their own in
+  its place, under `~/.local/state/cortland/sandbox-agents` too:
+  - **Conversations begun in a sandboxed pane** stay in that folder. Session
+    Recall finds them, and any sandboxed pane of the workspace can resume them.
+    An ordinary pane can't: Session Recall and `grok --resume <id>` then say
+    which workspace's sandboxed pane to use. Conversations begun in ordinary
+    panes, and Grok's memory, aren't visible inside.
+  - **Your settings** (`config.toml`, trusted folders, hooks, skills, commands,
+    plugins, MCP servers, and scripts right in `~/.grok`) are there, read-only.
+    One you don't have is there empty, so a sandbox can't make its own. What you
+    change inside, such as trusting a folder or adding a plugin, isn't kept.
+  - **Your login** is copied in without its refresh token, and never out. Grok's
+    lasts six hours. Shortly before it ends, if a sandboxed pane uses Grok,
+    Cortland runs your own `grok models` in the background, outside the sandbox
+    and away from any project, to renew it. After three failures it stops trying
+    until the login changes. Grok inside then says it isn't signed in: use Grok
+    once in an ordinary pane, and it carries on. Signing out outside removes the
+    copies. A login file Cortland can't read, or whose format it doesn't know,
+    isn't copied, and the pane says so.
+
   Name a hidden folder in `extra_ro` or `extra_rw` to open it, for example
   `~/.claude/projects`, `~/.claude/plans`, `~/.claude/history.jsonl` or
-  `~/.codex/sessions`; naming `~/.claude` isn't enough. Naming `~/.codex` in
-  `extra_rw` gives sandboxed panes the real one, with everything in it.
+  `~/.codex/sessions`; naming `~/.claude` isn't enough. Naming `~/.codex` or
+  `~/.grok` in `extra_rw` gives sandboxed panes the real one, with everything in it.
 
   One more limit: the read-only settings files sit in folders the sandbox can
   write to (`.git`, `~/.claude`, `~/.gemini`, and the like), and each is kept
@@ -289,8 +314,8 @@ and building from source.
   Markdown reader. Formatters run in a sandbox with no network, and can't
   change files. Unsaved edits to local files survive a crash: open the file
   again to recover or discard them.
-- **Session Recall** (`Ctrl+Shift+S`): search past Claude, Codex, Pi, and
-  Antigravity sessions, most recently used first. Each shows the last thing
+- **Session Recall** (`Ctrl+Shift+S`): search past Claude, Codex, Pi,
+  Antigravity, and Grok sessions, most recently used first. Each shows the last thing
   you asked; arrow through them to read their last few exchanges beside the
   list, and resume one in the right directory, or go to it where it's still
   running. A session is listed under the agent's own title; one without (Codex
@@ -340,7 +365,7 @@ List as few as you can, and avoid wide wildcards such as `*.googleapis.com`.
 those variables get nothing. A proxy your own network needs isn't supported, and
 proof screenshots of a site the agent serves aren't taken.
 
-Hosts each agent needs, with all four using the proxy:
+Hosts each agent needs. All use the proxy; Grok's row hasn't been tried with it yet:
 
 | Agent | To work | To sign in | Optional |
 |---|---|---|---|
@@ -348,6 +373,7 @@ Hosts each agent needs, with all four using the proxy:
 | Codex, ChatGPT login | `chatgpt.com`, `auth.openai.com` (renews the login) | `auth.openai.com` | `ab.chatgpt.com` (metrics) |
 | Codex, API key | `api.openai.com` | | |
 | Antigravity (`agy`), personal account | `daily-cloudcode-pa.googleapis.com`, `www.googleapis.com`, `oauth2.googleapis.com` (renews the login) | `accounts.google.com`, `antigravity.google` | `aicode.googleapis.com` |
+| Grok | `cli-chat-proxy.grok.com` | `auth.x.ai` (also renews the login, which Cortland does outside the sandbox) | |
 | Pi | its provider's: `api.anthropic.com`, `api.openai.com`, `chatgpt.com` or `generativelanguage.googleapis.com` | Anthropic: `platform.claude.com`, `claude.ai`. OpenAI: `auth.openai.com`. Google: `accounts.google.com`, `oauth2.googleapis.com` | `pi.dev` (version check) |
 
 Sign in from an ordinary pane: most sign-ins end with the browser calling back to

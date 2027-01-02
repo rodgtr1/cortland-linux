@@ -107,6 +107,12 @@ All four ways end up as the same file. Every new item is a **draft**, except
    it's yours. A `sandbox_allow` path that is, or links to, `/` or your home
    is refused.
 
+   **Grok in the sandbox.** Grok works, asks, reports and reviews sandboxed like
+   any other agent (README, "Sandboxed panes"). Its conversations stay where they
+   were begun: a worker that ran sandboxed is resumed only while its item's
+   sandbox is on, and one that ran without only while it's off. Otherwise Resume
+   and Send back say so, and Retry starts a new one.
+
 ## Which queue
 
 Each repository has one queue, in its main checkout's `.cortland/queue/`.
@@ -1993,7 +1999,9 @@ stays yours.
   else Codex's top model (`codex`) if installed, else `claude --model opus`;
   a Codex or agy worker gets `claude --model opus` if `claude` is installed,
   else the third family if that is (a Codex worker Neon via agy, an agy
-  worker `codex`), else `claude --model opus`. Never a smaller model of the
+  worker `codex`), else `claude --model opus`. A Grok worker, or a command
+  Cortland doesn't know, gets what a Claude worker does. Grok is never the
+  default reviewer: name it yourself. Never a smaller model of the
   worker's family. Installed means on cortlandd's PATH or in
   `~/.local/share/mise/shims`, `~/.local/bin`, `/usr/local/bin` or
   `/usr/bin` (a desktop launch's PATH may lack them). Set `[queue] reviewer`
@@ -2202,13 +2210,13 @@ questions; the reviewer checks the work.
   reviewer). From a sandboxed pane, `lead:` may only name that pane or none.
 - **Its conversation:** beside `lead`, Cortland records the lead's agent
   conversation, `lead_conversation: claude:<session id>` (`codex:<id>`,
-  `agy:<id>`), on the stack file and each item (a fix item copies its
+  `agy:<id>`, `grok:<id>`), on the stack file and each item (a fix item copies its
   owner's), and for a sandboxed lead its workspace (`lead_workspace`, its
   sandbox root). It comes from what Cortland launched the lead's pane with
   (`claude --resume <id>`, `codex resume <id>`, `agy --conversation <id>`,
-  as Session Recall's Resume starts them), else from the transcript the
+  `grok --resume <id>` or `grok --session-id <id>`, as Session Recall's Resume starts them), else from the transcript the
   lead's own telemetry reports (Claude's `~/.claude/projects/…/<id>.jsonl`,
-  Codex's rollout file), so a lead started as a bare `claude` has one too.
+  Codex's rollout file, Grok's `~/.grok/sessions/…/<id>/updates.jsonl`), so a lead started as a bare `claude` has one too.
   A plan's own `lead_conversation:` is ignored. Unknown (no telemetry yet,
   agy started bare): none is recorded, and nothing follows.
 - **It follows its conversation:** when a question comes and the lead's
@@ -2470,7 +2478,7 @@ them. It's yours to press, never an agent's.
   with workers' questions and without tool calls or their output. Over 400,000
   characters, its first 100,000 and last 300,000 are kept, with a line that says
   how much was left out. Cortland finds the discussion by its id in Claude's,
-  Codex's or agy's own folders and follows no link out of them. Without it (its
+  Codex's, agy's or Grok's own folders and follows no link out of them. Without it (its
   log is gone), the agent reads the items alone.
 - **How it starts:** in a tab named "Lead", in the repository, with `[queue]
   worker`'s command. A sandboxed lead's successor is sandboxed in the same
@@ -2585,9 +2593,9 @@ worker's session is gone: …"), and Retry starts over on a fresh branch, or
   Your own Resume and a replaced reviewer don't count.
 
 - **Recorded:** each run's worker conversation, `worker_conversation:
-  claude:<id>` (`codex:<id>`, `agy:<id>`), as the lead's is: from what Cortland
+  claude:<id>` (`codex:<id>`, `agy:<id>`, `grok:<id>`), as the lead's is: from what Cortland
   launched its pane with, else from the transcript its own telemetry reports
-  (so a bare `claude` worker has one once it has run a turn; a bare `agy`
+  (so a bare `claude` or `grok` worker has one once it has run a turn; a bare `agy`
   hasn't). Sandboxed, its workspace too (`worker_workspace`). The reviewer's
   likewise (`reviewer_conversation`, `reviewer_workspace`). `queue show` shows
   them; a retry clears them.
@@ -2596,8 +2604,10 @@ worker's session is gone: …"), and Retry starts over on a fresh branch, or
   whose worker's session is gone, or that timed out (its ended pane may still
   be on screen). A new worker of the same task and role, in
   the queue's tab, launched with its worker command's resume (`claude … --resume
-  <id>`, `codex … resume <id>`, `agy … --conversation <id>`) in the item's
-  worktree and branch, sandboxed as before. The first thing it reads:
+  <id>`, `codex … resume <id>`, `agy … --conversation <id>`, `grok … --resume
+  <id>`) in the item's
+  worktree and branch, sandboxed as before. (Refused for a Grok worker whose
+  item's sandbox was turned on or off since.) The first thing it reads:
   "Cortland restarted and your session ended. Carry on where you left off:
   queue item <id>, "<title>". Report with cortland-ctl report when done."
   After a timeout it reads instead "You were stopped at the queue's time limit

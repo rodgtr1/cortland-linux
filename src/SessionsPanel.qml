@@ -3,7 +3,7 @@ import QtQuick.Controls
 import QtQuick.Controls.Material
 import QtQuick.Layouts
 
-// Session Recall: every past Claude Code, Codex, agy, and Pi session on this machine,
+// Session Recall: every past Claude Code, Codex, agy, Pi, and Grok session on this machine,
 // most recently used first, with the selected one's last few exchanges beside
 // the list when the window has room. Type to filter, Enter resumes the selected
 // one in a new tab, Ctrl+Enter shows its whole transcript, Esc closes. Deep
@@ -121,26 +121,26 @@ Popup {
                     } else if (event.key === Qt.Key_Escape) {
                         panel.close()
                         event.accepted = true
-                    } else if ((event.modifiers & Qt.ControlModifier) && event.key >= Qt.Key_1 && event.key <= Qt.Key_5) {
-                        // As ⌘1-5 on the Mac.
-                        recall.agentFilter = ["", "claude", "codex", "agy", "pi"][event.key - Qt.Key_1]
+                    } else if ((event.modifiers & Qt.ControlModifier) && event.key >= Qt.Key_1 && event.key <= Qt.Key_6) {
+                        // As ⌘1-5 on the Mac, and 6.
+                        recall.agentFilter = ["", "claude", "codex", "agy", "pi", "grok"][event.key - Qt.Key_1]
                         list.currentIndex = 0
                         event.accepted = true
                     }
                 }
             }
 
-            // All | Claude | Codex | Antigravity | Pi
+            // All | Claude | Codex | Antigravity | Pi | Grok
             Row {
                 objectName: "agentFilter"
                 Layout.fillWidth: parent.narrow
                 spacing: 2
                 Repeater {
-                    model: [{ key: "", label: qsTr("All") }, { key: "claude", label: "Claude" }, { key: "codex", label: "Codex" }, { key: "agy", label: "Antigravity" }, { key: "pi", label: "Pi" }]
+                    model: [{ key: "", label: qsTr("All") }, { key: "claude", label: "Claude" }, { key: "codex", label: "Codex" }, { key: "agy", label: "Antigravity" }, { key: "pi", label: "Pi" }, { key: "grok", label: "Grok" }]
                     delegate: Rectangle {
                         required property var modelData
                         readonly property bool on: recall.agentFilter === modelData.key
-                        // Closer together where all five and Deep barely fit.
+                        // Closer together, and agy by its short name, where all six and Deep barely fit.
                         width: filterLabel.implicitWidth + (panel.width < 400 ? 8 : 16)
                         height: 26
                         radius: Math.min(4, appTheme.radius)
@@ -148,7 +148,7 @@ Popup {
                         Label {
                             id: filterLabel
                             anchors.centerIn: parent
-                            text: modelData.label
+                            text: panel.width < 400 && modelData.key === "agy" ? "Agy" : modelData.label
                             color: parent.on ? appTheme.accent : appTheme.foreground
                             opacity: parent.on ? 1 : 0.7
                             font.pixelSize: 12
@@ -246,7 +246,7 @@ Popup {
                     anchors.centerIn: parent
                     visible: list.count === 0
                     text: recall.loading ? qsTr("Reading sessions…")
-                                         : recall.query.length > 0 ? "" : qsTr("No Claude Code, Codex, agy, or Pi sessions on this machine yet.")
+                                         : recall.query.length > 0 ? "" : qsTr("No Claude Code, Codex, agy, Pi, or Grok sessions on this machine yet.")
                     color: appTheme.foreground
                     opacity: 0.55
                 }

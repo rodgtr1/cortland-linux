@@ -21,6 +21,7 @@
 #include <QScopeGuard>
 #include <QSet>
 #include <QUrl>
+#include <QUuid>
 
 #include <algorithm>
 #include <climits>
@@ -5861,6 +5862,16 @@ QString launchConversation(const QStringList& argv) {
         const QString id = flagValue({QStringLiteral("--conversation")});
         return id.isEmpty() ? QString() : QStringLiteral("agy:") + id;
     }
+    if (prog == QLatin1String("grok")) {
+        // --fork [id] and --fork-session start a new session from an old one.
+        if (std::any_of(argv.cbegin() + 1, argv.cend(), [](const QString& a) {
+                return a == QLatin1String("--fork") || a.startsWith(QLatin1String("--fork=")) || a == QLatin1String("--fork-session");
+            }))
+            return {};
+        const QString id = flagValue({QStringLiteral("--resume"), QStringLiteral("-r"), QStringLiteral("--session-id"), QStringLiteral("-s")});
+        // --resume takes a session's title too, which isn't its id.
+        return QUuid::fromString(id).isNull() ? QString() : QStringLiteral("grok:") + id;
+    }
     if (prog == QLatin1String("codex")) {
         // `codex [options] resume <id>`: the subcommand, then its id.
         for (int i = 1; i + 1 < argv.size(); ++i) {
@@ -5882,7 +5893,9 @@ QStringList resumeArgv(const QStringList& workerArgv, const QString& conversatio
     const QString agent = conversation.left(colon), id = conversation.mid(colon + 1);
     static const QRegularExpression okId(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"));
     if (!okId.match(id).hasMatch()) return {};
-    if (agent != QLatin1String("claude") && agent != QLatin1String("codex") && agent != QLatin1String("agy")) return {};
+    if (agent != QLatin1String("claude") && agent != QLatin1String("codex") && agent != QLatin1String("agy") &&
+        agent != QLatin1String("grok"))
+        return {};
     // Its own command (its model, its flags) when it runs that agent; never
     // a conversation that command itself named.
     QStringList argv;
@@ -5904,6 +5917,18 @@ QStringList resumeArgv(const QStringList& workerArgv, const QString& conversatio
                     continue;
                 }
                 if (a.startsWith(QLatin1String("--conversation="))) continue;
+            } else if (agent == QLatin1String("grok")) {
+                static const QStringList named{QStringLiteral("--resume"), QStringLiteral("-r"), QStringLiteral("--session-id"),
+                                               QStringLiteral("-s"), QStringLiteral("--fork")};
+                if (named.contains(a)) {
+                    // Its id may be left out (the latest session).
+                    if (i + 1 < workerArgv.size() && !workerArgv[i + 1].startsWith(QLatin1Char('-'))) ++i;
+                    continue;
+                }
+                if (a.startsWith(QLatin1String("--resume=")) || a.startsWith(QLatin1String("--session-id=")) ||
+                    a.startsWith(QLatin1String("--fork=")) || a == QLatin1String("--fork-session") ||
+                    a == QLatin1String("--continue") || a == QLatin1String("-c"))
+                    continue;
             } else if (a == QLatin1String("resume")) {
                 break;  // codex: its own `resume …` and what follows
             }
@@ -5912,7 +5937,7 @@ QStringList resumeArgv(const QStringList& workerArgv, const QString& conversatio
     } else {
         argv << agent;
     }
-    if (agent == QLatin1String("claude")) argv << QStringLiteral("--resume") << id;
+    if (agent == QLatin1String("claude") || agent == QLatin1String("grok")) argv << QStringLiteral("--resume") << id;
     else if (agent == QLatin1String("codex")) argv << QStringLiteral("resume") << id;
     else argv << QStringLiteral("--conversation") << id;
     if (!prompt.isEmpty()) argv << prompt;
@@ -5972,6 +5997,10 @@ QString resumeBlocker(const Item& it, bool worktreeExists) {
 }
 
 QString transcriptConversation(const QString& path) {
+    // Grok names the session's folder, not the file.
+    static const QRegularExpression grok(QStringLiteral(
+        "/\\.grok/sessions/[^/]+/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/updates\\.jsonl$"));
+    if (const auto g = grok.match(path); g.hasMatch()) return QStringLiteral("grok:") + g.captured(1).toLower();
     const QString name = QFileInfo(path).fileName();
     static const QRegularExpression uuid(
         QStringLiteral("([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\\.jsonl$"));
@@ -6442,6 +6471,7 @@ QStringList agentChoices(const Installed& installed) {
         {QStringLiteral("claude"), QStringLiteral("claude --model sonnet")},
         {QStringLiteral("codex"), QStringLiteral("codex")},
         {QStringLiteral("agy"), QStringLiteral("agy --model gemini-4-neon-medium -i")},
+        {QStringLiteral("grok"), QStringLiteral("grok")},
     };
     QStringList out;
     for (const auto& [program, command] : all)

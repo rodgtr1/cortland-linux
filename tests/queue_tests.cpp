@@ -3510,6 +3510,19 @@ private slots:
             QCOMPARE(defaultReviewer(worker, codexOnly), codex);
             QCOMPARE(defaultReviewer(worker, agyOnly), opus);
         }
+        // A Grok worker, like any command Cortland doesn't know: a capable model
+        // of another family. Grok itself is never picked, installed or not.
+        const Installed grokToo = only({QStringLiteral("grok")});
+        for (const char* w : {"grok", "grok --model grok-4.6", "/usr/bin/grok", "my-agent --fast"}) {
+            const QString worker = QString::fromLatin1(w);
+            QCOMPARE(defaultReviewer(worker, both), neon);
+            QCOMPARE(defaultReviewer(worker, agyOnly), neon);
+            QCOMPARE(defaultReviewer(worker, codexOnly), codex);
+            QCOMPARE(defaultReviewer(worker, with({})), opus);
+            QCOMPARE(defaultReviewer(worker, grokToo), opus);
+            QCOMPARE(defaultReviewer(worker), opus);
+        }
+        for (const char* w : {"claude", "codex", "agy", "gemini"}) QCOMPARE(defaultReviewer(QString::fromLatin1(w), grokToo), opus);
         // Never Sonnet or Haiku: a smaller model's verdict means little.
         for (const char* w : {"claude --model opus", "claude --model sonnet", "claude"})
             for (const Installed& i : {both, agyOnly, codexOnly, neither}) {
@@ -4601,7 +4614,9 @@ private slots:
         QCOMPARE(defaultHandsOff(QString()), QStringLiteral("check"));
         QCOMPARE(agentChoices([](const QString& p) { return p == QLatin1String("claude"); }),
                  (QStringList{QStringLiteral("claude --model opus"), QStringLiteral("claude --model sonnet")}));
-        QCOMPARE(agentChoices().size(), 4);
+        QCOMPARE(agentChoices(),
+                 (QStringList{QStringLiteral("claude --model opus"), QStringLiteral("claude --model sonnet"), QStringLiteral("codex"),
+                              QStringLiteral("agy --model gemini-4-neon-medium -i"), QStringLiteral("grok")}));
     }
 
     void loadItemAndStack_andReportPath() {
@@ -6544,6 +6559,23 @@ private slots:
         QVERIFY(launchConversation({"claude", "--resume", id, "-r", "other"}).isEmpty());
         QVERIFY(launchConversation({"claude", "attach", id}).isEmpty());
         QVERIFY(launchConversation({"sh", "-c", "claude --resume " + id}).isEmpty());
+        const QString grok = QStringLiteral("grok:") + id;
+        QCOMPARE(launchConversation({"grok", "--resume", id}), grok);
+        QCOMPARE(launchConversation({"/usr/bin/grok", "--permission-mode", "default", "--resume", id, "Carry on."}), grok);
+        QCOMPARE(launchConversation({"grok", "--resume=" + id}), grok);
+        QCOMPARE(launchConversation({"grok", "-r", id}), grok);
+        QCOMPARE(launchConversation({"grok", "--session-id", id}), grok);
+        QCOMPARE(launchConversation({"grok", "--session-id=" + id}), grok);
+        QCOMPARE(launchConversation({"grok", "-s", id}), grok);
+        QVERIFY(launchConversation({"grok"}).isEmpty());
+        QVERIFY(launchConversation({"grok", "--model", "grok-4.6", "Do it."}).isEmpty());
+        QVERIFY(launchConversation({"grok", "--resume"}).isEmpty());  // the latest, whichever that is
+        QVERIFY(launchConversation({"grok", "--resume", "Sort results"}).isEmpty());  // a title
+        QVERIFY(launchConversation({"grok", "--resume", "sort"}).isEmpty());
+        QVERIFY(launchConversation({"grok", "--fork", id}).isEmpty());
+        QVERIFY(launchConversation({"grok", "--fork=" + id}).isEmpty());
+        QVERIFY(launchConversation({"grok", "--resume", id, "--fork"}).isEmpty());
+        QVERIFY(launchConversation({"grok", "--resume", id, "--fork-session"}).isEmpty());
         QVERIFY(launchConversation({"codex", "resume", "--last"}).isEmpty());
         QVERIFY(launchConversation({}).isEmpty());
 
@@ -6555,6 +6587,12 @@ private slots:
         QVERIFY(transcriptConversation("/tmp/" + id + ".jsonl").isEmpty());
         QVERIFY(transcriptConversation("/home/me/.claude/projects/x/agent-" + id + ".jsonl").isEmpty());
         QVERIFY(transcriptConversation({}).isEmpty());
+        const QString grokDir = "/home/me/.grok/sessions/%2Fhome%2Fme%2Frepo/" + id;
+        QCOMPARE(transcriptConversation(grokDir + "/updates.jsonl"), grok);
+        QVERIFY(transcriptConversation(grokDir + "/other.jsonl").isEmpty());
+        QVERIFY(transcriptConversation("/home/me/.grok/sessions/" + id + "/updates.jsonl").isEmpty());
+        QVERIFY(transcriptConversation("/home/me/.grok/sessions/%2Fr/not-an-id/updates.jsonl").isEmpty());
+        QVERIFY(transcriptConversation("/tmp/sessions/%2Fr/" + id + "/updates.jsonl").isEmpty());
         QCOMPARE(leadMovedText("b38", "536"), QStringLiteral("lead moved from pane b38 to pane 536: same conversation"));
     }
 
@@ -6602,8 +6640,17 @@ private slots:
         QCOMPARE(resumeArgv({"agy", "--conversation=old"}, "agy:" + id, {}), QStringList({"agy", "--conversation", id}));
         QCOMPARE(resumeArgv({"codex", "resume", "old"}, "codex:" + id, {}), QStringList({"codex", "resume", id}));
         QCOMPARE(resumeArgv({"bash", "worker.sh"}, "claude:" + id, p), QStringList({"claude", "--resume", id, p}));
+        // Grok: its model and flags stay, whatever conversation it named goes.
+        const QStringList resumed{"grok", "--model", "grok-4.6", "--always-approve", "--resume", id, p};
+        for (const QStringList& named :
+             {QStringList{}, {"--resume", "old"}, {"--resume=old"}, {"-r", "old"}, {"--resume"}, {"-r"}, {"--session-id", "old"},
+              {"--session-id=old"}, {"-s", "old"}, {"--resume", "old", "--fork-session"}, {"--fork"}, {"--fork", "old"},
+              {"--fork=old"}, {"--continue"}, {"-c"}})
+            QCOMPARE(resumeArgv(QStringList{"grok", "--model", "grok-4.6"} + named + QStringList{"--always-approve"}, "grok:" + id, p),
+                     resumed);
+        QCOMPARE(resumeArgv({"claude", "--model", "opus"}, "grok:" + id, {}), QStringList({"grok", "--resume", id}));
         // Each resumes the conversation it was recorded from.
-        for (const QString& c : {"claude:" + id, "codex:" + id, "agy:" + id})
+        for (const QString& c : {"claude:" + id, "codex:" + id, "agy:" + id, "grok:" + id})
             QCOMPARE(launchConversation(resumeArgv({}, c, p)), c);
         QVERIFY(resumeArgv({"claude"}, "pi:" + id, p).isEmpty());
         QVERIFY(resumeArgv({"claude"}, "claude:--model", p).isEmpty());
@@ -8135,6 +8182,8 @@ private slots:
         QCOMPARE(modelName("opus"), QString("Opus"));
         QCOMPARE(modelName("codex"), QString("Codex"));
         QCOMPARE(modelName("gpt-6"), QString("gpt-6"));
+        QCOMPARE(modelName(reviewerModel({"grok", "--model", "grok-4.6"})), QString("Grok"));
+        QCOMPARE(modelName(reviewerModel({"/usr/bin/grok"})), QString("Grok"));
         QCOMPARE(modelName(""), QString());
     }
 

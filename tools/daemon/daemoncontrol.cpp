@@ -2,6 +2,7 @@
 #include "daemonqueue_p.h"
 #include "proof.h"
 #include "agysandbox.h"
+#include "groksandbox.h"
 #include "keptproof.h"
 
 #include "riskalarm.h"
@@ -18,6 +19,7 @@
 #include "sandboxsessions.h"
 #include "shellintegration.h"
 #include "verify.h"
+#include "weblink.h"
 
 #include <QDateTime>
 #include <QDir>
@@ -1505,6 +1507,32 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
         }
     }
 
+    // A web link for the person's browser. Decided here from the caller's own
+    // sandbox, and again in the window, which opens it.
+    if (action == QLatin1String("open_url")) {
+        if (!r.value(QStringLiteral("url")).isString()) return invalid();
+        std::optional<Sandbox::Confinement> confined;
+        if (callerSession && callerSession->isSandboxed())
+            confined = Sandbox::Confinement{true, callerSession->sandboxRoot(), callerSession->sandboxAllowNetwork(),
+                                            callerSession->sandboxHosts()};
+        const weblink::Decision link = weblink::decide(r.value(QStringLiteral("url")).toString(), restricted, confined);
+        if (!link.error.isEmpty()) {
+            conn->reply(ipcFail(link.error));
+            return;
+        }
+        // The window that shows the pane knows its sandbox. For a headless
+        // session or a shell outside Cortland, one on this machine: a remote
+        // window refuses.
+        DaemonClient* window = windowForSession(callerSession, false);
+        if (!window) window = localWindowClient();
+        if (!window) window = activeWindowClient(false);
+        if (!window) {
+            conn->reply(ipcFail(weblink::noWindow(), true));
+            return;
+        }
+        return forwardToWindow(conn, r, callerPaneId, {}, window);
+    }
+
     QJsonObject req = r;
     QString paneId = req.value(QStringLiteral("pane_id")).toString();
     static const QSet<QString> kNamedTargetActions = {
@@ -1850,9 +1878,12 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             // The agent has exited since: it's in no session any more.
             if (askedAt < s->commandOverAtMs) logPath.clear();
         }
-        // As it is in the sandbox; agy's folder there is another one here.
-        if (s && s->isSandboxed() && logPath.size() <= 4096)
-            logPath = agysandbox::outsidePath(panelaunch::sandboxAgentsBase(), {QDir::homePath(), s->sandboxRoot()}, logPath);
+        // As it is in the sandbox; agy's and Grok's folders there are others here.
+        if (s && s->isSandboxed() && logPath.size() <= 4096) {
+            const codexsandbox::Workspace w{QDir::homePath(), s->sandboxRoot()};
+            logPath = agysandbox::outsidePath(panelaunch::sandboxAgentsBase(), w, logPath);
+            logPath = groksandbox::outsidePath(panelaunch::sandboxAgentsBase(), w, logPath);
+        }
         if (s) {
             if (!logPath.isEmpty() && logPath.size() <= 4096) s->logPath = logPath;
             else if (action == QLatin1String("reset_telemetry")) s->logPath.clear();
@@ -2222,9 +2253,6 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     static const QSet<QString> kWindowActions = {
         QStringLiteral("focus_attention"),
-        QStringLiteral("extension_validate"),
-        QStringLiteral("extension_install"),
-        QStringLiteral("extension_update"),
     };
     if (kWindowActions.contains(action)) {
         forwardToWindow(conn, req, callerPaneId, {}, activeWindowClient(false));

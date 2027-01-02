@@ -76,6 +76,7 @@
 #include "remotetransport.h"
 #include "sandbox.h"
 #include "agysandbox.h"
+#include "groksandbox.h"
 #include "codexsandbox.h"
 #include "sandboxsessions.h"
 #include "bwraptest.h"
@@ -115,6 +116,7 @@
 #include "translator.h"
 #include "gitguard.h"
 #include "gitpanelmodel.h"
+#include "weblink.h"
 #include "worktrees.h"
 #include "integrations.h"
 #include "singleinstance.h"
@@ -1560,6 +1562,40 @@ struct KeptRig {
         return out;
     }
     static QString rowId(const QJsonObject& entry) { return "kept:" + entry.value("id").toString(); }
+};
+
+// open_url (weblink.h). Nothing here reaches a browser: a list stands in.
+struct LinkRig {
+    Automation automation;
+    QList<QUrl> opened;
+    bool browser = true;
+    static constexpr const char* kPane = "44444444-4444-4444-8444-4444444444a1";
+
+    LinkRig() {
+        automation.setLinkOpener([this](const QUrl& url) {
+            opened << url;
+            return browser;
+        });
+    }
+    // A headless worker's sandbox, as cortlandd tells the window of it.
+    void sandbox(const QJsonObject& more = {}) {
+        QJsonObject meta{{"headless", true}, {"sandbox", true}, {"sandboxRoot", "/work"}};
+        for (auto it = more.begin(); it != more.end(); ++it) meta[it.key()] = it.value();
+        automation.applyDaemonSnapshot(
+            {{"sessions", QJsonObject{{"s1", QJsonObject{{"paneId", kPane}, {"headless", true}, {"meta", meta}}}}}});
+    }
+    // The error it answers with, empty when it opened.
+    QString ask(const QJsonObject& request, bool restricted = false, const QString& from = {}, qint64 pid = 0) {
+        QJsonObject reply;
+        auto* c = new IpcConnection([&](const QJsonObject& r) { reply = r; }, &automation);
+        c->setRestricted(restricted);
+        c->setForwardedPane(from);
+        c->setPeerPid(pid);
+        automation.handle(c, QJsonDocument(request).toJson(QJsonDocument::Compact));
+        return reply.value("ok").toBool() ? QString() : reply.value("error").toString("no answer");
+    }
+    QString open(const QString& link) { return ask({{"action", "open_url"}, {"url", link}}); }
+    QString openBoxed(const QString& link) { return ask({{"action", "open_url"}, {"url", link}}, true, kPane); }
 };
 
 class CortlandTests : public QObject {
@@ -7273,6 +7309,51 @@ private slots:
         QCOMPARE(r.home.started(), QStringList());
         r.pick("epsilon");
         QTRY_COMPARE_WITH_TIMEOUT(r.home.started(), QStringList{"pi --session epsilon"}, 15000);
+    }
+
+    // Ctrl+6 lists Grok's alone. One is resumed in its own folder, and one
+    // running in a pane goes there.
+    void recallListsGrokSessions() {
+        RecallRig r;
+        const QString folder = r.home.dir.filePath("Mes projets/café");
+        QVERIFY(QDir().mkpath(folder));
+        r.home.write("bin/grok", "#!/bin/sh\necho \"grok $@ in $(pwd)\" >> \"" + QFile::encodeName(r.home.dir.path()) + "/started\"\nexec cat\n");
+        QFile::setPermissions(r.home.dir.filePath("bin/grok"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const auto log = [&](const QString& name) { return ".grok/sessions/Mes%20projets%2Fcaf%C3%A9/" + name + "/updates.jsonl"; };
+        for (const QString name : {"delta", "epsilon"}) {
+            const auto line = [](const QString& kind, const QString& text) {
+                return QJsonDocument(QJsonObject{{"timestamp", 1798884000}, {"params", QJsonObject{{"update", QJsonObject{
+                           {"sessionUpdate", kind}, {"content", QJsonObject{{"type", "text"}, {"text", text}}}}}}}}).toJson(QJsonDocument::Compact) + "\n";
+            };
+            r.home.write(log(name), line("user_message_chunk", "Start on ") + line("user_message_chunk", name) +
+                                        line("agent_message_chunk", "I've started") + line("agent_message_chunk", " on it."));
+            r.home.write(log(name).replace("updates.jsonl", "summary.json"),
+                         QJsonDocument(QJsonObject{{"info", QJsonObject{{"id", name}, {"cwd", folder}}}, {"generated_title", name + " work"}}).toJson());
+        }
+        QVERIFY(r.w.ready());
+        const QString first = r.w.pane(0);
+        QVERIFY(!r.newTab().isEmpty());
+        QVERIFY(r.report(first, r.home.dir.filePath(log("delta")), "grok"));
+        QCOMPARE(r.w.automation.reportedAgent(first), QString("grok"));
+
+        QTest::keyClick(r.w.window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(r.w.eval("sessions.opened").toBool() && !r.recall.loading());
+        QTRY_COMPARE(r.recall.rows().size(), 5);
+        QTest::keyClick(r.w.window, Qt::Key_6, Qt::ControlModifier);
+        QCOMPARE(r.recall.agentFilter(), QString("grok"));
+        QCOMPARE(r.recall.rows().size(), 2);
+        QTRY_COMPARE(r.recall.tailTurns().size(), 2);
+        QCOMPARE(r.recall.tailTurns().last().toMap().value("text").toString(), QString("I've started on it."));
+        r.w.shot("grok-filter");
+        QTest::keyClick(r.w.window, Qt::Key_Escape);
+        QTRY_VERIFY(!r.w.eval("sessions.visible").toBool());
+
+        r.pick("delta");
+        QCOMPARE(r.w.tabs(), 2);
+        QCOMPARE(r.w.pane(r.w.current()), first);
+        QCOMPARE(r.home.started(), QStringList());
+        r.pick("epsilon");
+        QTRY_COMPARE_WITH_TIMEOUT(r.home.started(), QStringList{"grok --resume epsilon in " + folder}, 15000);
     }
 
     // Going to a pane in another tab gives it the keys, also when the split's
@@ -15778,6 +15859,274 @@ private slots:
         QCOMPARE(content(db(2)), "DB-MINE");
     }
 
+    // Live: what a sandboxed Grok sees of ~/.grok, what it can change, and where
+    // its conversations stay.
+    void sandboxLiveGivesGrokItsWorkspacesFolder() {
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home", grok = home + "/.grok";
+        const QByteArray oldHome = qgetenv("HOME");
+        auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
+        qputenv("HOME", home.toUtf8());
+        const QString app = home + "/w/app", other = home + "/w/other";
+        for (const QString& d : {app + "/.git", other + "/.git", grok}) QVERIFY(QDir().mkpath(d));
+        auto save = [&](const QString& path, const QByteArray& data) {
+            QDir().mkpath(QFileInfo(path).path());
+            write(path, data);
+        };
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        const QStringList hidden{"sessions/%2Fw/x/updates.jsonl", "sessions/session_search.sqlite", "memory-v2/m", "worktrees.db", "logs/unified.jsonl",
+                                 "mcp_credentials.json", "active_sessions.json", "daemon/state"};
+        for (const QString& f : hidden) save(grok + '/' + f, "SECRET-STATE\n");
+        const QStringList files{"config.toml", "trusted_folders.toml", "sandbox.toml", "requirements.toml", "managed_config.toml",
+                                "disabled-hooks", "hooks-paths"};
+        const QStringList folders{"hooks", "skills", "commands", "plugins", "installed-plugins", "bundled", "bundles", "docs", "vendor", "bin"};
+        for (const QString& f : files) save(grok + '/' + f, "SETTING\n");
+        for (const QString& f : folders) save(grok + '/' + f + "/f", "SETTING\n");
+        for (const char* f : {"statusline.sh", "later.toml", "downloads/grok-1"}) save(grok + '/' + f, "SETTING\n");
+        save(grok + "/agent_id", "INSTALLED");
+        const QByteArray login = R"({"https://auth.x.ai::c":{"key":"ACCESS-TOKEN","auth_mode":"oidc","refresh_token":"SECRET-REFRESH","expires_at":"2099-01-02T03:04:05.123456789Z"}})";
+        save(grok + "/auth.json", login);
+        save(home + "/private/key", "PRIVATE");
+
+        const QString base = panelaunch::sandboxAgentsBase();
+        panelaunch::Result pane;
+        panelaunch::ConfigFields cfg;
+        QString text;
+        QStringList dirs;
+        auto tidyPanes = qScopeGuard([&] {
+            for (const QString& d : dirs)
+                if (!d.isEmpty()) QDir(d).removeRecursively();
+        });
+        auto exec = [&](const QString& program, const QStringList& args) {
+            QProcess p;
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(program, args);
+            p.waitForFinished(20000);
+            text = QString::fromUtf8(p.readAll());
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        auto run = [&](const QString& directory, const QString& script) {
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + home};
+            req.startDirectory = directory;
+            req.sandboxed = true;
+            req.command = script;
+            pane = panelaunch::prepare(panelaunch::buildSpec(cfg, req));
+            dirs << pane.proofDir;
+            return pane.ok ? exec(pane.program, pane.args) : -2;
+        };
+        auto all = [&] {
+            QStringList out;
+            QDirIterator it(grok, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+            while (it.hasNext()) out << it.next();
+            out.sort();
+            return out;
+        };
+        const QStringList before = all();
+
+        // The settings and the login, and nothing of any project's.
+        QCOMPARE(run(app, "ls -RA ~/.grok; grep -r . ~/.grok; ls -l ~/.grok/auth.json"), 0);
+        QCOMPARE(text.count("SETTING"), files.size() + folders.size() + 3);
+        QVERIFY2(text.contains("ACCESS-TOKEN") && text.contains("INSTALLED") && text.contains("-rw-------"), qPrintable(text));
+        QVERIFY2(!text.contains("SECRET") && !text.contains("refresh") && !text.contains("session_search") && !text.contains("worktrees.db"), qPrintable(text));
+        QVERIFY2(!pane.args.join(' ').contains("TOKEN") && !pane.env.join(' ').contains("TOKEN") && !pane.notice.contains("TOKEN"), "token");
+        QVERIFY2(!pane.notice.contains("Grok"), qPrintable(pane.notice));
+
+        // None can be changed, moved away or replaced, present or missing.
+        auto readOnly = [&] {
+            QString script = "cd ~/.grok; ";
+            for (const QString& f : files) script += QString("echo MINE >> %1 && echo WROTE %1; rm -f %1; mv %1 away && echo MOVED %1; ").arg(f);
+            for (const QString& f : folders) script += QString("echo MINE > %1/mine && echo WROTE %1; rm -rf %1; mv %1 away && echo MOVED %1; ").arg(f);
+            return run(app, script + "grep -rs MINE . ; true");
+        };
+        QCOMPARE(readOnly(), 0);
+        QVERIFY2(!text.contains("WROTE") && !text.contains("MOVED") && !text.contains("MINE"), qPrintable(text));
+        QCOMPARE(all(), before);
+        // What the edit gate's check goes by is the same with nothing there.
+        for (const QString& f : files) QVERIFY(QFile::remove(grok + '/' + f));
+        for (const QString& f : folders) QVERIFY(QDir(grok + '/' + f).removeRecursively());
+        QVERIFY(QFile::link(home + "/nowhere", grok + "/config.toml"));
+        QCOMPARE(readOnly(), 0);
+        QVERIFY2(!text.contains("WROTE") && !text.contains("MOVED") && !text.contains("MINE"), qPrintable(text));
+        QCOMPARE(run(app, "cd ~/.grok; cat " + files.join(' ') + " | wc -c; ls -A " + folders.join(' ') + " | grep -v : | grep -c ."), 1);
+        QCOMPARE(text.simplified(), QString("0 0"));
+        // Nor has Cortland made any of it in the real folder.
+        for (const QString& f : files + folders) QVERIFY2(!QFileInfo::exists(grok + '/' + f), qPrintable(f));
+        {
+            const QString helpers = dir.path() + "/helpers", etc = dir.path() + "/etc";
+            fakeHelpers(helpers);
+            AgentInstaller installer(home, helpers);
+            QVERIFY(installer.install("grok"));
+            QVERIFY(grokgate::installed(home, etc));
+            QDir().mkpath(dir.path() + "/inside/.grok");
+            for (const auto& st : groksandbox::settings(home, groksandbox::standInFolder(base)))
+                QVERIFY(QFile::link(st.source, dir.path() + "/inside/.grok/" + st.path));
+            QVERIFY(grokgate::installed(dir.path() + "/inside", etc));
+        }
+
+        // A conversation stays in the workspace's folder, for its next pane only.
+        const QString id = "01a2d3f4-0000-7000-8000-000000000001", session = "~/.grok/sessions/%2Fw%2Fapp/" + id;
+        const QByteArray prompt = R"({"timestamp":1798876800,"params":{"update":{"sessionUpdate":"user_message_chunk","_meta":{"promptIndex":0},"content":{"type":"text","text":"begun inside"}}}})";
+        QCOMPARE(run(app, "mkdir -p " + session + "; echo '" + prompt + "' > " + session + "/updates.jsonl; echo x > ~/.grok/daemon/sock"), 0);
+        QVERIFY(!QFileInfo::exists(grok + "/sessions/%2Fw%2Fapp"));
+        QCOMPARE(run(app, "cat " + session + "/updates.jsonl; ls -A ~/.grok/daemon | wc -l"), 0);
+        QVERIFY2(text.contains("begun inside") && text.trimmed().endsWith("\n0"), qPrintable(text));
+        QVERIFY(run(other, "cat " + session + "/updates.jsonl") != 0);
+        QVERIFY(groksandbox::used(base, app) && !groksandbox::used(base, home + "/w/never"));
+        const codexsandbox::Workspace w{home, app};
+        const QString log = groksandbox::outsidePath(base, w, grok + "/sessions/%2Fw%2Fapp/" + id + "/updates.jsonl");
+        QVERIFY(content(log).contains("begun inside"));
+        QCOMPARE(groksandbox::outsidePath(base, w, home + "/x"), home + "/x");
+        const auto records = sessionrecall::scanner::scan(sessionrecall::Roots::forHome(home));
+        QVERIFY(std::any_of(records.cbegin(), records.cend(), [&](const sessionrecall::Record& r) { return r.resumeId == id && r.cwd == app && r.logPath == log; }));
+
+        // An ordinary pane says where it can be resumed, by Session Recall and
+        // from a shell, and only for one that's a sandbox's.
+        const QString why = groksandbox::whyNotOutside(base, home, id);
+        QVERIFY2(why.contains("~/w/app") && why.contains("can only be resumed in one"), qPrintable(why));
+        QVERIFY(groksandbox::whyNotOutside(base, home, "x").isEmpty());
+        {
+            const QString bin = home + "/fake", script = home + "/i.bash";
+            save(bin + "/grok", "#!/bin/sh\necho RAN \"$@\"\n");
+            QFile::setPermissions(bin + "/grok", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+            shellintegration::setBaseDirectory(home + "/si");
+            const auto ordinary = qScopeGuard([] { shellintegration::setBaseDirectory({}); });
+            shellintegration::install();
+            write(script, shellintegration::bashScript().toUtf8());
+            const QString env = "export TERM_PROGRAM=Cortland PATH=" + bin + ":/usr/bin:/bin; ", mine = "01a2d3f4-0000-7000-8000-000000000002";
+            for (const QString& how : {". " + script + "; grok", shellintegration::shimDirectory() + "/grok"}) {
+                for (const char* flag : {" --resume ", " --resume=", " -r "}) {
+                    QVERIFY(exec("bash", {"-c", env + how + flag + id}) != 0);
+                    QVERIFY2(text.contains(app) && text.contains("can only be resumed in one") && !text.contains("RAN"), qPrintable(text));
+                }
+                QCOMPARE(exec("bash", {"-c", env + how + " --resume " + mine}), 0);
+                QVERIFY2(text.contains("RAN") && !text.contains("sandboxed"), qPrintable(text));
+            }
+            // A sandbox can't claim one of the person's own.
+            QCOMPARE(run(app, "mkdir -p ~/.grok/sessions/x/" + mine + "; echo > ~/.grok/sessions/x/" + mine + "/updates.jsonl"), 0);
+            QVERIFY(!groksandbox::whyNotOutside(base, home, mine).isEmpty());
+            QVERIFY(QDir().mkpath(grok + "/sessions/y/" + mine));
+            QVERIFY(groksandbox::whyNotOutside(base, home, mine).isEmpty());
+            QCOMPARE(exec("bash", {"-c", env + ". " + script + "; grok --resume " + mine}), 0);
+        }
+
+        // Links and folders in the way don't stop the next pane, nor lead a
+        // write or the login anywhere.
+        QCOMPARE(run(app, "cd ~/.grok; rm -f auth.json; ln -s ~/private/key auth.json; rm -rf daemon; true"), 0);
+        const QString own = groksandbox::grokFolder(base, app);
+        QVERIFY(QFile::remove(own + "/config.toml") && QDir(own + "/hooks").removeRecursively());
+        QVERIFY(QFile::link(home + "/private/key", own + "/config.toml") && QFile::link(home + "/private", own + "/hooks"));
+        QCOMPARE(run(app, "cat ~/.grok/auth.json ~/.grok/config.toml; ls ~/.grok/hooks"), 0);
+        QVERIFY2(text.contains("ACCESS-TOKEN") && !text.contains("PRIVATE") && text.contains("cortland.json"), qPrintable(text));
+        QCOMPARE(content(home + "/private/key"), QString("PRIVATE"));
+        QCOMPARE(QDir(home + "/private").entryList(QDir::NoDotAndDotDot | QDir::AllEntries), QStringList{"key"});
+        QCOMPARE(content(grok + "/auth.json").toUtf8(), login);
+
+        // A check with the pane's kept arguments runs, with its folder there or gone.
+        {
+            QString error;
+            const QString folder = codexsandbox::workspaceFolder(base, app);
+            QVERIFY2(exec(pane.program, verify::sandboxedArgs(pane.sandboxArgs, app, app, "ls ~/.grok/config.toml", &error)) == 0, qPrintable(text));
+            QVERIFY(QDir().rename(folder, base + "/away"));
+            QVERIFY2(exec(pane.program, verify::sandboxedArgs(pane.sandboxArgs, app, app, "ls ~/.grok/config.toml", &error)) == 0, qPrintable(text));
+            QVERIFY(QDir().rename(base + "/away", folder));
+        }
+
+        // The person's extras open the real one, and nothing is made in it.
+        cfg.sandboxExtraRo = {"~/.grok"};
+        const QStringList real = all();
+        QCOMPARE(run(app, "cat ~/.grok/worktrees.db && ! echo x > ~/.grok/x"), 0);
+        cfg.sandboxExtraRo.clear();
+        cfg.sandboxExtraRw = {"~/.grok"};
+        QCOMPARE(run(app, "cat ~/.grok/worktrees.db && ! echo x >> ~/.grok/hooks/cortland.json"), 0);
+        QCOMPARE(all(), real);
+        cfg.sandboxExtraRw.clear();
+
+        // A login that can't be used gives none, and a notice; an expired one too.
+        save(grok + "/auth.json", R"({"tokens":["SECRET-REFRESH"]})");
+        QVERIFY(run(app, "cat ~/.grok/auth.json") != 0);
+        QVERIFY2(pane.notice.contains("couldn't read your Grok login") && !pane.notice.contains("SECRET"), qPrintable(pane.notice));
+        save(grok + "/auth.json", QByteArray(login).replace("2099", "2020"));
+        QCOMPARE(run(app, "true"), 0);
+        QVERIFY2(pane.notice.contains("Grok's login has expired") && pane.notice.contains("once in an ordinary pane"), qPrintable(pane.notice));
+        QVERIFY(QFile::remove(grok + "/auth.json"));
+        QVERIFY(run(app, "cat ~/.grok/auth.json") != 0);
+        QVERIFY2(!pane.notice.contains("Grok"), qPrintable(pane.notice));
+
+        // A workspace that's gone keeps its conversations, and leaves nothing else.
+        QVERIFY(QDir(home + "/w").removeRecursively());
+        groksandbox::tidy(base, {app, other}, -60);
+        QVERIFY(QFileInfo(groksandbox::grokFolder(base, other)).isDir());
+        groksandbox::tidy(base, {}, -60);
+        QVERIFY(!QFileInfo::exists(groksandbox::grokFolder(base, other)) && QFileInfo::exists(log));
+    }
+
+    // What counts as a login of Grok's, and that no copy has what could renew it.
+    void grokLoginCopies() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", base = dir.path() + "/state", auth = home + "/.grok/auth.json";
+        QVERIFY(QDir().mkpath(home + "/ws"));
+        QVERIFY(groksandbox::prepare(base, {home, home + "/ws"}).folder.isEmpty() && !QFileInfo::exists(base));  // no ~/.grok
+        QVERIFY(QDir().mkpath(home + "/.grok"));
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        const QByteArray good = R"({"i::c":{"key":"ACCESS-1","auth_mode":"oidc","refresh_token":"REFRESH-1","expires_at":"2027-01-02T09:04:05.123456789Z",
+                                            "more":{"Refresh-Token":"REFRESH-2","refreshToken":["REFRESH-3"],"n":7}}})";
+        write(auth, good);
+        const QString copy = groksandbox::prepare(base, {home, home + "/ws"}).folder + "/auth.json";
+        QVERIFY2(content(copy).contains("ACCESS-1") && content(copy).contains("\"n\":7"), content(copy));
+        QVERIFY2(!content(copy).contains("REFRESH") && !content(copy).toLower().contains("refresh"), content(copy));
+        QVERIFY(groksandbox::canRenew(good) && !groksandbox::canRenew(content(copy)));
+        QCOMPARE(groksandbox::loginExpiry(good).value_or(0), QDateTime::fromString("2027-01-02T09:04:05Z", Qt::ISODate).toSecsSinceEpoch());
+        QCOMPARE(groksandbox::loginExpiry(content(copy)), groksandbox::loginExpiry(good));
+        // The last of several; an API key doesn't expire.
+        QCOMPARE(groksandbox::loginExpiry(R"({"a":{"key":"K","expires_at":"2027-01-02T00:00:00Z"},"b":{"key":"K","expires_at":"2027-01-03T00:00:00+00:00"}})").value_or(0),
+                 QDateTime::fromString("2027-01-03T00:00:00Z", Qt::ISODate).toSecsSinceEpoch());
+        QVERIFY(!groksandbox::loginExpiry(R"({"a":{"key":"K"}})") && groksandbox::loginForSandbox(R"({"a":{"key":"K"}})"));
+
+        for (const QByteArray& bad : {QByteArray(), good.left(60), QByteArray("[]"), QByteArray("7"), QByteArray(R"({"key":"K"})"),
+                                      QByteArray(R"({"i":{"key":""}})"), QByteArray(R"({"i":{"token":"T"}})"), QByteArray(R"({"i":{"key":["K"]}})"),
+                                      QByteArray(R"({"i":{"key":"K","expires_at":"soon"}})"), QByteArray(R"({"i":{"key":"K","expires_at":7}})"),
+                                      // The same token under another name.
+                                      QByteArray(R"({"i":{"key":"K","refresh_token":"REFRESH-1","renew_with":"v1:REFRESH-1"}})")}) {
+            QVERIFY2(!groksandbox::loginForSandbox(bad), bad);
+            write(auth, good);
+            groksandbox::syncLogins(base, home);
+            QVERIFY(QFileInfo::exists(copy));
+            write(auth, bad);
+            groksandbox::syncLogins(base, home);
+            QVERIFY2(!QFileInfo::exists(copy), bad);
+            QCOMPARE(content(auth), bad);
+        }
+        // Another account's replaces it, by rename; signing out removes it.
+        write(auth, good);
+        groksandbox::syncLogins(base, home);
+        QFile held(copy);
+        QVERIFY(held.open(QIODevice::ReadOnly));
+        write(auth, QByteArray(good).replace("ACCESS-1", "ACCESS-2"));
+        groksandbox::syncLogins(base, home);
+        QVERIFY(content(copy).contains("ACCESS-2") && held.readAll().contains("ACCESS-1"));
+        QCOMPARE(QFile::permissions(copy) & (QFile::ReadGroup | QFile::ReadOther | QFile::WriteGroup | QFile::WriteOther), QFile::Permissions());
+        for (const bool empty : {true, false}) {
+            write(auth, good);
+            groksandbox::syncLogins(base, home);
+            QVERIFY(QFileInfo::exists(copy));
+            if (empty) write(auth, "{}");
+            else QVERIFY(QFile::remove(auth));
+            groksandbox::syncLogins(base, home);
+            QVERIFY(!QFileInfo::exists(copy));
+            QVERIFY(groksandbox::prepare(base, {home, home + "/ws"}).notice.isEmpty());
+        }
+    }
+
     // What counts as a login, and that nothing less replaces a good copy.
     void codexLoginCopies() {
         QTemporaryDir dir;
@@ -17112,6 +17461,270 @@ private slots:
         QVERIFY(!QFileInfo::exists(ran));
     }
 
+    void openUrlOpensWebLinks() {
+        LinkRig rig;
+        rig.sandbox();
+        const QString longest = "https://example.com/" + QString(weblink::kMaxBytes - 20, 'a');
+        QCOMPARE(longest.toUtf8().size(), 8192);
+        for (const QString& link : QStringList{"http://example.com", "https://example.com/a?b=c&d=%20#e", "HTTPS://Example.com:8443/",
+                                               "http://127.0.0.1:3000/", "http://[::1]:3000/",
+                                               "https://example.com/@user?to=a@b.test&x=https://y.test",
+                                               "https://example.com:0/", "https://example.com:65535/", longest}) {
+            rig.opened.clear();
+            QVERIFY2(rig.open(link).isEmpty(), qPrintable(link));
+            QVERIFY2(rig.openBoxed(link).isEmpty(), qPrintable(link));
+            QCOMPARE(rig.opened, (QList<QUrl>{QUrl(link, QUrl::StrictMode), QUrl(link, QUrl::StrictMode)}));
+        }
+        rig.opened.clear();
+        QCOMPARE(rig.open("HTTPS://Example.com:8443/"), QString());
+        QCOMPARE(rig.opened.first().toEncoded(), QByteArray("https://example.com:8443/"));
+    }
+
+    void openUrlRefusesEverythingElse() {
+        LinkRig rig;
+        rig.sandbox();
+        const QString tooLong = "https://example.com/" + QString(weblink::kMaxBytes - 19, 'a');
+        QCOMPARE(tooLong.toUtf8().size(), 8193);
+        // Fewer characters than the limit, more bytes.
+        const QString wide = "https://example.com/" + QString(5000, QChar(0xe9));
+        const QStringList links{
+            "", "example.com", "/etc/hosts", "~/file", "file:///etc/hosts", "file://localhost/etc/hosts", "FILE:///etc/hosts",
+            "mailto:a@example.com", "x-apple.systempreferences:com.apple.preference", "ssh://example.com", "javascript:alert(1)",
+            "http:", "https://", "https:///etc/hosts", "https:/example.com", "https:example.com", "https://?q", "https://:443/",
+            "https://user@example.com", "https://user:pw@example.com", "https://:pw@example.com", "https://@example.com",
+            "https://example.com\\@evil.test/", "https://example.com\\.evil.test/",
+            "https://example.com/\n", "https://exa\tmple.com/", QString("https://example.com/") + QChar(0x7f),
+            QString("https://example.com/") + QChar(0), QString("https://example.com/") + QChar(0x85),
+            " https://example.com", "-a https://example.com", "https://example.com:99999/", "https://example.com:65536/",
+            "https://example.com%40evil.test/", "https://example.com%2fevil.test/", tooLong, wide};
+        const QString refusal = "Only web links can be opened: http or https with a host, no user name or password, no control "
+                                "characters, and at most 8192 bytes";
+        for (const QString& link : links) {
+            QVERIFY2(rig.open(link) == refusal, qPrintable(link.left(80) + ": " + rig.open(link)));
+            QCOMPARE(rig.openBoxed(link), refusal);
+        }
+        const QString invalid = "Invalid arguments for command: open_url";
+        QCOMPARE(rig.ask({{"action", "open_url"}}), invalid);
+        QCOMPARE(rig.ask({{"action", "open_url"}, {"url", 5}}), invalid);
+        QCOMPARE(rig.ask({{"action", "open_url"}, {"url", QJsonValue()}}), invalid);
+        QCOMPARE(rig.opened.size(), 0);
+    }
+
+    void openUrlGoesOnlyWhereThePanesNetworkDoes() {
+        LinkRig rig;
+        rig.sandbox({{"sandboxAllowNetwork", false}});
+        QCOMPARE(rig.openBoxed("https://example.com"), QString("Not allowed from an offline pane: open_url"));
+        rig.sandbox({{"sandboxAllowNetwork", false}, {"sandboxHosts", QJsonArray{"example.com"}}});
+        QCOMPARE(rig.openBoxed("https://example.com"), QString("Not allowed from an offline pane: open_url"));
+        QCOMPARE(rig.opened.size(), 0);
+
+        rig.sandbox({{"sandboxHosts", QJsonArray{"example.com", "*.a.test:8443", "plain.test:80"}}});
+        const QStringList allowed{"https://example.com/x", "https://EXAMPLE.com:443/", "https://b.a.test:8443/",
+                                  "http://plain.test/", "http://example.com:443/"};
+        for (const QString& link : allowed) QVERIFY2(rig.openBoxed(link).isEmpty(), qPrintable(link));
+        QCOMPARE(rig.opened.size(), allowed.size());
+        rig.opened.clear();
+        const QList<QPair<QString, QString>> refused{
+            {"https://other.test/", "other.test:443"}, {"https://example.com.evil.test/", "example.com.evil.test:443"},
+            {"http://example.com/", "example.com:80"}, {"https://example.com:8443/", "example.com:8443"},
+            {"https://b.a.test/", "b.a.test:443"}, {"https://plain.test/", "plain.test:443"},
+            {"http://127.0.0.1/", "127.0.0.1:80"}, {"https://[::1]/", "[::1]:443"},
+            {"https://other.test/?https://example.com", "other.test:443"}, {"https://other.test#@example.com", "other.test:443"}};
+        for (const auto& [link, named] : refused)
+            QCOMPARE(rig.openBoxed(link), "Not allowed from this pane: its sandbox reaches only the hosts in allow_hosts, and " +
+                                              named + " isn't one");
+        rig.sandbox({{"sandboxHosts", QJsonArray{}}});
+        QVERIFY(!rig.openBoxed("https://example.com").isEmpty());
+        // What the request says of its pane or sandbox counts for nothing.
+        QVERIFY(!rig.ask({{"action", "open_url"}, {"url", "https://example.com"}, {"sandbox_network", true}, {"sandbox", false},
+                          {"pane_id", "44444444-4444-4444-8444-4444444444ff"}}, true, LinkRig::kPane).isEmpty());
+        QCOMPARE(rig.opened.size(), 0);
+
+        // Not found: no pane named, or one this window doesn't know, or not a sandboxed one.
+        const QString unknown = "Not allowed from a sandboxed pane Cortland can't find: open_url";
+        const QJsonObject ask{{"action", "open_url"}, {"url", "https://example.com"}, {"pane_id", LinkRig::kPane}};
+        rig.sandbox();
+        QCOMPARE(rig.ask(ask, true), unknown);
+        QCOMPARE(rig.ask(ask, true, "44444444-4444-4444-8444-4444444444ff"), unknown);
+        rig.sandbox({{"sandbox", false}});
+        QCOMPARE(rig.ask(ask, true, LinkRig::kPane), unknown);
+        QCOMPARE(rig.opened.size(), 0);
+    }
+
+    // A pane in this window is found by its process, on either socket.
+    void openUrlFindsTheCallersPane() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        QTemporaryDir dir;
+        const QByteArray oldHome = qgetenv("HOME");
+        QVERIFY(QDir().mkpath(dir.filePath("home")) && QDir().mkpath(dir.filePath("proj")));
+        qputenv("HOME", dir.filePath("home").toLocal8Bit());
+        write(dir.filePath("bwrap"), "#!/bin/sh\nexec sleep 120\n");
+        QFile::setPermissions(dir.filePath("bwrap"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        Sandbox::setBwrapPathOverride(dir.filePath("bwrap"));
+        const auto restore = qScopeGuard([&] {
+            qputenv("HOME", oldHome);
+            Sandbox::setBwrapPathOverride({});
+        });
+        LinkRig rig;
+        TestTerminalView offline, open;
+        int n = 0;
+        for (TestTerminalView* v : {&offline, &open}) {
+            v->classBegin();
+            v->setPaneId(QStringLiteral("44444444-4444-4444-8444-4444444444b%1").arg(++n));
+            v->setSize(QSizeF(800, 500));
+            v->setProperty("shellProgram", QStringLiteral("/bin/sh"));
+            v->setProperty("shellIntegration", false);
+            v->setSandboxed(true);
+            v->setSandboxAllowNetwork(v == &open);
+            v->setWorkingDirectory(dir.filePath("proj"));
+            v->componentComplete();
+            rig.automation.registerPane(v);
+            QTRY_VERIFY_WITH_TIMEOUT(v->processId() > 0, 10000);
+        }
+        const QJsonObject ask{{"action", "open_url"}, {"url", "https://example.com/"}};
+        for (bool restricted : {true, false}) {
+            QCOMPARE(rig.ask(ask, restricted, {}, offline.processId()), QString("Not allowed from an offline pane: open_url"));
+            QCOMPARE(rig.ask(ask, restricted, {}, open.processId()), QString());
+        }
+        QCOMPARE(rig.opened.size(), 2);
+    }
+
+    void openUrlSaysWhyItCouldnt() {
+        LinkRig rig;
+        rig.browser = false;
+        QCOMPARE(rig.open("https://example.com"), QString("Couldn't open the link: no web browser could be started."));
+        QCOMPARE(rig.opened.size(), 1);
+        rig.automation.setLinkOpener({});
+        QCOMPARE(rig.open("https://example.com"), QString("Couldn't open the link: no web browser could be started."));
+
+        LinkRig remote;
+        remote.sandbox();
+        remote.automation.setRemoteHost("buildbox");
+        const QString refusal = "Not available in remote windows: the link is from a program on buildbox.";
+        QCOMPARE(remote.open("https://example.com"), refusal);
+        QCOMPARE(remote.openBoxed("https://example.com"), refusal);
+        QCOMPARE(remote.opened.size(), 0);
+    }
+
+    // What sandboxed panes run in place of xdg-open, with a stand-in cortland-ctl.
+    void linkOpenerPassesOnOnlyWebLinks() {
+        QTemporaryDir dir;
+        const auto reset = qScopeGuard([] { shellintegration::setBaseDirectory({}); });
+        shellintegration::setBaseDirectory(dir.filePath("base"));
+        shellintegration::install();
+        const QString script = shellintegration::linkOpener(), log = dir.filePath("log");
+        QCOMPARE(QFileInfo(script).path(), shellintegration::directory());
+        QVERIFY(QFileInfo(script).isExecutable());
+        QVERIFY(QDir().mkpath(dir.filePath("bin")) && QDir().mkpath(dir.filePath("none")) && QDir().mkpath(dir.filePath("shims")));
+        const QByteArray fake = "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" >> '" + log.toUtf8() + "'\nexit 7\n";
+        for (const char* at : {"bin/cortland-ctl", "shims/cortland-ctl"}) {
+            write(dir.filePath(at), fake);
+            QFile::setPermissions(dir.filePath(at), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        }
+        QByteArray err;
+        auto run = [&](const QStringList& args, const QString& path = "bin", const QString& shims = "none") {
+            QFile::remove(log);
+            QProcess p;
+            QProcessEnvironment env;
+            env.insert("PATH", dir.filePath(path));
+            env.insert("CORTLAND_SHIM_DIR", dir.filePath(shims));
+            p.setProcessEnvironment(env);
+            p.start(script, args);
+            if (!p.waitForFinished(10000) || p.exitStatus() != QProcess::NormalExit) return -1;
+            err = p.readAllStandardError();
+            return p.exitCode();
+        };
+        auto called = [&] {
+            QFile f(log);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        for (const QString& link : QStringList{"https://example.com/", "HTTP://example.com", "hTTps://example.com/$(touch x)?a b&c=`id`;'\"*"}) {
+            QCOMPARE(run({link}), 7);  // cortland-ctl's own status
+            QCOMPARE(called(), "2\nopen-url\n" + link + "\n");
+            QCOMPARE(err, QByteArray());
+        }
+        for (const QStringList& args : QList<QStringList>{{"/etc/hosts"}, {"file:///etc/hosts"}, {"mailto:a@example.com"}, {""},
+                                                          {"https://a.test", "https://b.test"}, {"--version"},
+                                                          {"--", "https://a.test"}, {}}) {
+            QCOMPARE(run(args), 1);
+            QCOMPARE(err, QByteArray("xdg-open: a sandboxed pane can open only web links (http and https). Open anything else "
+                                     "from an ordinary pane.\n"));
+            QCOMPARE(called(), QString());
+        }
+        QCOMPARE(run({"https://example.com/"}, "none"), 127);
+        QVERIFY2(err.contains("cortland-ctl: command not found"), err.constData());
+        // A managed remote host's, which isn't on PATH.
+        QCOMPARE(run({"https://example.com/"}, "none", "shims"), 7);
+    }
+
+    // Where the script goes in a sandbox, and whose BROWSER is used.
+    void sandboxedPanesGetTheLinkOpener() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString home = base + "/home", ws = home + "/proj";
+        QVERIFY(QDir().mkpath(ws));
+        const QByteArray oldHome = qgetenv("HOME");
+        qputenv("HOME", home.toUtf8());
+        write(base + "/bwrap", "#!/bin/sh\n");
+        QFile::setPermissions(base + "/bwrap", QFile::ReadOwner | QFile::ExeOwner);
+        Sandbox::setBwrapPathOverride(base + "/bwrap");
+        const auto restore = qScopeGuard([&] {
+            qputenv("HOME", oldHome);
+            Sandbox::setBwrapPathOverride({});
+        });
+        panelaunch::Request req;
+        req.startDirectory = ws;
+        req.sandboxed = true;
+        req.command = "true";
+        panelaunch::ConfigFields cfg;
+        auto browser = [&](const QStringList& outside, const QStringList& own = {}) {
+            req.baseEnv = QStringList{"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + home} + outside;
+            req.extraEnv = own;
+            const panelaunch::Result r = panelaunch::prepare(panelaunch::buildSpec(cfg, req));
+            if (!r.proofDir.isEmpty()) QDir(r.proofDir).removeRecursively();
+            QString value = "outside's";
+            for (int i = 0; i + 1 < r.sandboxArgs.size(); ++i) {
+                if (r.sandboxArgs[i] == "--unsetenv" && r.sandboxArgs[i + 1] == "BROWSER") value = "none";
+                if (r.sandboxArgs[i] == "--setenv" && r.sandboxArgs[i + 1] == "BROWSER") value = r.sandboxArgs.value(i + 2);
+            }
+            return value;
+        };
+        QCOMPARE(browser({"BROWSER=firefox"}), QString("none"));  // no script yet
+        shellintegration::install();
+        const QString script = shellintegration::linkOpener();
+        QCOMPARE(browser({}), script);
+        QCOMPARE(browser({"BROWSER=firefox"}), script);
+        QCOMPARE(browser({}, {"BROWSER=mine"}), QString("mine"));
+        cfg.sandboxEnv = {"BROWSER"};
+        QCOMPARE(browser({"BROWSER=firefox"}), QString("outside's"));
+        QCOMPARE(browser({}), script);
+
+        // Over the system's real file, and only when it's there.
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        o.linkOpener = script;
+        auto over = [&](const QString& xdgOpen) {
+            o.xdgOpen = xdgOpen;
+            const QStringList args = Sandbox::buildArgs("/bin/sh", {}, o);
+            const qsizetype at = args.indexOf(script);
+            return at < 1 ? QString() : args[at - 1] + ' ' + args.value(at + 1);
+        };
+        QCOMPARE(over("/usr/bin/env"), "--ro-bind-try " + QFileInfo("/usr/bin/env").canonicalFilePath());
+        QVERIFY(QFile::link("/usr/bin/env", base + "/link"));
+        QCOMPARE(over(base + "/link"), "--ro-bind-try " + QFileInfo("/usr/bin/env").canonicalFilePath());
+        QCOMPARE(over("/usr/bin/no-such-xdg-open"), QString());
+        QCOMPARE(over(base + "/bwrap"), QString());  // outside the system's folders
+        o.linkOpener.clear();
+        QCOMPARE(over("/usr/bin/env"), QString());
+
+        // Uninstalled while the pane runs: its checks still start.
+        QVERIFY(!verify::sandboxedArgs({"--ro-bind-try", script, "/usr/bin/no-such-xdg-open", "--"}, ws, ws, "true", nullptr).contains(script));
+    }
+
     // Its proxy is cortlandd's: without cortlandd it doesn't run in the window
     // instead, as other panes do.
     void limitedPaneNeedsCortlandd() {
@@ -17597,6 +18210,10 @@ private slots:
         // The agent that reported the pane's usage comes before both.
         QCOMPARE(handoff::agentFor("claude-opus-5-5", "node", "pi"), QString("pi"));
         QCOMPARE(handoff::agentFor("gpt-5.5", "", "agy"), QString("agy"));
+        QCOMPARE(handoff::agentFor("", "grok"), QString("grok"));
+        QCOMPARE(handoff::agentFor("claude-opus-5-5", "node", "grok"), QString("grok"));
+        QCOMPARE(handoff::agentFor("Grok-4.7"), QString("grok"));
+        QCOMPARE(handoff::continuationArgv("grok", "/x.md").first(), QString("grok"));
         const QStringList pi = handoff::continuationArgv("pi", "/x.md");
         QCOMPARE(pi.size(), 2);
         QCOMPARE(pi.first(), QString("pi"));
@@ -17612,16 +18229,21 @@ private slots:
     // asked for that, and presses Enter on its own afterwards.
     void handoffPastesItsPrompt_data() {
         QTest::addColumn<bool>("bracketed");
-        QTest::newRow("bracketed paste") << true;
-        QTest::newRow("plain") << false;
+        QTest::addColumn<QString>("agent");  // whose log the pane's hook names
+        QTest::newRow("bracketed paste") << true << "claude";
+        QTest::newRow("plain") << false << "claude";
+        QTest::newRow("from Grok to Grok") << true << "grok";
     }
     void handoffPastesItsPrompt() {
         QFETCH(bool, bracketed);
+        QFETCH(QString, agent);
         struct TestTerminalView : TerminalView {
             using TerminalView::classBegin;
             using TerminalView::componentComplete;
         };
         QTemporaryDir dir;
+        const auto home = qScopeGuard([old = qgetenv("HOME")] { qputenv("HOME", old); });
+        qputenv("HOME", QFile::encodeName(dir.path()));
         const QString got = dir.filePath("got");
         Automation automation;
         TestTerminalView view;
@@ -17635,6 +18257,12 @@ private slots:
         view.componentComplete();
         QTRY_VERIFY_WITH_TIMEOUT(view.outputContains("READY"), 15000);
         view.applyDaemonAgentState({{"state", "done"}, {"changedAtMs", QDateTime::currentMSecsSinceEpoch()}});
+        if (agent == "grok") {
+            const QString log = dir.filePath(".grok/sessions/%2Ftmp/s1/updates.jsonl");
+            QVERIFY(QDir().mkpath(QFileInfo(log).path()));
+            automation.applyDaemonStateEvent({{"kind", "telemetry"}, {"paneId", "pane-handoff"}, {"agent", "grok"}, {"logPath", log},
+                                              {"telemetry", QJsonObject{{"model", "some-model"}}}});
+        }
 
         HandoffCoordinator handoffs(&automation);
         handoffs.setConfiguredPrompt("Dump to {path} now.");
@@ -17667,6 +18295,8 @@ private slots:
         written.close();
         QSignalSpy opened(&handoffs, &HandoffCoordinator::openSession);
         QTRY_COMPARE_WITH_TIMEOUT(opened.size(), 1, 15000);
+        QCOMPARE(opened.first().at(1).toStringList(), handoff::continuationArgv(agent, handoff));
+        QCOMPARE(opened.first().at(1).toStringList().first(), agent);
         QCOMPARE(view.agentState(), QString("done"));
         QCOMPARE(alerts.size(), 0);
     }
@@ -17686,6 +18316,9 @@ private slots:
         handoffs.start("pane-stopped", "tab");  // a kept one would make this silent
         QCOMPARE(alerts.size(), 2);
         QCOMPARE(alerts.last().first().toString(), QString("No agent is running in this pane"));
+        QVERIFY(alerts.last().at(1).toString().contains("Grok"));
+        handoffs.start("no-such-pane", "tab");  // no agent there at all
+        QVERIFY(alerts.last().at(1).toString().contains("Grok"));
     }
 
     void handoffWaitMachine() {

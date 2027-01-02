@@ -1,0 +1,2 @@
+{"timestamp":1798884000,"timestamp_us":1798884000250000,"method":"_x.ai/session/update","params":{"sessionId":"01a2d3f4-0000-7000-8000-000000000004","update":{"sessionUpdate":"hook_execution","hookName":"SessionStart","output":"SECRET HOOK"}}}
+{"timestamp":1798884010,"timestamp_us":1798884010250000,"method":"_x.ai/session/update","params":{"sessionId":"01a2d3f4-0000-7000-8000-000000000004","update":{"sessionUpdate":"hook_execution","hookName":"SessionEnd","output":"SECRET HOOK"}}}

@@ -1,6 +1,7 @@
 #include "panelaunch.h"
 
 #include "agysandbox.h"
+#include "groksandbox.h"
 #include "config.h"
 #include "droppaths.h"
 #include "gitguard.h"
@@ -287,6 +288,15 @@ Result prepare(const Spec& spec) {
         QStringList keep = spec.sandboxEnv + (profile ? profile->env : QStringList{});
         keep += envKeys(env);
         opts.unsetEnv = Sandbox::envToUnset(names, keep);
+        // A program inside that opens a web page has Cortland open it. Not in
+        // place of a BROWSER the person passes in, or the pane's own.
+        if (const QString opener = shellintegration::linkOpener(); QFileInfo(opener).isExecutable()) {
+            opts.linkOpener = opener;
+            const QString browser = QStringLiteral("BROWSER");
+            const bool theirs = (keep.contains(browser) && !envLookup(baseEnv, browser).isEmpty()) ||
+                                envKeys(opts.setEnv).contains(browser);
+            if (!theirs) opts.setEnv << browser + QLatin1Char('=') + opener;
+        }
         // An outer sandbox's, if Cortland itself runs in one.
         if (names.contains(QLatin1String(kSandboxHostsVariable))) opts.unsetEnv << QLatin1String(kSandboxHostsVariable);
 
@@ -300,6 +310,9 @@ Result prepare(const Spec& spec) {
             : agysandbox::Prepared{};
         opts.agyDir = agy.folder;
         opts.agyLock = agy.lock;
+        const groksandbox::Prepared grok = groksandbox::prepare(sandboxAgentsBase(), {workspace.home, workspace.root});
+        opts.grokDir = grok.folder;
+        opts.grokStandIns = groksandbox::standInFolder(sandboxAgentsBase());
         args = Sandbox::buildArgs(program, args, opts);
         program = Sandbox::bwrapPath();
         out.sandboxArgs = args;
@@ -338,6 +351,7 @@ Result prepare(const Spec& spec) {
         }
         if (!codexProblem.isEmpty()) notices << codexProblem;
         if (!agy.notice.isEmpty()) notices << agy.notice;
+        if (!grok.notice.isEmpty()) notices << grok.notice;
         if (const auto expires = codexsandbox::loginExpiry(codexsandbox::savedLogin(home));
             !opts.codexDir.isEmpty() && expires && *expires <= QDateTime::currentSecsSinceEpoch()) {
             notices << QStringLiteral(

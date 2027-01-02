@@ -1,0 +1,3 @@
+{"timestamp":1798884000,"timestamp_us":1798884000250000,"method":"session/update","params":{"sessionId":"01a2d3f4-0000-7000-8000-000000000006","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Update the changelog"},"_meta":{"modelId":"grok-4.7","promptIndex":0}}}}
+{"timestamp":1798884010,"timestamp_us":1798884010250000,"method":"session/update","params":{"sessionId":"01a2d3f4-0000-7000-8000-000000000006","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Updated."}}}}
+{"timestamp":1798884020,"method":"session/update","params":{"sessionId":"x","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"HALF WRIT
