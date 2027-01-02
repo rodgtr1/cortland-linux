@@ -191,8 +191,6 @@ public:
     // with an `unanswered` withdrawn.
     // No-op in daemon-proxy mode (cortlandd keeps approvals queued).
     void drainAll();
-    // The last part of drainAll alone, for while their clients can still be told.
-    void withdrawUndecided();
 
     // Daemon-proxy mode (when cortlandd owns ApprovalDesk): hydrate pending
     // cards from daemon snapshots/events and forward UI resolve() calls.

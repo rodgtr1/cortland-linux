@@ -440,8 +440,8 @@ Behavior:
      Normal paths get `accepted:true`. `always_ask` paths get `accepted:false`.
      **[linux]** A request with `must_review`, whatever its path, gets
      `{"ok":false,"error":…}` and the event `withdrawn`. When `cortlandd` stops
-     or hands over to a new one, those get the same answer; the others'
-     connections just close.
+     or hands over to a new one, every waiting request's connection closes with
+     no reply, with or without the field: a client must not read that as approval.
 
 There is no server-side timeout. The client's timeout is the only bound
 (600 s for the Claude hook and for Pi).

@@ -29367,10 +29367,9 @@ exec sleep 120
         QCOMPARE(both("managed_config.toml", "allow_managed_hooks_only = true\n", grokAsks), QString());
     }
 
-    // cortlandd stops, or hands over to a new one, with edits waiting: one
-    // marked must_review hears that nobody answered, and the gate has Grok ask.
-    // The others' connections close, as before.
-    void closingAnswersMustReviewWithAnError() {
+    // cortlandd stops, or hands over to a new one, with edits waiting: their
+    // connections close with no reply, and the gate has Grok ask.
+    void closingCortlanddHasGrokAsk() {
         const QString bin = NestRig::helper("cortlandd"), gate = NestRig::helper("cortland-agent-status");
         if (!QFileInfo(bin).isExecutable() || !QFileInfo(gate).isExecutable()) QSKIP("cortlandd or the helpers aren't built in build/tools");
         for (const bool takeover : {false, true}) {
@@ -29438,19 +29437,11 @@ exec sleep 120
                 return all;
             };
             QCOMPARE(rest(plain), QByteArray());
-            const QJsonObject said = QJsonDocument::fromJson(rest(marked)).object();
-            QCOMPARE(said["ok"], QJsonValue(false));
-            QVERIFY(!said["error"].toString().isEmpty() && !said.contains("accepted"));
+            QCOMPARE(rest(marked), QByteArray());
             QVERIFY(grok.waitForFinished(5000));
             QCOMPARE(QJsonDocument::fromJson(grok.readAllStandardOutput()).object()["decision"].toString(), QString("ask"));
-            QStringList decisions;
-            for (const QByteArray& line : rest(events).split('\n')) {
-                const QJsonObject e = QJsonDocument::fromJson(line).object();
-                if (e["type"] == "diff" && e["decision"] != "pending")
-                    decisions << QFileInfo(e["path"].toString()).fileName() + " " + e["decision"].toString();
-            }
-            decisions.sort();
-            QCOMPARE(decisions, (QStringList{"grok.txt withdrawn", "marked.txt withdrawn"}));
+            for (const QByteArray& line : rest(events).split('\n'))
+                QVERIFY2(QJsonDocument::fromJson(line).object()["decision"] != "accepted", line.constData());
         }
     }
 

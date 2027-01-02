@@ -313,12 +313,6 @@ void ApprovalDesk::withdraw(int id) {
 
 void ApprovalDesk::drainAll() {
     if (m_remoteMode) return;
-    withdrawUndecided();
-    while (!m_entries.isEmpty()) finish(0, !m_entries.first().alwaysAsk);
-}
-
-void ApprovalDesk::withdrawUndecided() {
-    if (m_remoteMode) return;
     for (qsizetype i = 0; i < m_entries.size();) {
         if (!m_entries[i].unanswered) {
             ++i;
@@ -328,6 +322,7 @@ void ApprovalDesk::withdrawUndecided() {
         withdraw(m_entries[i].id);
         unanswered();
     }
+    while (!m_entries.isEmpty()) finish(0, !m_entries.first().alwaysAsk);
 }
 
 int ApprovalDesk::countForPane(const QString& paneId) const {

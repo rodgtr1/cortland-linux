@@ -1042,7 +1042,6 @@ void DaemonServer::close() {
     if (m_proofAgain) m_proofAgain->stopAll(QStringLiteral("Cortland stopped before it finished"));
     if (m_verify) m_verify->stopAll(QStringLiteral("cortlandd shutting down"));
     failAllWaiters(QStringLiteral("cortlandd shutting down"));
-    if (m_approvalDesk) m_approvalDesk->withdrawUndecided();  // told while they're connected
     stopControlSockets();
     if (m_approvalDesk) m_approvalDesk->drainAll();
     failPendingForwards(QStringLiteral("cortlandd shutting down"), true);
@@ -1857,7 +1856,6 @@ void DaemonServer::handleHandoffRequest(DaemonClient* client, const QByteArray& 
     if (m_proofAgain) m_proofAgain->stopAll(QStringLiteral("Cortland restarted before it finished"));
     if (m_verify) m_verify->stopAll(QStringLiteral("cortlandd upgrading"));
     failAllWaiters(QStringLiteral("cortlandd upgrading"));
-    if (m_approvalDesk) m_approvalDesk->withdrawUndecided();  // told while they're connected
     stopControlSockets();
     if (m_approvalDesk) m_approvalDesk->drainAll();
     failPendingForwards(QStringLiteral("cortlandd upgrading"), false);
