@@ -688,6 +688,13 @@ void DaemonServer::deliverMail(const QString& paneId, const QString& envelope, c
     flushOutbox(paneId);
 }
 
+void DaemonServer::agentTokenAtForTest(const QString& paneId, const QString& token, const QDateTime& at) {
+    DaemonSession* s = findSessionByPaneId(paneId);
+    if (!s || !s->agent) return;
+    s->agentToken(token);
+    s->agent->restoreState(s->agent->state(), at, true);
+}
+
 void DaemonServer::scheduleFlush(const QString& paneId, int ms) {
     if (m_flushing.contains(paneId)) return;
     m_flushing.insert(paneId);
@@ -919,6 +926,7 @@ void DaemonServer::flushOutbox(const QString& paneId) {
         m.outputAt = s->totalOutputBytes;
         m.whileWaiting = s->waitsAtPrompt;
         m.reportsAt = s->reports;
+        m.changesAt = s->agent ? s->agent->changes() : 0;
         scheduleFlush(paneId, kMailPollMs);
         return;
     }
@@ -932,7 +940,7 @@ void DaemonServer::flushOutbox(const QString& paneId) {
             scheduleFlush(paneId, kMailWaitMs);
             return;
         }
-        const bool changed = (s->agent && s->agent->changedAt().toMSecsSinceEpoch() > m.stageMs) ||
+        const bool changed = (s->agent && s->agent->changes() != m.changesAt) ||
                              (m.whileWaiting && s->reports != m.reportsAt);
         const bool question = m.tag.toLead();
         // (Once a lead's turn has begun, their keys wait for its end too.)
