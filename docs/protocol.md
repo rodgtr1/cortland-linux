@@ -742,6 +742,11 @@ Reply `{"ok":true}`.
 Any value outside these sets makes the request invalid. Error for a missing
 or non-terminal pane: `"Terminal pane not found"`.
 
+A pane whose program has ended can still be read, by id or name (not by its
+tab's title), while it's on screen or cortlandd keeps its session. cortlandd
+asks each window in turn with `exited: true`, which a window answers only for a
+pane of its own that has ended, and only if the caller may drive it.
+
 Which branch runs, in priority order:
 
 1. **`format:"json"`** (whatever `source` is; `since` is ignored): returns the

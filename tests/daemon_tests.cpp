@@ -6307,6 +6307,58 @@ private slots:
         DaemonPty::killAllSessions(sock);
     }
 
+    // A report longer than a screen, with text a shell would change, comes
+    // back from `wait children` as it was sent (the second-opinion skill's
+    // verdict: from a heredoc with a quoted delimiter).
+    void longReportComesBackWhole() {
+        const QString ctlBin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-longrep-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon server(sock, 30000, cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions, ctrlSock);
+        QVERIFY(server.listen());
+
+        QString verdict = QStringLiteral("PARTIALLY AGREE, confidence high.");
+        for (int i = 1; i <= 150; ++i)
+            verdict += QStringLiteral("\n%1. a.sh:%1 uses `$0`, \"$1\" and it's 'quoted' $(id) \\n").arg(i);
+        auto script = [&](const QString& name, const QString& text) {
+            QFile f(dir.filePath(name));
+            if (!f.open(QIODevice::WriteOnly)) return QString();
+            f.write(text.toUtf8());
+            f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+            return f.fileName();
+        };
+        const QString worker = script(QStringLiteral("worker.sh"),
+                                      QStringLiteral("#!/bin/sh\n'") + ctlBin + QStringLiteral("' report - <<'VERDICT'\n") + verdict +
+                                          QStringLiteral("\nVERDICT\nsleep 10\n"));
+        const QString result = dir.filePath(QStringLiteral("events.json"));
+        const QString lead = script(
+            QStringLiteral("lead.sh"),
+            QStringLiteral("#!/bin/sh\nset -e\n"
+                           "ID=$('%1' task new 'second opinion' | sed -n 's/.*\"task\": *\"\\([^\"]*\\)\".*/\\1/p')\n"
+                           "'%1' task spawn \"$ID\" --role reviewer --part p --no-brief -- '%2' >/dev/null\n"
+                           "'%1' wait children --timeout 8000 > '%3.new'\nmv '%3.new' '%3'\nsleep 10\n")
+                .arg(ctlBin, worker, result));
+        DaemonPty::setSocketPathOverride(sock);
+        const QString leadId = QStringLiteral("44444444-4444-4444-8444-444444444077");
+        DaemonPty pty;
+        pty.setSpawnMetadata({{QStringLiteral("paneId"), leadId}, {QStringLiteral("cwd"), dir.path()}});
+        QVERIFY2(pty.start(QStringLiteral("/bin/sh"), {lead}, dir.path(),
+                           {QStringLiteral("CORTLAND_SOCKET_PATH=") + ctrlSock, QStringLiteral("CORTLAND_PANE_ID=") + leadId},
+                           80, 24, 0, 0),
+                 qPrintable(pty.lastError()));
+        auto close = qScopeGuard([&] { DaemonPty::killAllSessions(sock); });
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(result), 10000);
+        QFile f(result);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QJsonArray events = QJsonDocument::fromJson(f.readAll()).array();
+        QCOMPARE(events.size(), 1);
+        QCOMPARE(events[0].toObject().value(QStringLiteral("type")).toString(), QStringLiteral("report"));
+        QCOMPARE(events[0].toObject().value(QStringLiteral("text")).toString(), verdict);
+    }
+
     // Connects to a control socket and sends one request line without
     // reading the reply; returns the fd (or -1).
     static int sendIpcNoReply(const QString& sockPath, const QJsonObject& req) {
@@ -37431,6 +37483,130 @@ private slots:
         winB.sendForwardResponse(heldB, {{QStringLiteral("ok"), true}, {QStringLiteral("result"), QJsonObject{}}});
         QTRY_VERIFY_WITH_TIMEOUT(toB.isFinished(), 3000);
         QVERIFY(toB.result().value(QStringLiteral("ok")).toBool());
+    }
+
+    // A pane whose program ended on screen is forgotten here and read from the
+    // window that still shows it, whichever that is, by id or name. One that no
+    // window shows, or that a sandboxed caller may not drive, is refused.
+    void paneReadFindsAnExitedPaneInItsWindow() {
+        const QString ctlBin = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctlBin).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-rx-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+
+        DaemonControlClient winA, winB;
+        QVERIFY2(winA.attach(sock, ctrl, false, 3000), qPrintable(winA.lastError()));
+        auto detachA = qScopeGuard([&] { winA.detach(); });
+        winB.setMultiAttach(true);
+        QVERIFY2(winB.attach(sock, ctrl, false, 3000), qPrintable(winB.lastError()));
+        auto detachB = qScopeGuard([&] { winB.detach(); });
+
+        // B shows the pane. Each window answers as Automation does: only for
+        // what it shows, and a sandboxed caller only for what it may drive.
+        const QString pane = QStringLiteral("abababab-2222-4222-8333-444444444444");
+        const QString name = QStringLiteral("opinion");
+        int askedA = 0, askedB = 0;
+        bool allExited = true;
+        auto answer = [&](DaemonControlClient& win, int reqId, bool restricted, const QJsonObject& req, bool shows) {
+            allExited = allExited && req.value(QStringLiteral("exited")).toBool();
+            const QString who = req.value(QStringLiteral("pane_id")).toString();
+            if (shows && !restricted && (who == pane || who == name))
+                win.sendForwardResponse(reqId, {{QStringLiteral("ok"), true},
+                                                {QStringLiteral("result"), QJsonObject{{QStringLiteral("text"), QStringLiteral("THE_ANSWER")}}}});
+            else
+                win.sendForwardResponse(reqId, {{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("window says no")}});
+        };
+        QObject::connect(&winA, &DaemonControlClient::forwardRequest, &winA,
+                         [&](int reqId, bool restricted, qint64, const QString&, const QJsonObject& req) {
+                             ++askedA;
+                             answer(winA, reqId, restricted, req, false);
+                         });
+        QObject::connect(&winB, &DaemonControlClient::forwardRequest, &winB,
+                         [&](int reqId, bool restricted, qint64, const QString&, const QJsonObject& req) {
+                             ++askedB;
+                             answer(winB, reqId, restricted, req, true);
+                         });
+
+        DaemonPty pty;
+        pty.setWindowToken(winB.windowToken());
+        pty.setSpawnMetadata({{QStringLiteral("paneId"), pane}, {QStringLiteral("name"), name}});
+        QSignalSpy ended(&pty, &PtyBackend::finished);
+        QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("sleep 0.3; echo THE_ANSWER")},
+                          dir.path(), {}, 80, 24, 0, 0));
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 5000);
+
+        auto read = [&](const QString& who) {
+            const QJsonObject r = callControlPumping(ctrl, {{QStringLiteral("action"), QStringLiteral("pane_read")},
+                                                            {QStringLiteral("pane_id"), who}});
+            return r.value(QStringLiteral("ok")).toBool()
+                       ? r.value(QStringLiteral("result")).toObject().value(QStringLiteral("text")).toString()
+                       : QStringLiteral("error: ") + r.value(QStringLiteral("error")).toString();
+        };
+        QCOMPARE(read(pane), QStringLiteral("THE_ANSWER"));
+        QCOMPARE(read(pane.toUpper()), QStringLiteral("THE_ANSWER"));
+        QCOMPARE(read(name), QStringLiteral("THE_ANSWER"));
+        QCOMPARE(askedB, 3);
+        QVERIFY(allExited);
+        // Every window is asked before it's said not to be there.
+        askedA = askedB = 0;
+        QCOMPARE(read(QStringLiteral("nobody")), QStringLiteral("error: No pane or tab named \"nobody\""));
+        QCOMPARE(read(QStringLiteral("abababab-3333-4222-8333-444444444444")), QStringLiteral("error: Terminal pane not found"));
+        QCOMPARE(askedA, 2);
+        QCOMPARE(askedB, 2);
+
+        // From a sandboxed pane: marked so for the window, and its no stands.
+        const QString out = dir.filePath(QStringLiteral("boxed.txt"));
+        DaemonPty boxed;
+        boxed.setSpawnMetadata({{QStringLiteral("paneId"), QStringLiteral("abababab-5555-4222-8333-444444444444")},
+                                {QStringLiteral("cwd"), dir.path()},
+                                {QStringLiteral("sandbox"), true},
+                                {QStringLiteral("sandboxRoot"), dir.path()}});
+        QVERIFY(boxed.start(QStringLiteral("/bin/sh"),
+                            {QStringLiteral("-c"),
+                             QStringLiteral("for p in %1 %2; do '%3' pane read $p; done > '%4.new' 2>&1; mv '%4.new' '%4'; sleep 30")
+                                 .arg(pane, name, ctlBin, out)},
+                            dir.path(), {QStringLiteral("CORTLAND_SOCKET_PATH=") + ctrl}, 80, 24, 0, 0));
+        auto close = qScopeGuard([&] { boxed.closeSession(); });
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(out), 8000);
+        QFile f(out);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString said = QString::fromUtf8(f.readAll());
+        QVERIFY2(!said.contains(QStringLiteral("THE_ANSWER")), qPrintable(said));
+        QVERIFY2(said.contains(QStringLiteral("Not allowed from a sandboxed pane: pane_read")), qPrintable(said));
+        QVERIFY2(said.contains(QStringLiteral("No pane or tab named \"opinion\"")), qPrintable(said));
+    }
+
+    // One that ended with no window showing it is kept here for a while, and
+    // read by name as well as by id.
+    void paneReadFindsAKeptExitedPaneByName() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-rk-%1-XXXXXX").arg(quint64(::getpid())));
+        QVERIFY(dir.isValid());
+        const QString sock = dir.filePath(QStringLiteral("cortlandd.sock"));
+        const QString ctrl = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon daemon(sock, 30000, cortlandd::kDefaultExitedRetentionMs,
+                          cortlandd::kMaxRetainedExitedSessions, ctrl);
+        QVERIFY2(daemon.listen(), qPrintable(daemon.lastError()));
+        DaemonPty::setSocketPathOverride(sock);
+        {
+            DaemonPty pty;
+            pty.setSpawnMetadata({{QStringLiteral("paneId"), QStringLiteral("abababab-4444-4222-8333-444444444444")},
+                                  {QStringLiteral("name"), QStringLiteral("opinion")}});
+            QVERIFY(pty.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), QStringLiteral("sleep 0.5; echo THE_ANSWER")},
+                              dir.path(), {}, 80, 24, 0, 0));
+        }  // detached before it ends
+        QTest::qWait(1200);
+        for (const char* who : {"abababab-4444-4222-8333-444444444444", "opinion"}) {
+            const QJsonObject r = callControlPumping(ctrl, {{QStringLiteral("action"), QStringLiteral("pane_read")},
+                                                            {QStringLiteral("pane_id"), QString::fromLatin1(who)}});
+            QVERIFY2(r.value(QStringLiteral("result")).toObject().value(QStringLiteral("text")).toString().contains(QStringLiteral("THE_ANSWER")),
+                     QJsonDocument(r).toJson().constData());
+        }
     }
 
     // cortland-ctl verify: verify_run goes to the window holding the pane,

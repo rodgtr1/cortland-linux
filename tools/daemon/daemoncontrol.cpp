@@ -1532,6 +1532,8 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
                     return;
                 }
             }
+            if (resolved.isEmpty() && action == QLatin1String("pane_read"))
+                return readExitedPane(conn, req, paneId, callerPaneId, callerSession, resolveErr);
             if (resolved.isEmpty()) {
                 conn->reply(ipcFail(resolveErr));
                 return;

@@ -67,7 +67,7 @@ bool typesValid(const QJsonObject& r) {
                                         "replaces", "spawn_token"};
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
                                       "raise", "accepted", "wait", "sandbox_trust", "close_tab",
-                                      "inherit_sandbox"};
+                                      "inherit_sandbox", "exited"};
     static const QStringList ints = {"lines", "timeout_ms", "protocol_version", "age_ms"};
     const QString action = r.value("action").toString();
     for (auto it = r.begin(); it != r.end(); ++it) {
@@ -2890,7 +2890,13 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         const QString given = r.value("pane_id").toString();
         if (!given.isEmpty() && !isUuid(given)) {
             QString error;
-            const QString id = panenames::resolve(given, paneDirectory(), &error);
+            QList<panenames::Pane> dir = paneDirectory();
+            if (action == "pane_read" && r.value("exited").toBool()) {
+                // cortlandd knows the running ones; a tab's title means those.
+                dir.removeIf([](const panenames::Pane& p) { return !p.exited; });
+                for (panenames::Pane& p : dir) p.tabTitle.clear();
+            }
+            const QString id = panenames::resolve(given, dir, &error);
             if (id.isEmpty()) return c->reply(fail(error));
             r["pane_id"] = id;
         }
@@ -3305,7 +3311,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             (r.contains("lines") && (lines < 1 || lines > 10000)) || since.size() > 128)
             return invalid();
         TerminalView* v = terminal();
-        if (!v) return c->reply(fail("Terminal pane not found"));
+        if (!v || (r.value("exited").toBool() && !v->processExited())) return c->reply(fail("Terminal pane not found"));
         if (format == "json") {
             QJsonArray list;
             for (const CommandRecord& rec : v->commandRecords(lines)) {

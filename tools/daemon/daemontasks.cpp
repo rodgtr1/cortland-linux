@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
 
 namespace cortlandd {
 namespace {
@@ -2379,10 +2380,7 @@ void DaemonServer::handlePaneRead(IpcConnection* conn, const QJsonObject& r, con
         return;
     }
     DaemonSession* s = findSessionByPaneId(paneId);
-    if (!s) {
-        conn->reply(ipcFail(QStringLiteral("Terminal pane not found")));
-        return;
-    }
+    if (!s) return readExitedPane(conn, r, paneId, callerPane, callerSession, QStringLiteral("Terminal pane not found"));
     if (conn->restricted() && !mayDrive(conn, s, callerSession)) {
         conn->reply(ipcFail(QStringLiteral("Not allowed from a sandboxed pane: pane_read")));
         return;
@@ -2415,6 +2413,51 @@ void DaemonServer::handlePaneRead(IpcConnection* conn, const QJsonObject& r, con
         return;
     }
     conn->reply(ipcOk({{QStringLiteral("text"), headlessvt::readVisible(replay, s->lastCols, s->lastRows, lines)}}));
+}
+
+void DaemonServer::readExitedPane(IpcConnection* conn, QJsonObject r, const QString& target, const QString& callerPane,
+                                  const DaemonSession* callerSession, const QString& notFound) {
+    // One that ended with no window showing it is kept here.
+    QList<panenames::Pane> kept;
+    for (const DaemonSession* s : orderedSessions()) {
+        if (!s->exited || !maySee(conn, s, callerSession)) continue;
+        const taskboard::Worker* w = nullptr;
+        taskOfWorkerConst(s->paneId(), &w);
+        kept << panenames::Pane{s->paneId(), s->name(), {}, {}, w ? w->id : QString(), true};
+    }
+    if (const QString id = panenames::resolve(target, kept, nullptr); !id.isEmpty()) {
+        r[QStringLiteral("pane_id")] = id;
+        return handlePaneRead(conn, r, id, callerPane, callerSession);
+    }
+
+    // One that ended on screen is forgotten here, and only its window has the
+    // text. Nothing here says which, so each is asked in turn; the window
+    // checks what a sandboxed caller may read.
+    r[QStringLiteral("pane_id")] = target;
+    r[QStringLiteral("exited")] = true;
+    auto windows = std::make_shared<QList<QPointer<DaemonClient>>>();
+    for (const WindowAttachment& w : std::as_const(m_windows))
+        if (w.acked && w.client) *windows << w.client;
+    QString error = notFound;
+    // By name, a sandboxed caller isn't told that there is such a pane.
+    if (conn->restricted() && isUuid(target) && !windows->isEmpty())
+        error = QStringLiteral("Not allowed from a sandboxed pane: pane_read");
+    auto next = std::make_shared<std::function<void()>>();
+    *next = [this, c = QPointer<IpcConnection>(conn), r, callerPane, error, windows,
+             weak = std::weak_ptr<std::function<void()>>(next)] {
+        if (!c || c->closed()) return;
+        while (!m_shuttingDown && !windows->isEmpty()) {
+            DaemonClient* window = windows->takeFirst();
+            if (!window || window->isClosed()) continue;
+            return forwardToWindow(c, r, callerPane, [c, again = weak.lock()](const QJsonObject& resp) {
+                if (!c || c->closed()) return;
+                if (resp.value(QStringLiteral("ok")).toBool()) c->reply(resp);
+                else if (again) (*again)();
+            }, window);
+        }
+        c->reply(ipcFail(error));
+    };
+    (*next)();
 }
 
 void DaemonServer::handleWaitOutput(IpcConnection* conn, const QJsonObject& r, const QString& paneId,
