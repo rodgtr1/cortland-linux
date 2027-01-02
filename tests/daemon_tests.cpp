@@ -19341,6 +19341,47 @@ private slots:
         QVERIFY(m.submitted(QStringLiteral("a"))[0].endsWith(QStringLiteral("held?</cortland>")));
     }
 
+    // Mail sent while Grok asks for permission isn't typed there. It goes once,
+    // after the prompt is answered and the turn is over: the answer, however
+    // it's given, is no draft.
+    void agentMailWaitsOutGroksPrompt_data() {
+        QTest::addColumn<QByteArray>("prompt");
+        QTest::addColumn<QByteArrayList>("answer");
+        QTest::newRow("digit") << QByteArray("grok-prompt") << QByteArrayList{"2"};
+        QTest::newRow("next option, Enter") << QByteArray("grok-prompt") << QByteArrayList{"\t", "\r"};
+        QTest::newRow("narrow pane") << QByteArray("grok-narrow") << QByteArrayList{"2"};
+    }
+    void agentMailWaitsOutGroksPrompt() {
+        QFETCH(QByteArray, prompt);
+        QFETCH(QByteArrayList, answer);
+        MailRig m;
+        wire(m.r.q.rig);
+        QVERIFY(m.ready());
+        const QString a = QStringLiteral("a");
+        const QString pane = m.agent(a);
+        QVERIFY(!pane.isEmpty());
+        m.mode(a, prompt);
+        QTRY_COMPARE_WITH_TIMEOUT(m.state(pane), QStringLiteral("ready"), 5000);
+        QCOMPARE(m.waits(pane, QStringLiteral("after it")), QStringLiteral("it waits at a prompt only you can answer"));
+        QTest::qWait(2000);
+        QCOMPARE(m.raw(a), QByteArray());
+        for (const QByteArray& key : answer) {
+            m.type(pane, key);
+            QTRY_VERIFY_WITH_TIMEOUT(m.raw(a).endsWith(key), 5000);
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(m.r.q.rig.read(QStringLiteral("a/mode")), QByteArray("busy"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(m.state(pane), QStringLiteral("working"), 5000);
+        QTest::qWait(2000);  // past the typing: only the turn holds it now
+        QVERIFY(!m.raw(a).contains("after it"));
+        m.mode(a, "");
+        QVERIFY(m.status(pane, QStringLiteral("done")));
+        QTRY_COMPARE_WITH_TIMEOUT(m.submitted(a).size(), 1, 6000);
+        QVERIFY(m.submitted(a)[0].endsWith(QStringLiteral("after it</cortland>")));
+        QTest::qWait(1500);
+        QCOMPARE(m.raw(a).count("after it"), 1);
+        QCOMPARE(m.submitted(a).size(), 1);
+    }
+
     // Keys at an agent's prompt don't draw its whole replay again, and its
     // screen is let go once no agent runs there.
     void keysAtAPromptFeedOnlyNewOutput() {

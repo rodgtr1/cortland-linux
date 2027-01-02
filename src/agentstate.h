@@ -67,7 +67,9 @@ public:
     // Ready came from the text alone, with no hook to say so.
     bool heuristicReady() const { return m_state == Ready && !m_explicit; }
 
-    // Markers match with or without whitespace between the words.
+    // Markers match with or without whitespace between the words. Line-anchored
+    // takes a screen, and also knows agy's menus and Grok's permission prompt
+    // by their layout.
     static QSet<QString> promptMarkers(const QString& lowered, bool lineAnchored);
     static bool isTrustPrompt(const QString& lowered);
 

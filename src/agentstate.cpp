@@ -2,6 +2,7 @@
 
 #include "streamscanner.h"
 
+#include <QRegularExpression>
 #include <QStringList>
 
 namespace {
@@ -37,6 +38,10 @@ const QStringList kTrustMarkers = {
 // wording differs with what it asks for.
 const QString kAgyMenu = QStringLiteral("agy menu");
 
+// Grok's permission prompt, by its layout too. It only says that a prompt is
+// open: Grok's hooks report the state.
+const QString kGrokPrompt = QStringLiteral("grok prompt");
+
 // Claude draws some prompts with cursor moves between the words, not spaces,
 // so once escapes are gone the words run together: compare without spaces.
 QString squash(const QString& s) {
@@ -71,6 +76,22 @@ QString stripChrome(const QString& line) {
     int i = 0;
     while (i < line.size() && chrome.contains(line[i])) ++i;
     return line.mid(i);
+}
+
+// Grok 1.0.116's: choices in a block with a bar down its left, and below it,
+// last on the screen, the keys that pick one ("2/3:select"). An idle Grok ends
+// with another footer, and so does one whose answer quotes a prompt.
+bool isGrokPrompt(const QStringList& lines) {
+    static const QRegularExpression footer(QStringLiteral("^\\s*\\d+/\\d+:select(?:\\s|│|$)"));
+    static const QRegularExpression choice(QStringLiteral("^\\s*┃\\s*(?:\\d+\\s*)?\\([●○]\\)"));
+    qsizetype i = lines.size() - 1;
+    while (i >= 0 && lines[i].trimmed().isEmpty()) --i;
+    if (i < 1 || !footer.match(lines[i]).hasMatch()) return false;
+    for (--i; i >= 0 && lines[i].trimmed().startsWith(QChar(0x2503)); --i)
+        if (choice.match(lines[i]).hasMatch()) return true;
+    // Only the screen's last lines are read: in a narrow pane one choice can
+    // wrap over all of them.
+    return i < 0;
 }
 
 bool workingCue(const QString& lower) {
@@ -146,6 +167,7 @@ QSet<QString> AgentStateDetector::promptMarkers(const QString& lowered, bool lin
         return out;
     }
     QStringList lines = lowered.split('\n');
+    if (isGrokPrompt(lines)) out.insert(kGrokPrompt);
     for (QString& l : lines) l = squash(stripChrome(l));
     auto anyStarts = [&](const QString& m) {
         const QString sm = squash(m);
@@ -255,7 +277,7 @@ bool AgentStateDetector::handleToken(const QString& token) {
 
 void AgentStateDetector::pollGated() {
     if (!m_readScreen || m_state != Working) return;
-    const QSet<QString> markers = promptMarkers(m_readScreen().toLower(), true) - m_suppressed;
+    const QSet<QString> markers = promptMarkers(m_readScreen().toLower(), true) - m_suppressed - QSet<QString>{kGrokPrompt};
     if (!markers.isEmpty()) {
         m_gatedPoll.stop();
         apply(Ready, true);
