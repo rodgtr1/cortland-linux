@@ -9587,6 +9587,28 @@ private slots:
         QCOMPARE(from(R"({"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"/r/a"}}})"), (O{{"event", "start"}, {"kind", "read"}}));
         QCOMPARE(from(R"({"hookEventName":"PreInvocation","conversationId":"v"})"), (O{{"event", "turn"}}));
         QCOMPARE(from(R"({"hookEventName":"Stop","fullyIdle":false})"), (O{{"event", "wait"}}));
+        // Grok 1.0.116, as captured (its own names beside Claude Code's, some left out here).
+        const auto grok = [&](const char* event, const char* name, const char* rest, bool busy = true) {
+            const QByteArray json = QByteArray("{\"cwd\":\"/r\",\"session_id\":\"s\",\"hookEventName\":\"") + event + "\",\"hook_event_name\":\"" + name + "\"" + rest + "}";
+            return from(json.constData(), busy);
+        };
+        QCOMPARE(grok("user_prompt_submit", "UserPromptSubmit", R"(,"prompt":"hunter2")"), (O{{"event", "turn"}}));
+        QCOMPARE(grok("pre_tool_use", "PreToolUse", R"(,"tool_name":"run_terminal_command","tool_input":{"command":"make test","description":"x"},"tool_use_id":"c")"),
+                 (O{{"event", "start"}, {"kind", "tests"}, {"id", "c"}}));
+        QCOMPARE(grok("post_tool_use", "PostToolUse", R"(,"tool_name":"run_terminal_command","tool_input":{"command":"make"},"tool_response":{"type":"Bash","exit_code":0},"isBackgrounded":false,"tool_use_id":"c","duration_ms":1035)"),
+                 (O{{"event", "end"}, {"kind", "build"}, {"id", "c"}, {"ms", 1035}}));
+        // Started in the background, and moved there.
+        QCOMPARE(grok("post_tool_use", "PostToolUse", R"(,"tool_name":"run_terminal_command","tool_input":{"command":"ls","block_until_ms":0},"tool_response":{"type":"BackgroundTaskStarted"},"isBackgrounded":false,"tool_use_id":"c")")["background"].toBool(), true);
+        QCOMPARE(grok("post_tool_use", "PostToolUse", R"(,"tool_name":"run_terminal_command","tool_input":{"command":"ls"},"isBackgrounded":true,"tool_use_id":"c")")["background"].toBool(), true);
+        for (const auto& [tool, kind] : {std::pair{"read_file", "read"}, {"grep", "read"}, {"list_dir", "read"}, {"search_replace", "edit"}, {"write", "edit"},
+                                         {"web_search", "tool"}, {"linear__save_issue", "tool"}})
+            QCOMPARE(grok("pre_tool_use", "PreToolUse", qPrintable(QStringLiteral(R"(,"tool_name":"%1","tool_input":{})").arg(tool)))["kind"].toString(), QString(kind));
+        QVERIFY(grok("pre_tool_use", "PreToolUse", R"(,"tool_name":"spawn_subagent","tool_input":{"prompt":"make test"})").isEmpty());
+        QCOMPARE(grok("pre_tool_use", "PreToolUse", R"(,"subagentType":"explore","tool_name":"read_file","tool_input":{},"tool_use_id":"c")"),
+                 (O{{"event", "start"}, {"kind", "read"}, {"id", "c"}, {"agent", "s"}}));
+        const char* tasks = R"(,"reason":"end_turn","backgroundTasks":[{"id":"a","type":"subagent","status":"running","description":"x"},{"id":"b","type":"shell","status":"running","command":"bin/test hunter2"}])";
+        QCOMPARE(grok("stop", "Stop", tasks), (O{{"event", "wait"}, {"kind", "tests"}}));
+        QVERIFY(grok("stop", "Stop", tasks, false).isEmpty());
         // One that says nothing of it.
         for (const char* p : {"{}", R"({"message":"hi"})", R"({"hook_event_name":"PreToolUse"})", R"({"hook_event_name":"Notification"})"})
             QVERIFY(from(p).isEmpty());

@@ -57,7 +57,7 @@ Dialog {
     signal dismissed(bool finished)
 
     // The commands Start runs, by AgentInstaller id.
-    readonly property var agentCommands: ({ claude: "claude", codex: "codex", pi: "pi", agy: "agy" })
+    readonly property var agentCommands: ({ claude: "claude", codex: "codex", pi: "pi", agy: "agy", grok: "grok" })
     // What Install changes, by AgentInstaller id (agentinstaller.cpp). The
     // delegate and second-opinion skills are named only while [skills] has
     // them on.
@@ -69,7 +69,8 @@ Dialog {
         claude: qsTr("Adds hooks to ~/.claude/settings.json and Cortland's skills (%1) to ~/.claude/skills.").arg(skillNames),
         codex: qsTr("Adds hooks to ~/.codex/config.toml (turning on its hooks feature) and Cortland's skills (%1) to ~/.codex/skills.").arg(skillNames),
         pi: qsTr("Adds the extension ~/.pi/agent/extensions/cortland-status.ts and Cortland's skills (%1) to ~/.pi/agent/skills.").arg(skillNames),
-        agy: qsTr("Adds hooks to ~/.gemini/config/hooks.json and Cortland's skills (%1) to ~/.gemini/config/skills.").arg(skillNames)
+        agy: qsTr("Adds hooks to ~/.gemini/config/hooks.json and Cortland's skills (%1) to ~/.gemini/config/skills.").arg(skillNames),
+        grok: qsTr("Adds hooks in a file of their own, ~/.grok/hooks/cortland.json, and Cortland's skills (%1) to ~/.grok/skills.").arg(skillNames)
     })
 
     readonly property var steps: ["welcome", "setup", "start"]
@@ -415,7 +416,7 @@ Dialog {
                     Body { text: qsTr("Next, Cortland sets itself up with you:") }
                     Repeater {
                         model: [
-                            { title: qsTr("Find your coding agents"), detail: qsTr("Claude Code, Codex, Pi and Antigravity.") },
+                            { title: qsTr("Find your coding agents"), detail: qsTr("Claude Code, Codex, Pi, Antigravity and Grok.") },
                             { title: qsTr("Install their hooks"), detail: qsTr("So Cortland can show when each one is working, waiting for you, or done.") }
                         ]
                         delegate: RowLayout {
@@ -720,7 +721,7 @@ Dialog {
             }
             Body {
                 visible: dialog.presentAgents().length === 0
-                text: qsTr("Nothing to install. Install Claude Code, Codex, Pi or Antigravity whenever you like, then add its hooks from Preferences → Agents.")
+                text: qsTr("Nothing to install. Install Claude Code, Codex, Pi, Antigravity or Grok whenever you like, then add its hooks from Preferences → Agents.")
             }
             Repeater {
                 model: dialog.presentAgents()

@@ -41,7 +41,7 @@ struct Agent {
 };
 constexpr Agent kAgents[] = {{"claude", "Claude"}, {"codex", "Codex"}, {"agy", "Antigravity"}, {"pi", "Pi"},
                              {"opencode", "OpenCode"}, {"gemini", "Gemini"}, {"amp", "Amp"}, {"droid", "Droid"},
-                             {"cursor-agent", "Cursor"}, {"copilot", "Copilot"}};
+                             {"cursor-agent", "Cursor"}, {"copilot", "Copilot"}, {"grok", "Grok"}};
 
 QString known(const QString& command) {
     const QString name = command.section(QLatin1Char('/'), -1);
@@ -64,7 +64,8 @@ QString agentName(const QString& logPath, const QString& program, const QStringL
     static constexpr std::pair<const char*, const char*> logs[] = {{"/.claude/projects/", "claude"},
                                                                    {"/.codex/sessions/", "codex"},
                                                                    {"/.gemini/antigravity-cli/", "agy"},
-                                                                   {"/.pi/agent/sessions/", "pi"}};
+                                                                   {"/.pi/agent/sessions/", "pi"},
+                                                                   {"/.grok/sessions/", "grok"}};
     for (const auto& [part, name] : logs)
         if (logPath.contains(QLatin1String(part))) return QString::fromLatin1(name);
     if (const QString name = known(program); !name.isEmpty()) return name;

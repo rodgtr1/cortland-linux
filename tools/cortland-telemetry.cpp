@@ -12,6 +12,7 @@
 //
 // A hook must never disrupt the agent: every failure exits 0 silently.
 
+#include "../src/grokpayload.h"
 #include "agentancestry.h"
 #include "ipcclient.h"
 #include "telemetrycore.h"
@@ -78,6 +79,10 @@ int main(int argc, char** argv) {
 
     const auto payload = hookPayload();
     if (!payload) return 0;
+    // Grok runs the hooks in Claude Code's settings too, without `grok`:
+    // Cortland's own Grok hooks speak for it (docs/protocol.md §7.6).
+    const bool forGrok = argc > 1 && qstrcmp(argv[1], "grok") == 0;
+    if (forGrok != grokpayload::is(*payload)) return 0;
     // The pane's usage is its outermost agent's, not that of one it runs.
     if (agentancestry::isNested(getppid(), pane.toUtf8())) return 0;
     // agy names the event in camelCase, as it does every payload key.

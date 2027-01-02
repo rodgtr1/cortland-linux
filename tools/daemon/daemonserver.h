@@ -189,7 +189,7 @@ struct DaemonSession {
     // An agent's status report, from its hooks.
     void agentToken(const QString& token);
     // What came with one, or alone when its terminal had the status: what the
-    // agent is doing (docs/protocol.md, 7.6).
+    // agent is doing (docs/protocol.md, 7.7).
     void agentActivity(const QJsonObject& activity);
     // Counts its agent's reports: the state can stay the same over one.
     quint64 reports = 0;

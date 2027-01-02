@@ -1,4 +1,4 @@
-// cortland-agent-status: called by agent hooks (Claude Code, Codex, Pi, agy)
+// cortland-agent-status: called by agent hooks (Claude Code, Codex, Pi, agy, Grok)
 // to tell Cortland what the agent is doing, and (`edit-gate`) to route a Claude
 // Code or agy file edit through Cortland's approval desk. `busy` also tells an
 // agent whose person asked for proof how to send it. A report also says what
@@ -10,6 +10,7 @@
 // falls back to its own permission prompt.
 
 #include "../src/agentactivity.h"
+#include "../src/grokpayload.h"
 #include "../src/pathutil.h"
 #include "../src/proofask.h"
 #include "agentancestry.h"
@@ -19,6 +20,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStringDecoder>
@@ -158,7 +160,30 @@ void noteProofAsk(const QJsonObject& payload) {
                 QJsonObject{{"hookEventName", "UserPromptSubmit"}, {"additionalContext", proof::cardNote()}}}});
 }
 
-int runStatus(const QString& arg) {
+// What a Grok hook has to say, or empty for nothing. Cortland's hook asks for
+// `status`; the payload says what the event was about (protocol §7.6).
+QString grokStatus(const QString& status, const QJsonObject& payload) {
+    const QString event = payload.value("hook_event_name").toString();
+    if (event == "Notification") {
+        // Only these two wait for the person; the rest (idle_prompt,
+        // task_complete, agent_error…) change nothing.
+        const QString type = payload.value("notificationType").toString();
+        return type == "permission_prompt" || type == "elicitation_dialog" ? status : QString();
+    }
+    // A subagent's turn and its session end through the same hooks: neither
+    // is the pane's.
+    if (grokpayload::fromSubagent(payload) && (status == "done" || status == "idle")) return {};
+    if (event == "Stop") {
+        // One more Stop runs as Grok exits, at the same time as SessionEnd.
+        if (payload.value("reason").toString() != "end_turn") return {};
+        // Grok wakes by itself when one of these ends.
+        for (const QJsonValue& task : payload.value("backgroundTasks").toArray())
+            if (task.toObject().value("status").toString() == "running") return "busy";
+    }
+    return status;
+}
+
+int runStatus(const QString& arg, bool grok) {
     QString status = canonical(arg);
     if (status.isEmpty()) {
         fputs("usage: cortland-agent-status busy|ready|done|idle|edit-gate\n", stderr);
@@ -166,7 +191,14 @@ int runStatus(const QString& arg) {
     }
     // Read even when nothing is sent: the agent is writing it.
     const QJsonObject payload = QJsonDocument::fromJson(readStdin()).object();
+    // Without `grok`, a Grok payload comes from Claude Code's settings, whose
+    // hooks Grok runs too: Cortland's own Grok hooks speak for it.
+    if (grok != grokpayload::is(payload)) return 0;
     if (isNested()) return 0;
+    if (grok) {
+        status = grokStatus(status, payload);
+        if (status.isEmpty()) return 0;
+    }
     // agy has no notification hook, but a question it puts to the user is a
     // tool call, so the any-tool `busy` hook sees it first (protocol §7.5).
     // PostToolUse has the same payload once it's answered: agy works again.
@@ -182,7 +214,7 @@ int runStatus(const QString& arg) {
         const QString reason = payload.value("terminationReason").toString();
         if (payload.value("fullyIdle") == false) status = "busy";
         else if (reason == "ERROR" || reason.startsWith("MAX_")) status = "ready";
-    } else if (status == "done" && payload.contains("transcript_path") &&
+    } else if (!grok && status == "done" && payload.contains("transcript_path") &&
                payload.value("hook_event_name").toString() != "StopFailure" && claudeHasBackgroundShell()) {
         status = "busy";
         // It sits at its prompt meanwhile, so a message can be typed there.
@@ -206,7 +238,8 @@ int runStatus(const QString& arg) {
     if (status == "busy" && payload.value("hookEventName").toString() == "PreToolUse") status = "gated";
     const bool told = reportOverTty(status);
     if (!told || !activity.isEmpty()) reportOverSocket(status, activity, told);
-    if (status == "busy") noteProofAsk(payload);
+    // Grok drops what a UserPromptSubmit hook prints.
+    if (status == "busy" && !grok) noteProofAsk(payload);
     return 0;
 }
 
@@ -280,8 +313,9 @@ void printDecision(bool agy, bool accepted, const QString& reason) {
     printLine(decision);
 }
 
-int runEditGate() {
+int runEditGate(bool grok) {
     const QJsonObject payload = QJsonDocument::fromJson(readStdin()).object();
+    if (grok != grokpayload::is(payload)) return 0;  // as in runStatus
     // agy's payload is camelCase and carries the call as toolCall.
     const bool agy = payload.value("toolCall").isObject();
     const Proposal proposal = agy ? agyProposal(payload) : claudeProposal(payload);
@@ -341,12 +375,14 @@ int runEditGate() {
 int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);  // an agent that stopped reading: exit 0 all the same
     const QString arg = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QString();
+    // Cortland's Grok hooks say whose they are.
+    const bool grok = argc > 2 && qstrcmp(argv[2], "grok") == 0;
     // A nested agent's edits are gated too: only its status isn't the pane's.
-    if (arg == "edit-gate") return runEditGate();
+    if (arg == "edit-gate") return runEditGate(grok);
     // For Pi's extension, which writes its status to the terminal itself.
     if (arg == "nested") {
         fputs(isNested() ? "yes\n" : "no\n", stdout);
         return 0;
     }
-    return runStatus(arg);
+    return runStatus(arg, grok);
 }

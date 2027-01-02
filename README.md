@@ -1046,7 +1046,7 @@ Run each agent once to create its settings folder. In first-run setup or
 **Preferences → Agents** (`Ctrl+,`), check the command, settings folder and
 hook status separately. Choose the agents to connect, or run
 `cortland --install-agent-hooks` for all supported agents with settings
-folders (Claude Code, Codex, Pi and Antigravity).
+folders (Claude Code, Codex, Pi, Antigravity and Grok).
 
 Connecting installs status hooks and the [shipped skills](#shipped-skills).
 Cortland refreshes installed hooks and skills at startup. Use

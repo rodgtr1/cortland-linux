@@ -17,7 +17,7 @@ QByteArray agentOf(const Process& p) {
     if (program.contains("/claude/versions/")) return "claude";
     const QByteArray name = program.mid(program.lastIndexOf('/') + 1);
     if (name == "antigravity") return "agy";  // the same agent
-    for (const char* agent : {"claude", "codex", "agy", "pi", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot"})
+    for (const char* agent : {"claude", "codex", "agy", "pi", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot", "grok"})
         if (name == agent) return name;
     return {};
 }

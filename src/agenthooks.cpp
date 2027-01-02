@@ -63,6 +63,22 @@ QList<StatusHook> claudeOnlyStatusHooks() {
     };
 }
 
+QList<StatusHook> grokStatusHooks() {
+    return {
+        {"UserPromptSubmit", "busy"},
+        {"PreToolUse", "busy"},
+        {"PostToolUse", "busy"},
+        {"PostToolUseFailure", "busy"},
+        // A permission, a question; the helper leaves the others out.
+        {"Notification", "ready"},
+        // Grok runs one of these three at the end of a turn.
+        {"Stop", "done"},
+        {"StopCancelled", "done"},
+        {"StopFailure", "done"},
+        {"SessionEnd", "idle"},
+    };
+}
+
 QString shellQuotedIfNeeded(const QString& path) {
     static const QRegularExpression plain(QStringLiteral("^[A-Za-z0-9/._+\\-@%:,=]*$"));
     if (plain.match(path).hasMatch()) return path;
@@ -101,6 +117,12 @@ void addClaudeHooks(QJsonObject& hooks, const QString& statusBin, const QString&
     // verdict; 600 s is the human-review budget, written out so it's visible.
     addClaudeHook(hooks, QStringLiteral("PreToolUse"), status + QStringLiteral(" edit-gate"),
                   QStringLiteral("Edit|Write"), 600);
+}
+
+void addGrokHooks(QJsonObject& hooks, const QString& statusBin) {
+    const QString status = shellQuotedIfNeeded(statusBin);
+    for (const StatusHook& h : grokStatusHooks())
+        addClaudeHook(hooks, QString::fromLatin1(h.event), status + QLatin1Char(' ') + QString::fromLatin1(h.state) + QStringLiteral(" grok"));
 }
 
 QByteArray claudeSettingsJson(const QString& helperDir) {

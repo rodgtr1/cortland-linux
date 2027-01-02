@@ -177,7 +177,7 @@ int main(int argc, char* argv[]) {
     QCommandLineOption dirOpt({"d", "working-directory"}, "Start the first pane in DIR.", "dir");
     QCommandLineOption scriptOpt("script", "Drive the window with a test script (developer option).", "file");
     QCommandLineOption hooksOpt("install-agent-hooks",
-                                "Install Cortland's hooks for each agent CLI found (claude, codex, pi, agy), then exit.");
+                                "Install Cortland's hooks for each agent CLI found (claude, codex, pi, agy, grok), then exit.");
     QCommandLineOption remoteOpt("remote",
                                  "Connect this window to a remote cortlandd host (config name, SSH alias, or user@host).",
                                  "host");

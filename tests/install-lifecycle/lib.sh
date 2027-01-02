@@ -223,16 +223,17 @@ preserved_ok() {
 
 # Agent hooks as Cortland writes them, in the world's HOME.
 seed_hooks() {
-    mkdir -p "$H/.claude" "$H/.codex" "$H/.pi/agent/extensions" "$H/.gemini/config"
+    mkdir -p "$H/.claude" "$H/.codex" "$H/.pi/agent/extensions" "$H/.gemini/config" "$H/.grok/hooks"
     cat >"$H/.claude/settings.json" <<EOF
 {"hooks":{"Stop":[{"hooks":[{"type":"command","command":"$BIN/cortland-agent-status idle"}]}]}}
 EOF
     printf '[features]\nhooks = true\n# %s/cortland-agent-status\n' "$BIN" >"$H/.codex/config.toml"
     printf '// cortland-status\n' >"$H/.pi/agent/extensions/cortland-status.ts"
     printf '{"cortland":{}}\n' >"$H/.gemini/config/hooks.json"
+    printf '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"%s/cortland-agent-status done grok"}]}]}}\n' "$BIN" >"$H/.grok/hooks/cortland.json"
     HOOKS_SUM="$(hooks_sum)"
 }
-hooks_sum() { cat "$H/.claude/settings.json" "$H/.codex/config.toml" "$H/.pi/agent/extensions/cortland-status.ts" "$H/.gemini/config/hooks.json" 2>/dev/null | sha256sum; }
+hooks_sum() { cat "$H/.claude/settings.json" "$H/.codex/config.toml" "$H/.pi/agent/extensions/cortland-status.ts" "$H/.gemini/config/hooks.json" "$H/.grok/hooks/cortland.json" 2>/dev/null | sha256sum; }
 
 # What a finished AppImage install must have.
 installed_ok() { # build id

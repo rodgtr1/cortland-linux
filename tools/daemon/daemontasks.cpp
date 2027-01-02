@@ -1295,7 +1295,7 @@ void DaemonServer::handleTask(IpcConnection* conn, const QString& action, const 
             QStringLiteral("claude"),  QStringLiteral("codex"),        QStringLiteral("pi"),
             QStringLiteral("agy"),     QStringLiteral("antigravity"),  QStringLiteral("opencode"),
             QStringLiteral("gemini"),  QStringLiteral("amp"),          QStringLiteral("droid"),
-            QStringLiteral("cursor-agent"), QStringLiteral("copilot"),
+            QStringLiteral("cursor-agent"), QStringLiteral("copilot"),      QStringLiteral("grok"),
         };
         const bool isAgent = agents.contains(QFileInfo(argv.first()).fileName());
         const bool brief = r.contains(QStringLiteral("brief")) ? r.value(QStringLiteral("brief")).toBool() : isAgent;

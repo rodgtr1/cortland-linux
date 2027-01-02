@@ -5,7 +5,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 
-// Wires Claude Code, Codex, Pi, and Antigravity (agy, Google's Gemini CLI) to
+// Wires Claude Code, Codex, Pi, Antigravity (agy, Google's Gemini CLI) and Grok to
 // Cortland: the status and telemetry hooks, Claude Code's edit gate, and Pi's
 // extension (docs/protocol.md §7).
 // The same entries as the Mac app's installer, pointing at helpers copied to
@@ -69,7 +69,7 @@ public:
     bool skillsInstalled(const QString& agent) const { return missingSkills(agent).isEmpty(); }
     // Those of the two that aren't, by name.
     QStringList missingSkills(const QString& agent) const;
-    // The command the agent is started with ("claude", "codex", "pi", "agy").
+    // The command the agent is started with ("claude", "codex", "pi", "agy", "grok").
     static QString command(const QString& agent);
     // Where that command is on PATH, or empty. Looked up, never run.
     QString executable(const QString& agent) const;
@@ -131,6 +131,7 @@ private:
     void planCodexRemoval(RemovalPlan& plan) const;
     void planPiRemoval(RemovalPlan& plan) const;
     void planAgyRemoval(RemovalPlan& plan) const;
+    void planGrokRemoval(RemovalPlan& plan) const;
     void planSkillRemoval(const QString& agent, RemovalPlan& plan) const;
     QString display(const QString& path) const;
 
@@ -140,6 +141,7 @@ private:
     QJsonObject agyHookSet() const;
     bool installPi();
     bool installAgy();
+    bool installGrok();
     // The cortland-panes skill, which teaches the agent to drive panes
     // through cortland-ctl and the MCP tools. A refresh only updates a copy
     // that is already there.

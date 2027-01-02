@@ -25,6 +25,9 @@ const QStringList kHelpers = {"cortland-agent-status", "cortland-telemetry", "co
 // file holds named hook sets side by side, so Cortland rewrites only its own.
 const QString kAgyHookSet = QStringLiteral("cortland");
 
+// Grok reads every file in ~/.grok/hooks; this one is Cortland's own.
+const QString kGrokHooks = QStringLiteral("/.grok/hooks/cortland.json");
+
 // Marker file written inside opt-in skill directories that Cortland created,
 // so Cortland never overwrites or removes a user's own skill directory.
 const QString kManagedMarker = QStringLiteral(".cortland-installed");
@@ -40,6 +43,7 @@ const AgentInfo kAgents[] = {
     {"codex", "Codex"},
     {"pi", "Pi"},
     {"agy", "Antigravity (Gemini)"},
+    {"grok", "Grok"},
 };
 
 QByteArray fileHash(const QString& path) {
@@ -55,7 +59,7 @@ QByteArray fileHash(const QString& path) {
 AgentInstaller::AgentInstaller(const QString& home, const QString& helperSource, QObject* parent)
     : QObject(parent), m_home(home.isEmpty() ? QDir::homePath() : home), m_helperSource(helperSource) {}
 
-QStringList AgentInstaller::agentIds() { return {"claude", "codex", "pi", "agy"}; }
+QStringList AgentInstaller::agentIds() { return {"claude", "codex", "pi", "agy", "grok"}; }
 
 QString AgentInstaller::binDirectory() const { return m_home + "/.local/bin"; }
 
@@ -72,6 +76,7 @@ bool AgentInstaller::detected(const QString& agent) const {
     if (agent == "pi") return QFileInfo(m_home + "/.pi").isDir();
     // ~/.gemini alone could be the retired Gemini CLI, which agy doesn't read.
     if (agent == "agy") return QFileInfo(m_home + "/.gemini/antigravity-cli").isDir();
+    if (agent == "grok") return QFileInfo(m_home + "/.grok").isDir();
     return false;
 }
 
@@ -83,6 +88,7 @@ bool AgentInstaller::installed(const QString& agent) const {
         const QJsonObject hooks = QJsonDocument::fromJson(readText(m_home + "/.gemini/config/hooks.json").toUtf8()).object();
         return QJsonDocument(hooks.value(kAgyHookSet).toObject()).toJson().contains("cortland-agent-status");
     }
+    if (agent == "grok") return readText(m_home + kGrokHooks).contains("cortland-agent-status");
     return false;
 }
 
@@ -109,6 +115,7 @@ QString AgentInstaller::configDirectory(const QString& agent) {
     if (agent == "codex") return "~/.codex";
     if (agent == "pi") return "~/.pi";
     if (agent == "agy") return "~/.gemini/antigravity-cli";
+    if (agent == "grok") return "~/.grok";
     return {};
 }
 
@@ -404,10 +411,31 @@ bool AgentInstaller::installAgy() {
     return writeIfChanged(path, agenthooks::twoSpaceJson(file));
 }
 
+bool AgentInstaller::installGrok() {
+    const QString path = m_home + kGrokHooks;
+    QJsonObject file;
+    const QByteArray raw = readText(path).toUtf8();
+    if (!raw.trimmed().isEmpty()) {
+        const QJsonDocument doc = QJsonDocument::fromJson(raw);
+        if (!doc.isObject()) {
+            m_lastError = tr("~/.grok/hooks/cortland.json is not a JSON object, so it was left alone.");
+            return false;
+        }
+        file = doc.object();
+    }
+    // Hooks someone added to the file stay.
+    QJsonObject hooks = file.value("hooks").toObject();
+    agenthooks::addGrokHooks(hooks, helper("cortland-agent-status"));
+    file["hooks"] = hooks;
+    if (!raw.trimmed().isEmpty() && QJsonDocument::fromJson(raw).object() == file) return true;
+    return writeIfChanged(path, agenthooks::twoSpaceJson(file));
+}
+
 QString AgentInstaller::skillRoot(const QString& agent) const {
     if (agent == "codex") return m_home + "/.codex/skills";
     if (agent == "pi") return m_home + "/.pi/agent/skills";
     if (agent == "agy") return m_home + "/.gemini/config/skills";
+    if (agent == "grok") return m_home + "/.grok/skills";
     return m_home + "/.claude/skills";
 }
 
@@ -516,6 +544,7 @@ bool AgentInstaller::install(const QString& agent) {
         else if (agent == "codex") ok = installCodex();
         else if (agent == "pi") ok = installPi();
         else if (agent == "agy") ok = installAgy();
+        else if (agent == "grok") ok = installGrok();
         else {
             m_lastError = tr("Unknown agent %1").arg(agent);
             ok = false;
@@ -545,6 +574,7 @@ void AgentInstaller::refresh() {
     if (installed("codex")) installCodex();
     if (installed("pi")) installPi();
     if (installed("agy")) installAgy();
+    if (installed("grok")) installGrok();
     for (const QString& agent : agentIds()) {
         if (installed(agent)) {
             installSkill(agent, true);
@@ -586,6 +616,11 @@ QString helperSignature(const QString& command) {
 // The (event, signature) pairs install() writes for an agent.
 QSet<QString> ownedHooks(const QString& agent) {
     QSet<QString> out;
+    if (agent == QLatin1String("grok")) {
+        for (const agenthooks::StatusHook& h : agenthooks::grokStatusHooks())
+            out << QStringLiteral("%1\tcortland-agent-status %2 grok").arg(QLatin1String(h.event), QLatin1String(h.state));
+        return out;
+    }
     const QString status = QStringLiteral("cortland-agent-status ");
     QList<agenthooks::StatusHook> table = agenthooks::sharedStatusHooks();
     if (agent == QLatin1String("claude")) {
@@ -867,6 +902,53 @@ void AgentInstaller::planAgyRemoval(RemovalPlan& plan) const {
         plan.keeps << tr("%1 stays a link to %2").arg(display(path), QFileInfo(path).canonicalFilePath());
 }
 
+// The whole file is Cortland's, so it's deleted; with anything in it that
+// Cortland didn't write, it's someone else's too.
+void AgentInstaller::planGrokRemoval(RemovalPlan& plan) const {
+    const QString path = m_home + kGrokHooks;
+    const QFileInfo info(path);
+    const QByteArray raw = readText(path).toUtf8();
+    if (!mentionsHelper(QString::fromUtf8(raw))) return;
+    if (info.isSymLink()) {
+        plan.error = tr("%1 is a link to %2, which Cortland didn't make, so nothing was changed. Remove the link "
+                        "yourself if you want the hooks gone.")
+                         .arg(display(path), info.symLinkTarget());
+        return;
+    }
+    QJsonParseError err;
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        plan.error = tr("%1 isn't a valid JSON object (%2), so nothing was changed. Fix it, then try again.")
+                         .arg(display(path), err.error != QJsonParseError::NoError ? err.errorString() : tr("not an object"));
+        return;
+    }
+    const auto onlyKeys = [](const QJsonValue& v, const QStringList& keys) { return v.isObject() && v.toObject().keys() == keys; };
+    bool ours = onlyKeys(doc.object(), {"hooks"}) && doc.object().value("hooks").isObject();
+    const QJsonObject hooks = doc.object().value("hooks").toObject();
+    QStringList events;
+    for (const QString& event : hooks.keys()) {
+        ours = ours && hooks.value(event).isArray();
+        for (const QJsonValue& group : hooks.value(event).toArray()) {
+            ours = ours && onlyKeys(group, {"hooks"}) && group.toObject().value("hooks").isArray();
+            for (const QJsonValue& h : group.toObject().value("hooks").toArray()) {
+                ours = ours && onlyKeys(h, {"command", "type"}) && h.toObject().value("type") == QLatin1String("command") &&
+                       isOwnedHook("grok", event, h.toObject().value("command").toString());
+                events << event;
+            }
+        }
+    }
+    if (!ours || events.isEmpty()) {
+        plan.error = tr("%1 has something in it that Cortland didn't write, so nothing was changed. Move your own "
+                        "hooks to another file in ~/.grok/hooks, or delete this one yourself.")
+                         .arg(display(path));
+        return;
+    }
+    plan.hooksPath = path;
+    plan.deleteHooksFile = true;
+    plan.changes << tr("Delete Cortland's Grok hooks, %1 (%2)").arg(display(path), eventList(events));
+    plan.keeps << tr("Your other Grok hooks and settings");
+}
+
 void AgentInstaller::planSkillRemoval(const QString& agent, RemovalPlan& plan) const {
     const QString root = skillRoot(agent);
     for (const QString& name : {QStringLiteral("cortland-panes"), QStringLiteral("cortland-queue"), QStringLiteral("delegate"),
@@ -905,6 +987,7 @@ AgentInstaller::RemovalPlan AgentInstaller::planRemoval(const QString& agent) co
     else if (agent == "codex") planCodexRemoval(plan);
     else if (agent == "pi") planPiRemoval(plan);
     else if (agent == "agy") planAgyRemoval(plan);
+    else if (agent == "grok") planGrokRemoval(plan);
     else {
         plan.error = tr("Unknown agent %1").arg(agent);
         return plan;

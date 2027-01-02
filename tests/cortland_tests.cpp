@@ -4920,6 +4920,7 @@ private slots:
         QCOMPARE(keptproof::agentName("/home/a/.codex/sessions/2026/x.jsonl", "claude", {}), QStringLiteral("codex"));
         QCOMPARE(keptproof::agentName({}, "pi", {"claude"}), QStringLiteral("pi"));
         QCOMPARE(keptproof::agentName({}, "bash", {"/usr/bin/antigravity"}), QStringLiteral("agy"));
+        QCOMPARE(keptproof::agentName({}, "grok", {}), QStringLiteral("grok"));
         QCOMPARE(keptproof::agentName({}, "bash", {}), QString());
     }
 
@@ -11601,6 +11602,33 @@ private slots:
         QVERIFY(AgentStateDetector::isTrustPrompt("do you trust the contents of this project?"));
     }
 
+    // Grok's folder-trust question as 1.0.116 draws it: Enter or y answers it.
+    void agentGrokTrustPrompt() {
+        const QByteArray drawn = "\x1b[14;34H\x1b[38;2;120;120;120mDo you trust the contents of this directory?\x1b[15;34H/home/me/app"
+                                 "\x1b[17;28HGrok Build may run or modify contents in this directory,\x1b[18;45Hposing security risks."
+                                 "\x1b[20;41HYes, proceed\x1b[20;70Hy\x1b[21;41HNo, quit\x1b[21;70Hn";
+        const QString text = StreamScanner::transcript(QString::fromUtf8(drawn));
+        QVERIFY(AgentStateDetector::isTrustPrompt(text.toLower()));
+        for (const bool paneless : {false, true})
+            for (const char* answer : {"y", "\r"}) {
+                AgentStateDetector d;
+                if (paneless) d.watchPromptBeforeHooks(drawn);
+                else d.handleOutput(text);
+                QCOMPARE(d.state(), AgentStateDetector::Ready);
+                QVERIFY(d.heuristicReady());
+                d.handleInput("x");
+                d.handleInput("\x1b[B");
+                QCOMPARE(d.state(), AgentStateDetector::Ready);
+                d.handleInput(answer);
+                QCOMPARE(d.state(), AgentStateDetector::Idle);
+            }
+        // y answers no other agent's.
+        AgentStateDetector claude;
+        claude.handleOutput("Do you trust the files in this folder?");
+        claude.handleInput("y");
+        QCOMPARE(claude.state(), AgentStateDetector::Ready);
+    }
+
     // --- agent installer ----------------------------------------------------------------------
 
     void installerManagesThePanesSkill() {
@@ -11661,7 +11689,7 @@ private slots:
         const QString piDir = home + "/.pi/agent/skills/delegate";
         const QString agyDir = home + "/.gemini/config/skills/delegate";
 
-        // Opted out: installing all four agents installs cortland-panes, never delegate.
+        // Opted out: installing every agent installs cortland-panes, never delegate.
         AgentInstaller installer(home, helpers);
         QVERIFY(installer.delegateSkillEnabled());
         installer.setDelegateSkillEnabled(false);
@@ -11973,6 +12001,59 @@ private slots:
         QVERIFY(!installer.lastError().isEmpty());
     }
 
+    void installerWritesGrokHooks() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        fakeHelpers(helpers);
+        QDir().mkpath(home);
+        AgentInstaller installer(home, helpers);
+        QVERIFY(!installer.detected("grok"));
+        write(home + "/.grok/config.toml", "[cli]\n");
+        QVERIFY(installer.detected("grok"));
+        QVERIFY(!installer.installed("grok"));
+        installer.refresh();  // a launch never makes one
+        QVERIFY(!QFileInfo::exists(home + "/.grok/hooks"));
+        QVERIFY(installer.install("grok"));
+        QVERIFY(installer.installed("grok"));
+
+        const QString path = home + "/.grok/hooks/cortland.json", status = home + "/.local/bin/cortland-agent-status ";
+        const QMap<QString, QString> want{{"UserPromptSubmit", "busy"}, {"PreToolUse", "busy"}, {"PostToolUse", "busy"},
+                                          {"PostToolUseFailure", "busy"}, {"Notification", "ready"}, {"Stop", "done"},
+                                          {"StopCancelled", "done"}, {"StopFailure", "done"}, {"SessionEnd", "idle"}};
+        const QJsonObject hooks = QJsonDocument::fromJson(slurp(path)).object().value("hooks").toObject();
+        QCOMPARE(hooks.keys(), want.keys());
+        for (const QString& event : want.keys())
+            QCOMPARE(hooks.value(event).toArray(),
+                     (QJsonArray{QJsonObject{{"hooks", QJsonArray{QJsonObject{{"type", "command"}, {"command", status + want[event] + " grok"}}}}}}));
+        // Only that file and the skills.
+        QCOMPARE(QDir(home + "/.grok").entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot, QDir::Name),
+                 (QStringList{"config.toml", "hooks", "skills"}));
+        QCOMPARE(slurp(home + "/.grok/config.toml"), QByteArray("[cli]\n"));
+        for (const char* skill : {"cortland-panes", "cortland-queue", "delegate", "second-opinion"})
+            QVERIFY2(QFileInfo::exists(home + "/.grok/skills/" + skill + "/SKILL.md"), skill);
+
+        // Again, and at a launch, nothing changes. A hook that's missing comes
+        // back, and one someone added stays.
+        const QDateTime before = QFileInfo(path).lastModified();
+        QTest::qWait(20);
+        QVERIFY(installer.install("grok"));
+        installer.refresh();
+        QCOMPARE(QFileInfo(path).lastModified(), before);
+        QJsonObject edited = hooks;
+        edited.remove("StopCancelled");
+        edited["PreCompact"] = QJsonArray{QJsonObject{{"hooks", QJsonArray{QJsonObject{{"type", "command"}, {"command", "echo mine"}}}}}};
+        write(path, QJsonDocument(QJsonObject{{"hooks", edited}}).toJson());
+        installer.refresh();
+        const QJsonObject after = QJsonDocument::fromJson(slurp(path)).object().value("hooks").toObject();
+        QCOMPARE(after.value("StopCancelled"), hooks.value("StopCancelled"));
+        QCOMPARE(after.value("PreCompact"), edited.value("PreCompact"));
+
+        write(path, "[1, 2");
+        QVERIFY(!installer.install("grok"));
+        QVERIFY(installer.lastError().contains("cortland.json"));
+        QCOMPARE(slurp(path), QByteArray("[1, 2"));
+    }
+
     void installerLeavesBrokenSettingsAlone() {
         QTemporaryDir dir;
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
@@ -12027,7 +12108,7 @@ private slots:
             write(helpers + "/" + h, "#!/bin/sh\n");
         // A fake of each CLI that leaves a mark if anything runs it.
         const QString ran = bin.path() + "/ran";
-        for (const char* name : {"claude", "codex", "pi", "agy"}) {
+        for (const char* name : {"claude", "codex", "pi", "agy", "grok"}) {
             const QString path = bin.path() + "/" + name;
             write(path, QStringLiteral("#!/bin/sh\necho %1 >> '%2'\n").arg(name, ran).toUtf8());
             QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
@@ -12056,7 +12137,7 @@ private slots:
         AgentInstaller installer(home, helpers);
         QVariantList agents = installer.agents();
         QCOMPARE(agents.size(), AgentInstaller::agentIds().size());
-        const QStringList names{"Claude Code", "Codex", "Pi", "Antigravity (Gemini)"};
+        const QStringList names{"Claude Code", "Codex", "Pi", "Antigravity (Gemini)", "Grok"};
         for (int i = 0; i < agents.size(); ++i) {
             QCOMPARE(row(agents, i).value("id").toString(), AgentInstaller::agentIds()[i]);
             QCOMPARE(row(agents, i).value("name").toString(), names[i]);
@@ -12072,6 +12153,7 @@ private slots:
         QDir().mkpath(home + "/.pi");
         QDir().mkpath(home + "/.gemini/antigravity-cli");
         write(home + "/.gemini/config/hooks.json", R"({"mine": {}})");
+        QDir().mkpath(home + "/.grok");
         const QStringList before = snapshot();
         QTest::qWait(20);
 
@@ -12108,6 +12190,7 @@ private slots:
         };
         for (auto it = theirs.begin(); it != theirs.end(); ++it) write(it.key(), it.value());
         QDir().mkpath(home + "/.gemini/antigravity-cli");
+        QDir().mkpath(home + "/.grok");
         auto read = [](const QString& p) {
             QFile f(p);
             return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
@@ -12193,7 +12276,7 @@ private slots:
         for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
             write(helpers + "/" + h, "#!/bin/sh\n");
         const QString ran = dir.path() + "/ran";
-        for (const char* name : {"claude", "codex", "pi", "agy"}) {
+        for (const char* name : {"claude", "codex", "pi", "agy", "grok"}) {
             const QString path = bin + "/" + name;
             write(path, QStringLiteral("#!/bin/sh\necho %1 >> '%2'\n").arg(name, ran).toUtf8());
             QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
@@ -12276,7 +12359,7 @@ private slots:
         QCOMPARE(installer.status("agy"), QString("stale"));
         QVERIFY(installer.guidance("agy").contains("no agy command on PATH"));
         // Every agent at once: each row has its own command and folder.
-        const QStringList dirs{"~/.claude", "~/.codex", "~/.pi", "~/.gemini/antigravity-cli"};
+        const QStringList dirs{"~/.claude", "~/.codex", "~/.pi", "~/.gemini/antigravity-cli", "~/.grok"};
         const QVariantList agents = installer.agents();
         for (int i = 0; i < agents.size(); ++i) {
             const QVariantMap a = agents[i].toMap();
@@ -12394,7 +12477,7 @@ private slots:
                      QString("No pi on PATH  ·  ~/.pi found  ·  No hooks"));
             QCOMPARE(item(prefs, "agentFacts-agy")->property("text").toString(),
                      QString("No agy on PATH  ·  No ~/.gemini/antigravity-cli  ·  No hooks"));
-            for (const char* id : {"claude", "codex", "pi", "agy"}) {
+            for (const char* id : {"claude", "codex", "pi", "agy", "grok"}) {
                 QQuickItem* g = item(prefs, QStringLiteral("agentGuidance-%1").arg(id));
                 QVERIFY(g && g->isVisible());
                 QCOMPARE(g->property("text").toString(), installer.guidance(id));
@@ -12547,6 +12630,8 @@ private slots:
         const QByteArray agyBefore =
             "{\n  \"mine\": {\n    \"Stop\": [{\"type\": \"command\", \"command\": \"echo bye\"}]\n  }\n}\n";
         write(home + "/.gemini/config/hooks.json", agyBefore);
+        write(home + "/.grok/hooks/mine.json", "{\"hooks\": {}}\n");
+        write(home + "/.grok/config.toml", "[cli]\n");
 
         AgentInstaller installer(home, helpers);
         for (const QString& a : AgentInstaller::agentIds()) {
@@ -12595,13 +12680,16 @@ private slots:
         QCOMPARE(slurp(home + "/.pi/agent/extensions/mine.ts"), QByteArray("// mine\n"));
         QCOMPARE(QJsonDocument::fromJson(slurp(home + "/.gemini/config/hooks.json")).object(),
                  QJsonDocument::fromJson(agyBefore).object());
-        for (const QString& root : {"/.claude/skills", "/.codex/skills", "/.pi/agent/skills", "/.gemini/config/skills"}) {
+        for (const QString& root : {"/.claude/skills", "/.codex/skills", "/.pi/agent/skills", "/.gemini/config/skills", "/.grok/skills"}) {
             QVERIFY2(!QFileInfo::exists(home + root + "/cortland-panes"), qPrintable(root));
         }
         QVERIFY(!QFileInfo::exists(home + "/.claude/skills/delegate"));
         QCOMPARE(slurp(home + "/.claude/skills/my-skill/SKILL.md"), QByteArray("mine"));
         QVERIFY(QFileInfo(home + "/.codex/skills/delegate").isSymLink());
         QCOMPARE(slurp(home + "/.gemini/config/skills/cortland-queue/notes.md"), QByteArray("my notes"));
+        QVERIFY(!QFileInfo::exists(home + "/.grok/hooks/cortland.json"));
+        QCOMPARE(slurp(home + "/.grok/hooks/mine.json"), QByteArray("{\"hooks\": {}}\n"));
+        QCOMPARE(slurp(home + "/.grok/config.toml"), QByteArray("[cli]\n"));
         // Shared helpers stay.
         for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
             QVERIFY(QFileInfo(home + "/.local/bin/" + h).isExecutable());
@@ -12665,7 +12753,7 @@ private slots:
         QVERIFY(dir.isValid());
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
         fakeHelpers(helpers);
-        for (const char* d : {"/.claude", "/.codex", "/.pi", "/.gemini/antigravity-cli"}) QDir().mkpath(home + d);
+        for (const char* d : {"/.claude", "/.codex", "/.pi", "/.gemini/antigravity-cli", "/.grok"}) QDir().mkpath(home + d);
         AgentInstaller installer(home, helpers);
         for (const QString& a : AgentInstaller::agentIds()) QVERIFY(installer.install(a));
 
@@ -12750,6 +12838,39 @@ private slots:
         a["mine"] = QJsonObject{{"Stop", QJsonArray{QJsonObject{{"type", "command"}, {"command", "cortland-telemetry agy"}}}}};
         write(agy, QJsonDocument(a).toJson());
         QCOMPARE(refuses("agy", "The mine hook set"), QString());
+
+        // Grok: broken, then with something of someone's own in the file, then a link.
+        const QString grok = home + "/.grok/hooks/cortland.json";
+        const QByteArray grokInstalled = slurp(grok);
+        write(grok, grokInstalled + "x");
+        QCOMPARE(refuses("grok", "isn't a valid JSON object"), QString());
+        const QJsonObject g = QJsonDocument::fromJson(grokInstalled).object();
+        const auto withStop = [&](const QJsonObject& group) {
+            QJsonObject file = g, events = g.value("hooks").toObject();
+            QJsonArray groups = events.value("Stop").toArray();
+            groups.append(group);
+            events["Stop"] = groups;
+            file["hooks"] = events;
+            return QJsonDocument(file).toJson();
+        };
+        const auto handler = [](const QString& command) { return QJsonObject{{"type", "command"}, {"command", command}}; };
+        const QString theirs = "something in it that Cortland didn't write", status = home + "/.local/bin/cortland-agent-status";
+        for (const QJsonObject& group : {QJsonObject{{"hooks", QJsonArray{handler("echo mine")}}},
+                                         QJsonObject{{"hooks", QJsonArray{handler(status + " busy grok")}}},  // not under Stop
+                                         QJsonObject{{"matcher", "x"}, {"hooks", QJsonArray{handler(status + " done grok")}}}}) {
+            write(grok, withStop(group));
+            QCOMPARE(refuses("grok", theirs), QString());
+        }
+        QJsonObject noted = g;
+        noted["note"] = "mine";
+        write(grok, QJsonDocument(noted).toJson());
+        QCOMPARE(refuses("grok", theirs), QString());
+        QFile::remove(grok);
+        write(dir.path() + "/dotfiles/cortland.json", grokInstalled);
+        QVERIFY(QFile::link(dir.path() + "/dotfiles/cortland.json", grok));
+        QCOMPARE(refuses("grok", "is a link to"), QString());
+        QFile::remove(grok);
+        write(grok, grokInstalled);
 
         // Put right, each one removes.
         write(claude, claudeInstalled);
@@ -28271,7 +28392,7 @@ private slots:
         QTemporaryDir dir(QStringLiteral("/tmp/cd-doctor-XXXXXX"));
         QVERIFY(dir.isValid());
         const QString home = dir.filePath("home"), run = dir.filePath("run");
-        for (const char* d : {".claude", ".codex", ".pi", ".gemini/antigravity-cli"})
+        for (const char* d : {".claude", ".codex", ".pi", ".gemini/antigravity-cli", ".grok"})
             QVERIFY(QDir().mkpath(home + "/" + d));
         QVERIFY(QDir().mkpath(run));
         QProcessEnvironment env;
@@ -28297,7 +28418,7 @@ private slots:
             return c ? *c : doctor::Check();
         };
         const QHash<QString, QString> roots{{"claude", home + "/.claude/skills"}, {"codex", home + "/.codex/skills"},
-                                            {"pi", home + "/.pi/agent/skills"}, {"agy", home + "/.gemini/config/skills"}};
+                                            {"pi", home + "/.pi/agent/skills"}, {"agy", home + "/.gemini/config/skills"}, {"grok", home + "/.grok/skills"}};
         const QString all = "Cortland's hooks installed", some = all + ", skills missing (%1)";
         QVERIFY(install());
         for (const QString& id : AgentInstaller::agentIds()) {

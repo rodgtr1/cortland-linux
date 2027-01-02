@@ -1,5 +1,7 @@
 #include "agentactivity.h"
 
+#include "grokpayload.h"
+
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -266,16 +268,16 @@ QByteArray readSome(const QString& path) {
 
 std::optional<Kind> toolKind(const QString& tool, const QString& command, const QString& dir, const QString& home) {
     // Its subagents' own tools say what goes on.
-    if (in(tool, {"Task", "Agent", "spawn_agent", "invoke_subagent"})) return std::nullopt;
-    if (in(tool, {"Bash", "PowerShell", "run_command", "shell", "exec_command"})) {
+    if (in(tool, {"Task", "Agent", "spawn_agent", "invoke_subagent", "spawn_subagent"})) return std::nullopt;
+    if (in(tool, {"Bash", "PowerShell", "run_command", "shell", "exec_command", "run_terminal_command", "run_terminal_cmd", "Shell"})) {
         const Kind known = commandKind(command);
         return known == Kind::Command ? commandKind(command, configuredChecks(dir, home)) : known;
     }
     if (in(tool, {"Read", "Grep", "Glob", "LS", "NotebookRead", "LSP", "read_file", "view_file", "grep_search", "list_dir",
-                  "find_by_name"}))
+                  "find_by_name", "grep", "hashline_read", "hashline_grep"}))
         return Kind::Read;
     if (in(tool, {"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch", "edit_file", "write_file", "write_to_file",
-                  "replace_file_content"}))
+                  "replace_file_content", "search_replace", "write", "hashline_edit", "StrReplace", "EditNotebook", "Delete"}))
         return Kind::Edit;
     return Kind::Tool;
 }
@@ -369,7 +371,10 @@ QStringList configuredChecks(const QString& dir, const QString& home) {
 
 QJsonObject fromPayload(const QJsonObject& payload, bool busy, const QString& home) {
     const QJsonObject call = payload.value(QStringLiteral("toolCall")).toObject();
-    const bool agy = payload.contains(QStringLiteral("hookEventName"));
+    // Grok also sends Claude Code's names, so it's read as Claude Code is but
+    // where noted.
+    const bool grok = grokpayload::is(payload);
+    const bool agy = !grok && payload.contains(QStringLiteral("hookEventName"));
     if (!agy && payload.contains(QStringLiteral("turn_id"))) return {};  // Codex
     const QString event = agy ? str(payload, "hookEventName") : str(payload, "hook_event_name");
     const QString dir = str(payload, "cwd");
@@ -381,6 +386,8 @@ QJsonObject fromPayload(const QJsonObject& payload, bool busy, const QString& ho
     if (agy)
         if (const QString root = str(payload, "rootConversationId"); !root.isEmpty() && root != str(payload, "conversationId"))
             stream = str(payload, "conversationId");
+    // A tool of its subagent's names only the subagent's type; its session is its own.
+    if (grok && grokpayload::fromSubagent(payload)) stream = str(payload, "session_id");
     put("agent", stream);
 
     if (event == QLatin1String("UserPromptSubmit") || event == QLatin1String("PreInvocation")) {
@@ -394,9 +401,9 @@ QJsonObject fromPayload(const QJsonObject& payload, bool busy, const QString& ho
     if (event == QLatin1String("Stop")) {
         if (!busy) return {};
         out[QStringLiteral("event")] = QStringLiteral("wait");
-        // Claude Code lists what still runs; agy doesn't.
+        // Claude Code and Grok list what still runs; agy doesn't.
         std::optional<Kind> kind;
-        for (const QJsonValue& v : payload.value(QStringLiteral("background_tasks")).toArray()) {
+        for (const QJsonValue& v : payload.value(grok ? QStringLiteral("backgroundTasks") : QStringLiteral("background_tasks")).toArray()) {
             const QJsonObject t = v.toObject();
             if (str(t, "type") != QLatin1String("shell") || str(t, "status") != QLatin1String("running")) continue;
             const Kind one = toolKind(QStringLiteral("Bash"), str(t, "command"), dir, home).value_or(Kind::Command);
@@ -418,7 +425,10 @@ QJsonObject fromPayload(const QJsonObject& payload, bool busy, const QString& ho
     if (start) return out;
     // Went to the background: it ended for the agent, not for the command.
     if (args.value(QStringLiteral("run_in_background")).toBool() || args.value(QStringLiteral("IsDaemon")).toBool() ||
-        !str(payload.value(QStringLiteral("tool_response")).toObject(), "backgroundTaskId").isEmpty())
+        !str(payload.value(QStringLiteral("tool_response")).toObject(), "backgroundTaskId").isEmpty() ||
+        // Grok's isBackgrounded stays false for one it started there itself.
+        payload.value(QStringLiteral("isBackgrounded")).toBool() ||
+        str(payload.value(QStringLiteral("tool_response")).toObject(), "type") == QLatin1String("BackgroundTaskStarted"))
         out[QStringLiteral("background")] = true;
     // agy moves a command that takes longer than this there.
     if (const QJsonValue v = args.value(QStringLiteral("WaitMsBeforeAsync")); v.isDouble()) out[QStringLiteral("async_ms")] = v;

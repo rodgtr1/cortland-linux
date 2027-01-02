@@ -20058,7 +20058,7 @@ private:
         bool ready() {  // after wire(m.r.q.rig)
             if (!m.ready()) return false;
             QDir().mkpath(path(QStringLiteral("bin")));
-            for (const char* agent : {"claude", "codex", "agy", "pi"})
+            for (const char* agent : {"claude", "codex", "agy", "pi", "grok"})
                 if (!QFile::link(QStringLiteral("/bin/bash"), path(QStringLiteral("bin/") + QString::fromLatin1(agent))))
                     return false;
             m.r.q.rig.write(QStringLiteral("env"),
@@ -20084,12 +20084,11 @@ private:
                                   "\"output_tokens\":" + QByteArray::number(tokens) + "}}}\n");
             return path(name);
         }
-        // The outer agent, "claude", with the input box of fake-agent.py, in
+        // The outer agent, "claude" unless said, with the input box of fake-agent.py, in
         // a turn the person's prompt began.
-        bool outer() {
-            if (!QFile::link(QStringLiteral("/usr/bin/python3"), path(QStringLiteral("claude")))) return false;
-            pane = m.agent(QStringLiteral("a"), {}, QUuid::createUuid().toString(QUuid::WithoutBraces),
-                           path(QStringLiteral("claude")));
+        bool outer(const QString& as = QStringLiteral("claude")) {
+            if (!QFile::link(QStringLiteral("/usr/bin/python3"), path(as))) return false;
+            pane = m.agent(QStringLiteral("a"), {}, QUuid::createUuid().toString(QUuid::WithoutBraces), path(as));
             if (pane.isEmpty()) return false;
             m.mode(QStringLiteral("a"), "busy");
             m.type(pane, "work\r");
@@ -20151,6 +20150,110 @@ private slots:
             QVERIFY2(n.telemetry.isEmpty(), agent);
             QCOMPARE(n.state(), QStringLiteral("working"));
         }
+    }
+
+    // What each of Grok's hooks makes of its pane, by the payloads Grok 1.0.116
+    // sends. `nothing`: the report says nothing, so the state before stays.
+    void grokHooksSetThePanesState() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QVERIFY(n.outer(QStringLiteral("grok")));
+        struct Step {
+            const char* arg;
+            const char* event;
+            const char* name;
+            const char* rest;
+            const char* state;
+        };
+        const char* nothing = nullptr;
+        const char* const sub = ",\"subagentType\":\"explore\",\"agent_type\":\"explore\"";
+        const QByteArray subEnd = QByteArray(sub) + ",\"reason\":\"end_turn\"";
+        const Step steps[] = {
+            {"ready grok", "notification", "Notification", ",\"notificationType\":\"permission_prompt\",\"message\":\"Tool permission requested\"", "ready"},
+            {"ready grok", "notification", "Notification", ",\"notificationType\":\"idle_prompt\"", nothing},
+            {"busy grok", "post_tool_use", "PostToolUse", ",\"tool_name\":\"run_terminal_command\",\"tool_input\":{\"command\":\"ls\"}", "working"},
+            {"ready grok", "notification", "Notification", ",\"notificationType\":\"task_complete\"", nothing},
+            {"ready grok", "notification", "Notification", ",\"notificationType\":\"agent_error\"", nothing},
+            {"ready grok", "notification", "Notification", ",\"notificationType\":\"elicitation_dialog\",\"message\":\"User question requested\"", "ready"},
+            {"busy grok", "post_tool_use", "PostToolUse", ",\"tool_name\":\"ask_user_question\",\"tool_input\":{}", "working"},
+            // The copies in Claude Code's settings.
+            {"done", "stop", "Stop", ",\"reason\":\"end_turn\",\"backgroundTasks\":[]", nothing},
+            {"idle", "session_end", "SessionEnd", "", nothing},
+            // A subagent's ends, then the agent's own with it still at work.
+            {"done grok", "stop_failure", "StopFailure", sub, nothing},
+            {"done grok", "stop_cancelled", "StopCancelled", sub, nothing},
+            {"done grok", "stop", "Stop", subEnd.constData(), nothing},
+            {"idle grok", "session_end", "SessionEnd", sub, nothing},
+            {"done grok", "stop", "Stop", ",\"reason\":\"end_turn\",\"backgroundTasks\":[{\"id\":\"t\",\"type\":\"shell\",\"status\":\"running\",\"command\":\"sleep 9\"}]", nothing},
+            {"done grok", "stop", "Stop", ",\"reason\":\"end_turn\",\"backgroundTasks\":[{\"id\":\"t\",\"type\":\"shell\",\"status\":\"completed\"}]", "done"},
+            {"busy grok", "user_prompt_submit", "UserPromptSubmit", ",\"prompt\":\"prove it\"", "working"},
+            {"done grok", "stop_cancelled", "StopCancelled", ",\"reason\":\"user_interrupt\",\"cancelledBy\":\"user\"", "done"},
+            {"busy grok", "pre_tool_use", "PreToolUse", ",\"tool_name\":\"read_file\",\"tool_input\":{}", "working"},
+            {"done grok", "stop_failure", "StopFailure", ",\"error\":\"server_error\"", "done"},
+            // It exits: SessionEnd, with one more Stop beside it.
+            {"idle grok", "session_end", "SessionEnd", ",\"reason\":\"shutdown\"", "idle"},
+            {"done grok", "stop", "Stop", ",\"reason\":\"shutdown\"", nothing},
+            {"done grok", "stop", "Stop", ",\"reason\":\"channel_closed\"", nothing},
+            // `grok`, but not Grok's.
+            {"busy grok", "PreToolUse", "", "", nothing},
+        };
+        QString now = QStringLiteral("working");
+        for (const Step& s : steps) {
+            const QByteArray payload = QByteArray("{\"hookEventName\":\"") + s.event + "\",\"hook_event_name\":\"" + s.name + "\"" + s.rest + "}";
+            n.states.clear();
+            // Nothing on stdout either, "prove it" included.
+            QCOMPARE(n.tool("status '" + QByteArray(s.arg) + "' '" + payload + "'"), "[" + QByteArray(s.arg) + " 0]\n");
+            if (s.state) {
+                now = QString::fromLatin1(s.state);
+                QTRY_VERIFY2_WITH_TIMEOUT(n.state() == now, payload.constData(), 5000);
+                // The event can come after the list says so.
+                QTRY_VERIFY2_WITH_TIMEOUT(n.states.contains(now), payload.constData(), 5000);
+            } else {
+                QTest::qWait(300);
+                QVERIFY2(n.states.isEmpty(), payload.constData());
+                QVERIFY2(n.state() == now, payload.constData());
+            }
+        }
+
+        // The other copies from Claude Code's settings: no usage, and an edit
+        // isn't put up for approval (the helper would wait for the answer).
+        const QByteArray log = n.transcript(QStringLiteral("grok.jsonl"), 7).toUtf8();
+        const QByteArray start = "'{\"hookEventName\":\"session_start\",\"hook_event_name\":\"SessionStart\",\"transcript_path\":\"" + log + "\"}'";
+        const QByteArray edit = "'{\"hookEventName\":\"pre_tool_use\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"" +
+                                n.path(QStringLiteral("new.txt")).toUtf8() + "\",\"content\":\"x\"}}'";
+        n.telemetry.clear();
+        QCOMPARE(n.tool("printf '%s' " + start + " | \"$T\"; echo \"[$?]\"; printf '%s' " + edit + " | \"$S\" edit-gate; echo \"[$?]\""),
+                 QByteArray("[0]\n[0]\n"));
+        QTest::qWait(300);
+        QVERIFY(n.telemetry.isEmpty());
+
+        // Another agent in Grok's pane is nested, as Grok is in another's.
+        n.states.clear();
+        QCOMPARE(n.tool("\"$d/bin/claude\" -c '. \"$0\"; status busy; status done' \"$d/env\"; echo over"), QByteArray("[busy 0]\n[done 0]\nover\n"));
+        QTest::qWait(300);
+        QVERIFY(n.states.isEmpty());
+    }
+
+    void grokInAnotherAgentsPaneIsNested() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QVERIFY(n.outer());
+        n.m.r.q.rig.write(QStringLiteral("stop.json"), "{\"hookEventName\":\"stop\",\"hook_event_name\":\"Stop\",\"reason\":\"end_turn\",\"backgroundTasks\":[]}");
+        const QByteArray done = "status \"done grok\" \"$(cat \"$d/stop.json\")\"";
+        // The event can come after the list says so.
+        QTRY_VERIFY_WITH_TIMEOUT(n.states.contains(QStringLiteral("working")), 5000);
+        n.states.clear();
+        QCOMPARE(n.tool("\"$d/bin/grok\" -c '. \"$0\"; " + done + "' \"$d/env\"; echo over"), QByteArray("[done grok 0]\nover\n"));
+        QTest::qWait(500);
+        QVERIFY2(n.states.isEmpty(), qPrintable(n.states.join(u' ')));
+        QCOMPARE(n.state(), QStringLiteral("working"));
+        // The same report from the pane's own agent does count.
+        QCOMPARE(n.tool(done), QByteArray("[done grok 0]\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("done"), 5000);
     }
 
     // Claude's Stop with a background shell still running isn't the end: it
@@ -20781,7 +20884,7 @@ private slots:
         row("nothing readable", {}, false);
 
         // Every other agent Cortland knows, started by a shim or run by another.
-        for (const char* agent : {"antigravity", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot"}) {
+        for (const char* agent : {"antigravity", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot", "grok"}) {
             const QByteArray name(agent), bin = "/opt/x/" + name;
             const auto named = [&](const char* what) { return QByteArray(name + ' ' + what); };
             const P own = p(bin.constData(), 20), run = p((bin + " -p hi").constData(), 30);

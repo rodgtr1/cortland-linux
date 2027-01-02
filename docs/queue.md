@@ -2924,7 +2924,7 @@ can see where the time went and why it went round again:
   6m", "Building", "Reading the code", "Editing files", "Running a command",
   "Using a tool" or "Thinking"; "Running the checks" in place of these while its
   own checks run. The rest comes from the agent's own hooks
-  (protocol.md §7.6), and the command itself is never shown or kept. An agent
+  (protocol.md §7.7), and the command itself is never shown or kept. An agent
   that doesn't say has no line, and neither does one that needs you or whose
   turn ended. Codex workers show no other line for now, nor their time in tests: Cortland
   has no hook for the end of Codex's tools, so a line would outlive the tool, and
