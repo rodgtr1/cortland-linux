@@ -296,7 +296,7 @@ from the daemon.
 | `pane_close` | `cortlandd` (forwarded when window attached) | Kills daemon session directly when detached; forwards to window when attached so QML removes the split/tab |
 | `new_tab`, `pane_split`, `pane_focus`, `focus_attention`, `show_diff` (open file: empty `old` & `new`), `agent_ready`/`busy`/`done`/`idle` (legacy tab badge) | Window (forwarded via `ForwardRequest`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
 | `pane_read`, `wait_output`, non-hook text heuristics | Window (VT grid lives in `TerminalView`) | Replies `{"ok":false,"error":"No window attached","no_window":true}` |
-| `task_*`, `pane_message`, `wait_children`, `worktree_*`, `extension_*` | Window in Step 2a (forwarded); tasks/mail/worktrees move to `cortlandd` in Step 2b | Replies `"No window attached"` in Step 2a |
+| `task_*`, `pane_message`, `wait_children`, `worktree_*` | Window in Step 2a (forwarded); tasks/mail/worktrees move to `cortlandd` in Step 2b | Replies `"No window attached"` in Step 2a |
 | `TurnCoordinator` and checks (`VerifyModel`, `verify_run`) | Window for its panes; `cortlandd` for sessions with no pane and queue workers | Run for headless workers and queue workers ([below](#checks-for-headless-workers)) |
 | Risky change alarm (`RiskAlarm`) | Scanning: as for checks. Warnings and the ignore list: `cortlandd` | Headless turns are scanned; every session's warnings are kept ([below](#risky-change-alarm)) |
 | `ChangesModel`, `EditorDocument`, `FileTreeModel`, `GitPanelModel`, `Notifier`, `SessionRecallModel`, `PaneLayout` | Window | Window-local UI state; `Notifier` reacts to daemon `StateEvent` pushes |
@@ -2201,7 +2201,7 @@ follows when several windows are attached:
 | `pane_close` / `task_close` / `task_done` | `daemoncontrol.cpp:handleControlRequest`, `daemontasks.cpp:handleTask` | Most recently active window that has the target pane attached (preserving its single-pane tab rule); once the session is destroyed, `Exited` and `StateEvent {kind: "session_closed"}` notify all other windows. If no window has it attached, destroys the session directly. |
 | `pane_read` / `wait_output` | `daemontasks.cpp:handlePaneRead`, `daemontasks.cpp:handleWaitOutput` | The session's `sizeOwner` window (whose VT grid matches the current PTY dimensions), falling back to daemon-side `headlessvt` if unavailable. |
 | `pane_focus`, `agent_ready`/`busy`/`done`/`idle` | `daemoncontrol.cpp:handleControlRequest` | Most recently active window that has the target pane attached, else `m_lastActiveWindowToken`. |
-| `focus_attention`, `show_diff` (open file: empty `old` & `new`), `extension_validate`/`install`/`update` | `daemoncontrol.cpp:handleControlRequest` | Most recently active window (`m_lastActiveWindowToken`). |
+| `focus_attention`, `show_diff` (open file: empty `old` & `new`) | `daemoncontrol.cpp:handleControlRequest` | Most recently active window (`m_lastActiveWindowToken`). |
 | `agent_status` (unknown session fallback) | `daemoncontrol.cpp:handleControlRequest` | Local (`remote == false`) window if attached, since only local in-process fallback panes lack a daemon session. |
 
 ## 3. Protocol Changes and Version Skew

@@ -4506,6 +4506,32 @@ private slots:
         }
     }
 
+    // The removed extension commands are unknown, as any other.
+    void cortlandCtlDoesNotKnowExtension() {
+        const QString ctl = QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));
+        if (!QFileInfo(ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
+        QProcess p;
+        p.start(ctl, {QStringLiteral("extension"), QStringLiteral("validate"), QStringLiteral("x")});
+        QVERIFY(p.waitForFinished(5000));
+        QCOMPARE(p.exitCode(), 1);
+        const QByteArray err = p.readAllStandardError();
+        QVERIFY2(err.contains("Unknown command: extension\n"), err.constData());
+    }
+
+    void controlSocketDoesNotKnowExtensionValidate() {
+        QTemporaryDir dir(QStringLiteral("/tmp/cd-noext-XXXXXX"));
+        QVERIFY(dir.isValid());
+        const QString ctrlSock = dir.filePath(QStringLiteral("cortland.sock"));
+        TestDaemon server(dir.filePath(QStringLiteral("cortlandd.sock")), 30000,
+                          cortlandd::kDefaultExitedRetentionMs, cortlandd::kMaxRetainedExitedSessions,
+                          ctrlSock, dir.filePath(QStringLiteral("config.toml")));
+        QVERIFY(server.listen());
+        const QJsonObject reply = sendIpcSync(ctrlSock, {{QStringLiteral("action"), QStringLiteral("extension_validate")},
+                                                         {QStringLiteral("path"), dir.path()}});
+        QCOMPARE(reply.value(QStringLiteral("error")).toString(),
+                 QStringLiteral("Unknown command: extension_validate"));
+    }
+
     void cortlandCtlWorksWithNoWindowAttached() {
         const QString ctlBin =
             QDir::cleanPath(QCoreApplication::applicationDirPath() + QStringLiteral("/../tools/cortland-ctl"));

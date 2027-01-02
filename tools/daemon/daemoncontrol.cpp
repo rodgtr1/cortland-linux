@@ -2222,9 +2222,6 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
 
     static const QSet<QString> kWindowActions = {
         QStringLiteral("focus_attention"),
-        QStringLiteral("extension_validate"),
-        QStringLiteral("extension_install"),
-        QStringLiteral("extension_update"),
     };
     if (kWindowActions.contains(action)) {
         forwardToWindow(conn, req, callerPaneId, {}, activeWindowClient(false));

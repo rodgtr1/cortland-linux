@@ -188,7 +188,7 @@ ignored. `null` counts as absent.
 | Key | JSON type | Used by |
 |---|---|---|
 | `action` | string, **required** | all |
-| `path` | string | `show_diff`, `extension_validate` |
+| `path` | string | `show_diff` |
 | `old` | string | `show_diff` |
 | `new` | string | `show_diff` |
 | `cwd` | string | `new_tab`, `pane_split`, `worktree_*` |
@@ -222,8 +222,6 @@ ignored. `null` counts as absent.
 | `agent` | string | `report_telemetry`, `reset_telemetry` (Linux only) |
 | `age_ms` | integer | `report_telemetry`, `reset_telemetry` (Linux only) |
 | `protocol_version` | integer | `agent_status` |
-| `url` | string | `extension_install` |
-| `id` | string | `extension_update` |
 
 **Type strictness.** Swift's `JSONDecoder` is strict. If *any* listed key has
 the wrong JSON type, the whole request is rejected with
@@ -263,15 +261,12 @@ dictionary. Swift's encoder escapes `/` as `\/`, and both forms are valid JSON.
 | `panes` | array of PaneInfo (§9.2) | `pane_list` |
 | `pane` | PaneInfo | `pane_current`, `pane_split`, `pane_focus` |
 | `agents` | array of AgentInfo (§3.10) | `agent_list` |
-| `text` | string | `pane_read` (text formats), `worktree_prune`, `extension_update` |
+| `text` | string | `pane_read` (text formats), `worktree_prune` |
 | `matched` | bool | `wait_agent_status`, `wait_output` |
 | `commands` | array of CommandRecord (§3.18) | `pane_read` with `format:"json"` |
 | `worktrees` | array of WorktreeInfo (§3.21) | `worktree_list` |
 | `cursor` | string | `pane_read` with `source:"recent"` |
 | `truncated` | bool, only ever `true` | `pane_read` with `source:"recent"` |
-| `validation` | object | `extension_validate` |
-| `installation` | object | `extension_install` |
-| `update` | object | `extension_update` |
 
 ### 2.3 Errors that apply to every action
 
@@ -334,9 +329,6 @@ Quick reference:
 | 23 | `worktree_prune` | yes (git) | none | `result.text` |
 | 24 | `report_telemetry` | no | `pane_id`, `telemetry` | `{"ok":true}` |
 | 25 | `reset_telemetry` | no | `pane_id` | `{"ok":true}` |
-| 26 | `extension_validate` | yes (runs the extension) | `path` | `result.validation` |
-| 27 | `extension_install` | yes (git clone) | `url` | `result.installation` |
-| 28 | `extension_update` | yes (git pull) | `id` | `result.update` (plus `text`) |
 | — | `events` | stream | none | JSONL stream (§4) |
 
 Pane lookup rules used below:
@@ -938,52 +930,6 @@ A `reset_telemetry` without a usable `log_path`, a pane's shell command
 finishing, and the pane closing all end the pane's session, and its title
 with it. Anything else in these fields is ignored, never an error. Servers
 that don't know the fields ignore them.
-
-### 3.26 `extension_validate`
-
-`path` (string) is required and checked with validatedExtensionFolder. The
-server runs the extension's `panel` command once, off the main thread.
-
-```json
-{"ok":true,"result":{"validation":{"valid":false,"errors":["…"],"warnings":[],
-  "manifest":{"id":"x","name":"X","version":"1.0.0","api_version":1,"panel_title":"X","palette":["Do thing"]},
-  "panel":{"sections":1,"rows":3,"actions":1,"message":"…"}}}}
-```
-
-`manifest` and `panel` are omitted when nil, and so are `panel_title` and
-`panel.message`. This command always replies `ok:true` once the arguments are
-valid. `cortland-ctl extension validate` exits 1 when `valid` is not true.
-The extension format itself is out of scope here; see
-`~/Repos/cortland/docs/extensions.md`.
-
-### 3.27 `extension_install`
-
-`url` (string) is required. It is trimmed; it must not be empty, must not
-start with `-`, and must contain no scalar below `0x20` and no `0x7F`. The
-server runs `git clone --depth 1 -- <url> <staging>` and installs the result
-to `~/.config/cortland/extensions/<id>`, **disabled**.
-
-```json
-{"ok":true,"result":{"installation":{"id":"x","name":"X","version":"1.0.0","enabled":false}}}
-```
-
-Errors are human-readable descriptions of the failure, such as git missing,
-the clone failing, a missing or invalid manifest, or the extension already
-being installed. The exact wording is in `ExtensionInstaller.swift`.
-
-### 3.28 `extension_update`
-
-`id` (string) is required. It must be non-empty, must not contain `/`, and
-must not be `.` or `..`. The server runs a `git pull` in that extension. An
-enabled extension whose code changed is **disabled**.
-
-```json
-{"ok":true,"result":{"text":"x was updated and has been disabled. Re-enable it in Cortland (Settings > Extensions) to run the new version.",
-  "update":{"id":"x","updated":true,"version_before":"1.0.0","version_after":"1.1.0","disabled":true}}}
-```
-
-`text` is present only when `disabled` is `true`. `version_before`,
-`version_after`, `invalid`, and `disabled` are each omitted when nil.
 
 ---
 
@@ -2167,7 +2113,7 @@ telemetry, and the edit gate working without changes:
 
 **Optional** (only `cortland-ctl` subcommands use these)
 
-- [ ] `show_diff` open-file mode, the legacy `agent_ready`/`agent_busy`/`agent_done`/`agent_idle` verbs (set the tab badge and reply `{"ok":true}`), and `extension_validate`/`extension_install`/`extension_update`.
+- [ ] `show_diff` open-file mode and the legacy `agent_ready`/`agent_busy`/`agent_done`/`agent_idle` verbs (set the tab badge and reply `{"ok":true}`).
 
 ---
 
