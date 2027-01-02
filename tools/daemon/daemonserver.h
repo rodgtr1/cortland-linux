@@ -260,6 +260,9 @@ struct DaemonSession {
     // A program is running and the agent detector says it is an agent (any
     // state but idle): the only kind of pane mail is typed into.
     bool runsAgent() const;
+    // An agent is in the pane, whether or not mail can go to it now: also at
+    // its first prompt, before a hook reports, or at a question.
+    bool holdsAgent() const;
     bool isSandboxed() const;
     bool sandboxAllowNetwork() const;
     // The only hosts it can reach; nullopt when it isn't limited to any, or is offline.
@@ -685,6 +688,10 @@ private:
                         const DaemonSession* callerSession);
     void handlePaneRead(IpcConnection* conn, const QJsonObject& r, const QString& paneId, const QString& callerPane,
                         const DaemonSession* callerSession);
+    // pane_read of a pane that isn't running, named by id or name: its kept
+    // session, else whichever window still shows it. `notFound` when none does.
+    void readExitedPane(IpcConnection* conn, QJsonObject r, const QString& target, const QString& callerPane,
+                        const DaemonSession* callerSession, const QString& notFound);
     void handleWaitOutput(IpcConnection* conn, const QJsonObject& r, const QString& paneId, const QString& callerPane,
                           const DaemonSession* callerSession);
     void checkOutputWaiters(const QString& sessionId, const QByteArray& chunk);

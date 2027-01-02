@@ -68,7 +68,7 @@ bool typesValid(const QJsonObject& r) {
                                         "replaces", "spawn_token"};
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
                                       "raise", "accepted", "wait", "sandbox_trust", "close_tab",
-                                      "inherit_sandbox"};
+                                      "inherit_sandbox", "exited"};
     static const QStringList ints = {"lines", "timeout_ms", "protocol_version", "age_ms"};
     const QString action = r.value("action").toString();
     for (auto it = r.begin(); it != r.end(); ++it) {
@@ -1397,7 +1397,7 @@ QVariantList Automation::agentInbox() const {
         f.sessionId = h.sessionId;
         f.headless = true;
         f.state = h.state;
-        f.name = h.meta.value("name").toString();
+        f.name = panenames::unlessReserved(h.meta.value("name").toString());
         f.cwd = h.meta.value("cwd").toString();
         f.repoRoot = h.meta.value("repoRoot").toString();
         f.branch = h.meta.value("worktreeBranch").toString();
@@ -1609,6 +1609,11 @@ bool Automation::acceptsMessages(TerminalView* v) const {
 // default exits): mail waits rather than answer it.
 bool Automation::runsAgent(TerminalView* v) const {
     return acceptsMessages(v) && v->agentState() != "idle" && !v->agent()->heuristicReady();
+}
+
+bool Automation::holdsAgent(TerminalView* v) const {
+    return acceptsMessages(v) && (v->agentState() != "idle" || !agentIn(v->paneId()).isEmpty() ||
+                                  !keptproof::agentName({}, v->foregroundScript(), {}).isEmpty());
 }
 
 void Automation::deliver(const QString& paneId, const QString& envelope, const QJsonObject& event) {
@@ -2916,7 +2921,13 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         const QString given = r.value("pane_id").toString();
         if (!given.isEmpty() && !isUuid(given)) {
             QString error;
-            const QString id = panenames::resolve(given, paneDirectory(), &error);
+            QList<panenames::Pane> dir = paneDirectory();
+            if (action == "pane_read" && r.value("exited").toBool()) {
+                // cortlandd knows the running ones; a tab's title means those.
+                dir.removeIf([](const panenames::Pane& p) { return !p.exited; });
+                for (panenames::Pane& p : dir) p.tabTitle.clear();
+            }
+            const QString id = panenames::resolve(given, dir, &error);
             if (id.isEmpty()) return c->reply(fail(error));
             r["pane_id"] = id;
         }
@@ -3296,8 +3307,12 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             return invalid();
         TerminalView* v = terminal();
         if (!v) return c->reply(fail("Terminal pane not found"));
+        // An agent can't be sent an envelope of the sender's own making; any
+        // other program gets the text as it is.
+        QString text = r.value("text").toString();
+        if (holdsAgent(v)) text = agentmail::defuseTags(text);
         if (action == "pane_send_text") {
-            v->sendText(r.value("text").toString());
+            v->sendText(text);
             return c->reply(ok());
         }
         // Typed as a paste (bracketed when the program asked for it), as
@@ -3305,7 +3320,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         // paste it can't see the end of, and the Enter after them becomes a
         // newline in its composer instead of sending. Enter goes separately
         // after a pause, outside the paste.
-        v->paste(r.value("text").toString());
+        v->paste(text);
         QPointer<IpcConnection> conn(c);
         QPointer<TerminalView> view(v);
         QTimer::singleShot(150, this, [conn, view] {
@@ -3333,7 +3348,7 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             (r.contains("lines") && (lines < 1 || lines > 10000)) || since.size() > 128)
             return invalid();
         TerminalView* v = terminal();
-        if (!v) return c->reply(fail("Terminal pane not found"));
+        if (!v || (r.value("exited").toBool() && !v->processExited())) return c->reply(fail("Terminal pane not found"));
         if (format == "json") {
             QJsonArray list;
             for (const CommandRecord& rec : v->commandRecords(lines)) {

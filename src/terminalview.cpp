@@ -19,6 +19,7 @@
 #include "gitbranch.h"
 #include "keymap.h"
 #include "panelaunch.h"
+#include "panenames.h"
 #include "proofdir.h"
 #include "sessionrecall.h"
 #include "daemonpty.h"
@@ -413,6 +414,18 @@ void TerminalView::setSandboxConfine(const QVariantMap& confine) {
 QString TerminalView::gitDirectory() const {
     if (!m_sandboxed) return workingDirectory();
     return m_sandboxGitConfigProtected ? m_sandboxRoot : QString();
+}
+
+void TerminalView::setPaneName(const QString& name) {
+    // A session saved before some names were reserved may still hold one.
+    const QString kept = panenames::unlessReserved(name);
+    if (kept == m_paneName) return;
+    m_paneName = kept;
+    emit paneNameChanged();
+}
+
+QString TerminalView::foregroundScript() const {
+    return m_running && m_pty ? ptyutil::scriptNameForPgrp(m_pty->foregroundPgrp()) : QString();
 }
 
 QString TerminalView::foregroundProcess() const { return m_running && m_pty ? m_pty->foregroundProcessName() : QString(); }

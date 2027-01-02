@@ -1,5 +1,7 @@
 #include "multiwindow.h"
 
+#include "panenames.h"
+
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QSet>
@@ -192,7 +194,7 @@ QVariantMap MultiWindowState::descriptorFromMeta(const QString& sessionId, const
     for (const QJsonValue& a : meta.value(QStringLiteral("argv")).toArray()) argv << a.toString();
     const QString command = meta.value(QStringLiteral("command")).toString();
     const QString cwd = meta.value(QStringLiteral("cwd")).toString();
-    const QString name = meta.value(QStringLiteral("name")).toString().trimmed();
+    const QString name = panenames::unlessReserved(meta.value(QStringLiteral("name")).toString().trimmed());
     const QString title = meta.value(QStringLiteral("title")).toString().trimmed();
 
     QVariantMap sandbox;

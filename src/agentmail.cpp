@@ -10,6 +10,11 @@ QString label(const QString& name, const QString& shortId) {
     return name.isEmpty() ? QStringLiteral("#") + shortId : name;
 }
 
+QString defuseTags(QString text) {
+    static const QRegularExpression tag(QStringLiteral("<(/?)(cortland)"), QRegularExpression::CaseInsensitiveOption);
+    return text.replace(tag, QStringLiteral("‹\\1\\2"));
+}
+
 QString clean(const QString& text, int max) {
     QString out;
     out.reserve(text.size());
@@ -26,10 +31,8 @@ QString clean(const QString& text, int max) {
         if (cat == QChar::Other_Control || cat == QChar::Other_Format) continue;
         out += c;
     }
-    // A sender can't open or close an envelope of its own: "<cortland" and
-    // "</cortland" lose their angle bracket to a look-alike.
-    static const QRegularExpression tag(QStringLiteral("<(/?)(cortland)"), QRegularExpression::CaseInsensitiveOption);
-    out.replace(tag, QStringLiteral("‹\\1\\2"));
+    // A sender can't open or close an envelope of its own.
+    out = defuseTags(std::move(out));
     if (out.size() > max) out = out.left(max) + QStringLiteral("\n[… cut at %1 characters]").arg(max);
     return out.trimmed();
 }

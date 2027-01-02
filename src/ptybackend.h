@@ -75,6 +75,11 @@ bool isBareShellProcess(pid_t pid);
 // A job sent to the background with `&` keeps running and doesn't count.
 bool hasStoppedJob(pid_t shellPid);
 
+// The script the group's leader runs when that's an interpreter (node, bun,
+// deno, python): "codex" for "node /usr/bin/codex", whose process name says
+// only "node". Empty otherwise.
+QString scriptNameForPgrp(pid_t pgid);
+
 // True when the session rooted at `rootPid` is busy: either it was launched as
 // a command pane (`isCommandPane`), or something other than its bare shell is
 // in the foreground (including inside bwrap), or the root/shell process is not

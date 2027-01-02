@@ -92,8 +92,21 @@ QString normalized(const QString& raw, QString* error) {
         if (error) *error = QStringLiteral("A pane name can't look like a short pane id (\"#482\")");
         return {};
     }
+    if (isReserved(name)) {
+        if (error) *error = QStringLiteral("\"%1\" is a name Cortland uses itself; pick another").arg(name);
+        return {};
+    }
     return name.isEmpty() ? QStringLiteral("") : name;
 }
+
+bool isReserved(const QString& name) {
+    const QString plain = name.simplified();
+    for (const char* reserved : {"the person", "Cortland", "outside Cortland"})
+        if (same(plain, QLatin1String(reserved))) return true;
+    return false;
+}
+
+QString unlessReserved(const QString& name) { return isReserved(name) ? QString() : name; }
 
 QString holderOf(const QString& name, const QList<Pane>& panes, const QString& exceptId, const QString& replaces) {
     if (name.isEmpty()) return {};

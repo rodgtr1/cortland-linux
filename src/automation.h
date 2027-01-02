@@ -358,6 +358,9 @@ private:
     // the text as a command.
     bool acceptsMessages(TerminalView* view) const;
     bool runsAgent(TerminalView* view) const;
+    // An agent is in the pane, whether or not mail can go to it now: also at
+    // its first prompt, before a hook reports, or at a question.
+    bool holdsAgent(TerminalView* view) const;
     // Queues an envelope for a pane; it's typed in, then Enter, once nobody
     // has typed there for a moment, one message at a time.
     // `event`: what it says as a wait_children event, when a worker's news

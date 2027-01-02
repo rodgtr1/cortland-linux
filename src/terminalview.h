@@ -214,11 +214,7 @@ public:
     QString tabId() const { return m_tabId; }
     void setTabId(const QString& id);
     QString paneName() const { return m_paneName; }
-    void setPaneName(const QString& name) {
-        if (name == m_paneName) return;
-        m_paneName = name;
-        emit paneNameChanged();
-    }
+    void setPaneName(const QString& name);
     QString daemonSessionId() const { return m_daemonSessionId; }
     void setDaemonSessionId(const QString& id) {
         if (id == m_daemonSessionId || m_started) return;
@@ -350,6 +346,7 @@ public:
     // pane, or a shell with a foreground process).
     Q_INVOKABLE bool isBusySession() const;
     Q_INVOKABLE QString foregroundProcess() const;
+    QString foregroundScript() const;  // ptyutil::scriptNameForPgrp
 
 signals:
     void titleChanged();
