@@ -1,5 +1,7 @@
 #include "agenthooks.h"
 
+#include "grokgate.h"
+
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -126,6 +128,18 @@ void addGrokHooks(QJsonObject& hooks, const QString& statusBin, const QString& t
     const QString telemetry = shellQuotedIfNeeded(telemetryBin) + QStringLiteral(" grok");
     addClaudeHook(hooks, QStringLiteral("Stop"), telemetry);
     addClaudeHook(hooks, QStringLiteral("SessionStart"), telemetry);
+    // Put back when it was edited: the launchers count only this one.
+    const QJsonObject gate = grokgate::group(status);
+    QJsonArray groups;
+    for (const QJsonValue& g : hooks.value(QStringLiteral("PreToolUse")).toArray()) {
+        const QJsonArray inner = g.toObject().value(QStringLiteral("hooks")).toArray();
+        const QString command = inner.first().toObject().value(QStringLiteral("command")).toString();
+        const bool old = inner.size() == 1 && command.contains(QLatin1String("cortland-agent-status")) &&
+                         command.endsWith(grokgate::kArguments);
+        if (!old) groups.append(g);
+    }
+    groups.append(gate);
+    hooks[QStringLiteral("PreToolUse")] = groups;
 }
 
 QByteArray claudeSettingsJson(const QString& helperDir) {

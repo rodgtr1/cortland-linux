@@ -23,6 +23,7 @@ HEADERS += \
     headlessvt.h \
     ../../src/remotemux.h \
     ../../src/agenthooks.h \
+    ../../src/grokgate.h \
     ../../src/agentmail.h \
     ../../src/agytrust.h \
     ../../src/allowedhosts.h \

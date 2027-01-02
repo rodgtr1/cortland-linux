@@ -61,6 +61,8 @@
 #include "gitguard.h"
 #include "gitpanelmodel.h"
 #include "gitwatch.h"
+#include "agenthooks.h"
+#include "grokgate.h"
 #include "ipcserver.h"
 #include "panelaunch.h"
 #include "pathutil.h"
@@ -29152,6 +29154,304 @@ exec sleep 120
         QVERIFY(rig.ipc({{"action", "approval_resolve"}, {"id", waiting().first()["id"]}, {"accepted", false}})["ok"].toBool());
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(rig.dir.filePath("claimed.out")), 10000);
         QVERIFY2(!rig.read("claimed.out").contains("\"allow\""), rig.read("claimed.out").constData());
+    }
+
+    // Grok's edits as review cards. In ask mode its launcher has turned Grok's
+    // own prompt off, so there every edit Cortland can't decide goes back to
+    // Grok to ask about; anywhere else the gate says nothing.
+    void grokEditGate() {
+        const QString gate = NestRig::helper("cortland-agent-status");
+        if (!QFileInfo(gate).isExecutable()) QSKIP("cortland-agent-status not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[approval]\nmode = \"ask\"\n");
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        QVERIFY(rig.spawn());
+        rig.write(QStringLiteral("repo/one.txt"), "a\nb\na\n");
+        const QString one = rig.repo + "/one.txt";
+
+        // As Grok 1.0.116 sends it.
+        const auto payload = [&](const QString& tool, const QJsonObject& input) {
+            return QJsonObject{{"hookEventName", "pre_tool_use"}, {"hook_event_name", "PreToolUse"}, {"cwd", rig.repo},
+                               {"toolName", tool}, {"tool_name", tool}, {"toolInput", input}, {"tool_input", input},
+                               {"toolInputTruncated", false}};
+        };
+        const auto edit = [&](const QString& path, const QString& from, const QString& to, bool all = false) {
+            return payload("search_replace", {{"file_path", path}, {"old_string", from}, {"new_string", to}, {"replace_all", all}});
+        };
+        const auto start = [&](QProcess& p, const QByteArray& in, bool ask, const QString& sock, int ms = 0) {
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("CORTLAND_SOCKET_PATH", sock);
+            env.insert("CORTLAND_PANE_ID", rig.pane);
+            env.remove("CORTLAND_GROK_EDIT_GATE");
+            if (ask) env.insert("CORTLAND_GROK_EDIT_GATE", "ask");
+            if (ms) env.insert("CORTLAND_GROK_GATE_MS", QString::number(ms));
+            p.setProcessEnvironment(env);
+            p.start(gate, {"edit-gate", "grok"});
+            p.write(in);
+            p.closeWriteChannel();
+        };
+        const auto cards = [&] { return sendIpcSync(rig.ctrl, {{"action", "approval_list"}}).value("result")["approvals"].toArray(); };
+        const auto json = [](const QJsonObject& o) { return QJsonDocument(o).toJson(QJsonDocument::Compact); };
+        // What the person is shown, and what Grok hears of their answer.
+        const auto answered = [&](const QJsonObject& in, bool ask, bool accept, QJsonObject* card) {
+            QProcess p;
+            start(p, json(in), ask, rig.ctrl);
+            if (!QTest::qWaitFor([&] { return cards().size() == 1; }, 5000)) return QJsonObject{{"decision", "no card"}};
+            *card = cards().first().toObject();
+            rig.ipc({{"action", "approval_resolve"}, {"id", card->value("id")}, {"accepted", accept}});
+            p.waitForFinished(5000);
+            const QByteArray out = p.readAllStandardOutput();
+            return out.count('\n') == 1 && p.exitCode() == 0 ? QJsonDocument::fromJson(out).object() : QJsonObject();
+        };
+        const QJsonObject allow{{"decision", "allow"}, {"reason", "Approved in Cortland"}};
+        for (const bool ask : {true, false}) {
+            QJsonObject card;
+            QCOMPARE(answered(edit(one, "a", "c"), ask, true, &card), allow);
+            QCOMPARE(card["path"].toString(), one);
+            QCOMPARE(card["pane_id"].toString(), rig.pane);
+            QCOMPARE(card["added"].toInt(), 1);
+            QCOMPARE(answered(edit("one.txt", "a", "c", true), ask, true, &card), allow);
+            QCOMPARE(card["path"].toString(), one);
+            QCOMPARE(card["added"].toInt(), 2);
+            QCOMPARE(answered(payload("write", {{"file_path", rig.repo + "/new.txt"}, {"content", "hi\n"}}), ask, true, &card), allow);
+            QVERIFY(card["is_new"].toBool());
+            const QJsonObject no = answered(edit(one, "b", "c"), ask, false, &card);
+            QCOMPARE(no["decision"].toString(), QString("deny"));
+            QVERIFY(no["reason"].toString().contains("rejected this edit to one.txt"));
+        }
+
+        // No decision: with the variable Grok asks, without it nothing is said.
+        const auto undecided = [&](const char* what, const QByteArray& in, const QString& sock, int ms = 0) {
+            for (const bool ask : {true, false}) {
+                QProcess p;
+                start(p, in, ask, sock, ms);
+                if (!p.waitForFinished(10000)) return QStringLiteral("%1: still waiting").arg(what);
+                const QByteArray out = p.readAllStandardOutput();
+                const QJsonObject said = QJsonDocument::fromJson(out).object();
+                const bool good = p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0 &&
+                                  (ask ? said.keys() == QStringList{"decision", "reason"} && said["decision"] == "ask" &&
+                                             !said["reason"].toString().isEmpty()
+                                       : out.isEmpty());
+                if (!good) return QStringLiteral("%1 (%2): %3").arg(QLatin1String(what), ask ? "ask" : "no variable", QString::fromUtf8(out));
+            }
+            return QString();
+        };
+        rig.write(QStringLiteral("repo/binary"), QByteArray("\xff\xfe\x00z", 4));
+        rig.write(QStringLiteral("repo/large"), QByteArray(4 * 1024 * 1024 + 1, 'a'));
+        QJsonObject cut = edit(one, "a", "c");
+        cut["toolInputTruncated"] = true;
+        QJsonObject nowhere = edit("one.txt", "a", "c");
+        nowhere.remove("cwd");
+        QJsonObject foreign = edit(one, "a", "c");
+        foreign.remove("hookEventName");
+        const QList<std::pair<const char*, QByteArray>> cases{
+            {"binary", json(edit(rig.repo + "/binary", "z", "y"))},
+            {"over 4 MiB", json(edit(rig.repo + "/large", "a", "b"))},
+            {"grows over 4 MiB", json(payload("write", {{"file_path", one}, {"content", QString(4 * 1024 * 1024 + 1, 'x')}}))},
+            {"text not found", json(edit(one, "zzz", "c"))},
+            {"no text to replace", json(edit(one, "", "c"))},
+            {"no change", json(edit(one, "a", "a"))},
+            {"truncated", json(cut)},
+            {"no folder", json(nowhere)},
+            {"a folder", json(edit(rig.repo, "a", "c"))},
+            {"quoted path", json(edit("\"" + one + "\"", "a", "c"))},
+            {"path with a space before it", json(edit(" " + one, "a", "c"))},
+            {"no content", json(payload("write", {{"file_path", one}}))},
+            {"no path", json(payload("write", {{"content", "x"}}))},
+            {"hashline_edit", json(payload("hashline_edit", {{"file_path", one}, {"edits", QJsonArray()}}))},
+            {"Delete", json(payload("Delete", {{"path", one}}))},
+            {"StrReplace", json(payload("StrReplace", {{"path", one}, {"old_string", "a"}, {"new_string", "c"}}))},
+            {"not Grok's", json(foreign)},
+            {"not JSON", "{\"hookEventName\":"},
+            {"nothing", ""},
+        };
+        for (const auto& [what, in] : cases) QCOMPARE(undecided(what, in, rig.ctrl), QString());
+        QCOMPARE(cards().size(), 0);
+        QCOMPARE(undecided("Cortland unreachable", json(edit(one, "a", "c")), rig.dir.filePath("none.sock")), QString());
+        // Nobody answers: the card goes too.
+        QCOMPARE(undecided("timeout", json(edit(one, "a", "c")), rig.ctrl, 700), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(cards().size(), 0, 5000);
+        // Cortland refuses the request, or is gone before the answer.
+        {
+            QTemporaryDir fake;
+            IpcServer server(fake.filePath("s"));
+            bool refuse = true;
+            connect(&server, &IpcServer::request, &server, [&](IpcConnection* c, const QByteArray&) {
+                if (refuse) c->reply({{"ok", false}, {"error", "no"}});
+                else c->deleteLater();
+            });
+            QVERIFY(server.listen());
+            for (const bool how : {true, false}) {
+                refuse = how;
+                QProcess p;
+                start(p, json(edit(one, "a", "c")), true, fake.filePath("s"));
+                QTRY_COMPARE_WITH_TIMEOUT(p.state(), QProcess::NotRunning, 5000);
+                QCOMPARE(QJsonDocument::fromJson(p.readAllStandardOutput()).object()["decision"].toString(), QString("ask"));
+            }
+        }
+
+        // Claude Code's hooks, which Grok runs as well: silent, whatever is set.
+        QProcess p;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert("CORTLAND_SOCKET_PATH", rig.ctrl);
+        env.insert("CORTLAND_GROK_EDIT_GATE", "ask");
+        p.setProcessEnvironment(env);
+        p.start(gate, {"edit-gate"});
+        p.write(json(edit(one, "a", "c")));
+        p.closeWriteChannel();
+        QVERIFY(p.waitForFinished(5000));
+        QCOMPARE(p.readAllStandardOutput(), QByteArray());
+
+        // What the launchers ask it.
+        const auto installed = [&](const QString& home, const QStringList& args) {
+            QProcess q;
+            QProcessEnvironment e = QProcessEnvironment::systemEnvironment();
+            e.insert("HOME", home);
+            e.remove("GROK_HOME");
+            q.setProcessEnvironment(e);
+            q.start(gate, args);
+            q.waitForFinished(5000);
+            return q.exitCode();
+        };
+        const QString home = rig.dir.filePath("grokhome");
+        QVERIFY(QDir().mkpath(home + "/.grok/hooks"));
+        QCOMPARE(installed(home, {"gate-installed", "grok"}), 1);
+        rig.write(QStringLiteral("grokhome/.grok/hooks/cortland.json"),
+                  json({{"hooks", QJsonObject{{"PreToolUse", QJsonArray{grokgate::group(agenthooks::shellQuotedIfNeeded(gate))}}}}}));
+        if (!grokgate::installed(home)) QSKIP("this machine's own Grok policy turns hooks off");
+        QCOMPARE(installed(home, {"gate-installed", "grok"}), 0);
+        QCOMPARE(installed(home, {"gate-installed"}), 1);
+
+        // Both launchers, asking the real helper.
+        const QString base = rig.dir.path();
+        rig.write(QStringLiteral("bin/grok"), "#!/bin/sh\necho \"gate=$CORTLAND_GROK_EDIT_GATE $*\"\n");
+        QVERIFY(QFile::setPermissions(base + "/bin/grok", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        rig.write(QStringLiteral("i.bash"), shellintegration::bashScript().toUtf8());
+        rig.write(QStringLiteral("mode"), "ask\n");
+        {
+            const auto restore = qScopeGuard([] { shellintegration::setBaseDirectory({}); });
+            shellintegration::setBaseDirectory(base + "/local");
+            shellintegration::install();
+        }
+        const auto launched = [&](const QString& how) {
+            QProcess q;
+            QProcessEnvironment e = QProcessEnvironment::systemEnvironment();
+            e.insert("HOME", home);
+            e.insert("TERM_PROGRAM", "Cortland");
+            e.insert("CORTLAND_APPROVAL_MODE_FILE", base + "/mode");
+            e.insert("PATH", base + "/bin:/usr/bin:/bin");
+            for (const char* name : {"GROK_HOME", "CORTLAND_SHELL_INTEGRATION_ACTIVE"}) e.remove(name);
+            q.setProcessEnvironment(e);
+            if (how == "wrapper") q.start("bash", {"--norc", "-c", ". \"$1\"; grok hi", "-", base + "/i.bash"});
+            else q.start(base + "/local/shims/grok", {"hi"});
+            q.waitForFinished(5000);
+            return QString::fromUtf8(q.readAllStandardOutput()).trimmed();
+        };
+        const QString gated = "gate=ask --permission-mode default --allow Edit hi", grokAsks = "gate= --permission-mode default hi";
+        const auto both = [&](const char* name, const QByteArray& text, const QString& want) {
+            rig.write(QStringLiteral("grokhome/.grok/") + name, text);
+            QStringList wrong;
+            for (const char* how : {"wrapper", "shim"})
+                if (const QString got = launched(how); got != want) wrong << QStringLiteral("%1, %2: %3").arg(how, name, got);
+            rig.remove(QStringLiteral("grokhome/.grok/") + name);
+            return wrong.join('\n');
+        };
+        QCOMPARE(launched("wrapper"), gated);
+        QCOMPARE(launched("shim"), gated);
+        QCOMPARE(both("disabled-hooks", "global/mine:pre_tool_use[0].hooks[0]\n", gated), QString());
+        QCOMPARE(both("disabled-hooks", "global/cortland:pre_tool_use[1].hooks[0]\n", grokAsks), QString());
+        QCOMPARE(both("requirements.toml", "[models]\n", gated), QString());
+        QCOMPARE(both("requirements.toml", "allow_managed_hooks_only = true\n", grokAsks), QString());
+        QCOMPARE(both("managed_config.toml", "allow_managed_hooks_only = true\n", grokAsks), QString());
+    }
+
+    // cortlandd stops, or hands over to a new one, with edits waiting: one
+    // marked must_review hears that nobody answered, and the gate has Grok ask.
+    // The others' connections close, as before.
+    void closingAnswersMustReviewWithAnError() {
+        const QString bin = NestRig::helper("cortlandd"), gate = NestRig::helper("cortland-agent-status");
+        if (!QFileInfo(bin).isExecutable() || !QFileInfo(gate).isExecutable()) QSKIP("cortlandd or the helpers aren't built in build/tools");
+        for (const bool takeover : {false, true}) {
+            QTemporaryDir dir(QStringLiteral("/tmp/cd-closing-XXXXXX"));
+            const QString sock = dir.filePath("d.sock"), ctrl = dir.filePath("c.sock");
+            QVERIFY(QDir().mkpath(dir.filePath(".config/cortland")));
+            {
+                QFile config(dir.filePath(".config/cortland/config.toml"));
+                QVERIFY(config.open(QIODevice::WriteOnly) && config.write("[approval]\nmode = \"ask\"\n") > 0);
+            }
+            QProcess first, second;
+            const auto stop = qScopeGuard([&] {
+                for (QProcess* p : {&first, &second}) {
+                    if (p->state() == QProcess::NotRunning) continue;
+                    p->kill();
+                    p->waitForFinished(2000);
+                }
+            });
+            const auto start = [&](QProcess& p, const QString& build, const QStringList& more) {
+                QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+                env.insert("HOME", dir.path());
+                env.insert("XDG_CONFIG_HOME", dir.filePath(".config"));
+                env.insert("XDG_STATE_HOME", dir.filePath("state"));
+                env.insert("CORTLAND_DAEMON_BUILD_ID", build);
+                p.setProcessEnvironment(env);
+                p.start(bin, QStringList{"--socket", sock, "--control-socket", ctrl, "--idle-timeout", "10000"} + more);
+                return p.waitForStarted(3000);
+            };
+            QVERIFY(start(first, "closing-old", {}));
+            QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock) && QFileInfo::exists(ctrl), 3000);
+
+            const int events = sendIpcNoReply(ctrl, {{"action", "events"}, {"type", "diff"}, {"backlog", false}});
+            const auto park = [&](const char* name, bool marked) {
+                QJsonObject req{{"action", "show_diff"}, {"path", dir.filePath(name)}, {"old", ""}, {"new", "x\n"}};
+                if (marked) req["must_review"] = true;
+                return sendIpcNoReply(ctrl, req);
+            };
+            const int plain = park("plain.txt", false), marked = park("marked.txt", true);
+            QVERIFY(events >= 0 && plain >= 0 && marked >= 0);
+            QProcess grok;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("CORTLAND_SOCKET_PATH", ctrl);
+            env.insert("CORTLAND_GROK_EDIT_GATE", "ask");
+            env.remove("CORTLAND_PANE_ID");
+            grok.setProcessEnvironment(env);
+            grok.start(gate, {"edit-gate", "grok"});
+            grok.write(QJsonDocument(QJsonObject{{"hookEventName", "pre_tool_use"}, {"tool_name", "write"},
+                                                 {"tool_input", QJsonObject{{"file_path", dir.filePath("grok.txt")}, {"content", "x\n"}}}}).toJson());
+            grok.closeWriteChannel();
+            QTRY_COMPARE_WITH_TIMEOUT(sendIpcSync(ctrl, {{"action", "approval_list"}}).value("result")["approvals"].toArray().size(), 3, 5000);
+
+            if (takeover) QVERIFY(start(second, "closing-new", {"--takeover"}));
+            else first.terminate();
+            QVERIFY2(first.waitForFinished(8000), "cortlandd didn't stop");
+            const auto rest = [](int fd) {  // all until it closes
+                QByteArray all;
+                char buf[4096];
+                pollfd p{fd, POLLIN, 0};
+                while (::poll(&p, 1, 3000) == 1) {
+                    const ssize_t n = ::read(fd, buf, sizeof buf);
+                    if (n <= 0) break;
+                    all.append(buf, n);
+                }
+                ::close(fd);
+                return all;
+            };
+            QCOMPARE(rest(plain), QByteArray());
+            const QJsonObject said = QJsonDocument::fromJson(rest(marked)).object();
+            QCOMPARE(said["ok"], QJsonValue(false));
+            QVERIFY(!said["error"].toString().isEmpty() && !said.contains("accepted"));
+            QVERIFY(grok.waitForFinished(5000));
+            QCOMPARE(QJsonDocument::fromJson(grok.readAllStandardOutput()).object()["decision"].toString(), QString("ask"));
+            QStringList decisions;
+            for (const QByteArray& line : rest(events).split('\n')) {
+                const QJsonObject e = QJsonDocument::fromJson(line).object();
+                if (e["type"] == "diff" && e["decision"] != "pending")
+                    decisions << QFileInfo(e["path"].toString()).fileName() + " " + e["decision"].toString();
+            }
+            decisions.sort();
+            QCOMPARE(decisions, (QStringList{"grok.txt withdrawn", "marked.txt withdrawn"}));
+        }
     }
 
     // An agent working in its own pane (not a task's worker, nor the

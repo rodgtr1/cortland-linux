@@ -222,7 +222,8 @@ approval::Ruling ApprovalDesk::decideFor(const QString& paneId, const QString& p
 }
 
 int ApprovalDesk::request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,
-                          Completion completion, bool mustAsk, const QString& callerPane) {
+                          Completion completion, bool mustAsk, const QString& callerPane,
+                          std::function<void()> unanswered) {
     const approval::Ruling ruling = mustAsk ? approval::Ruling{approval::Decision::Ask, approval::Reason::Ambiguous, {}}
                                             : decideFor(paneId, path, callerPane);
     if (ruling.decision == approval::Decision::Allow) {
@@ -235,7 +236,7 @@ int ApprovalDesk::request(const QString& paneId, const QString& path, const QStr
     m_entries.append({id, paneId, path, oldText, newText,
                       ruling.reason == approval::Reason::Ambiguous || ruling.reason == approval::Reason::AlwaysAsk,
                       ruling.reason, ruling.project, callerPane,
-                      std::move(completion)});
+                      std::move(completion), std::move(unanswered)});
     emit decision(id, paneId, path, "pending");
     if (!paneId.isEmpty() && !hadParked) emit parkedChanged(paneId, true);
     emit pendingChanged();
@@ -312,7 +313,21 @@ void ApprovalDesk::withdraw(int id) {
 
 void ApprovalDesk::drainAll() {
     if (m_remoteMode) return;
+    withdrawUndecided();
     while (!m_entries.isEmpty()) finish(0, !m_entries.first().alwaysAsk);
+}
+
+void ApprovalDesk::withdrawUndecided() {
+    if (m_remoteMode) return;
+    for (qsizetype i = 0; i < m_entries.size();) {
+        if (!m_entries[i].unanswered) {
+            ++i;
+            continue;
+        }
+        const auto unanswered = m_entries[i].unanswered;
+        withdraw(m_entries[i].id);
+        unanswered();
+    }
 }
 
 int ApprovalDesk::countForPane(const QString& paneId) const {

@@ -1,6 +1,7 @@
 #include "agentinstaller.h"
 
 #include "agenthooks.h"
+#include "grokgate.h"
 #include "portableruntime.h"
 
 #include <QCoreApplication>
@@ -617,7 +618,8 @@ QString helperSignature(const QString& command) {
 QSet<QString> ownedHooks(const QString& agent) {
     QSet<QString> out;
     if (agent == QLatin1String("grok")) {
-        out << QStringLiteral("Stop\tcortland-telemetry grok") << QStringLiteral("SessionStart\tcortland-telemetry grok");
+        out << QStringLiteral("Stop\tcortland-telemetry grok") << QStringLiteral("SessionStart\tcortland-telemetry grok")
+            << QStringLiteral("PreToolUse\tcortland-agent-status") + grokgate::kArguments;
         for (const agenthooks::StatusHook& h : agenthooks::grokStatusHooks())
             out << QStringLiteral("%1\tcortland-agent-status %2 grok").arg(QLatin1String(h.event), QLatin1String(h.state));
         return out;
@@ -930,6 +932,13 @@ void AgentInstaller::planGrokRemoval(RemovalPlan& plan) const {
     for (const QString& event : hooks.keys()) {
         ours = ours && hooks.value(event).isArray();
         for (const QJsonValue& group : hooks.value(event).toArray()) {
+            const QJsonArray handlers = group.toObject().value("hooks").toArray();
+            const QString first = handlers.first().toObject().value("command").toString();
+            if (event == "PreToolUse" && first.endsWith(grokgate::kArguments) && isOwnedHook("grok", event, first) &&
+                group.toObject() == grokgate::group(first.chopped(grokgate::kArguments.size()))) {
+                events << event;
+                continue;
+            }
             ours = ours && onlyKeys(group, {"hooks"}) && group.toObject().value("hooks").isArray();
             for (const QJsonValue& h : group.toObject().value("hooks").toArray()) {
                 ours = ours && onlyKeys(h, {"command", "type"}) && h.toObject().value("type") == QLatin1String("command") &&

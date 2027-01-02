@@ -1,15 +1,17 @@
 // cortland-agent-status: called by agent hooks (Claude Code, Codex, Pi, agy, Grok)
 // to tell Cortland what the agent is doing, and (`edit-gate`) to route a Claude
-// Code or agy file edit through Cortland's approval desk. `busy` also tells an
+// Code, agy or Grok file edit through Cortland's approval desk. `busy` also tells an
 // agent whose person asked for proof how to send it. A report also says what
 // the agent is doing, as one of a few kinds (src/agentactivity.h): never the
 // command or the path. docs/protocol.md §5–7.
 //
 // A hook must never disrupt the agent: every failure exits 0 silently, and
 // the edit gate prints nothing when it can't get a decision, so the agent
-// falls back to its own permission prompt.
+// falls back to its own permission prompt. Grok in ask mode has that prompt
+// turned off for edits, so there the gate says to show it (protocol §6.5).
 
 #include "../src/agentactivity.h"
+#include "../src/grokgate.h"
 #include "../src/grokpayload.h"
 #include "../src/pathutil.h"
 #include "../src/proofask.h"
@@ -27,6 +29,7 @@
 #include <csignal>
 #include <cstdio>
 #include <fcntl.h>
+#include <optional>
 #include <unistd.h>
 
 namespace {
@@ -34,6 +37,9 @@ namespace {
 constexpr int kProtocolVersion = 2;
 constexpr int kProofAskMs = 1000;  // for Cortland's answers about the pane, all told
 constexpr qsizetype kMaxBodyBytes = 4 * 1024 * 1024;
+// How long Grok's gate waits for the person, from its start: Grok kills it at
+// grokgate::kTimeoutSeconds, and then denies the edit.
+constexpr int kGrokGateMs = (grokgate::kTimeoutSeconds - 10) * 1000;
 
 QByteArray readStdin() {
     // Hooks always pipe their payload; a terminal here means someone ran this
@@ -245,8 +251,8 @@ int runStatus(const QString& arg, bool grok) {
 
 QString expandTilde(const QString& p) { return pathutil::expandHome(p); }
 
-// One proposed edit in agent-neutral terms. Claude Code and agy name the
-// same things differently (protocol §6.1, §7.5).
+// One proposed edit in agent-neutral terms. Claude Code, agy and Grok name the
+// same things differently (protocol §6.1, §7.5, §7.6).
 struct Proposal {
     QString path;
     bool write = false;    // the whole file is replaced with `content`
@@ -303,28 +309,57 @@ Proposal agyProposal(const QJsonObject& payload) {
     return p;
 }
 
-void printDecision(bool agy, bool accepted, const QString& reason) {
-    // Claude Code wants hookSpecificOutput; agy a bare decision.
+// Grok: Claude's field names with its own tool names. Its other edit tools
+// (hashline_edit, and StrReplace, Write, EditNotebook and Delete of its Cursor
+// agent) have other fields, and no card.
+Proposal grokProposal(const QJsonObject& payload) {
+    if (payload.value("toolInputTruncated").toBool()) return {};
+    const QString tool = payload.value("tool_name").toString();
+    const QJsonObject input = payload.value("tool_input").toObject();
+    // Grok opens the path without the quotes and spaces around it, so the card
+    // would name another file.
+    const QString path = input.value("file_path").toString();
+    const auto stray = [](QChar c) { return c.isSpace() || c == u'"' || c == u'\'' || c == u'`'; };
+    if (path.isEmpty() || stray(path.front()) || stray(path.back())) return {};
+    QJsonObject call = payload;
+    if (tool == "search_replace") call["tool_name"] = "Edit";
+    else if (tool == "write") call["tool_name"] = "Write";
+    else return {};
+    return claudeProposal(call);
+}
+
+void printDecision(bool bare, bool accepted, const QString& reason) {
+    // Claude Code wants hookSpecificOutput; agy and Grok a bare decision.
     const QJsonObject decision =
-        agy ? QJsonObject{{"decision", accepted ? "allow" : "deny"}, {"reason", reason}}
-            : QJsonObject{{"hookSpecificOutput", QJsonObject{{"hookEventName", "PreToolUse"},
-                                                             {"permissionDecision", accepted ? "allow" : "deny"},
-                                                             {"permissionDecisionReason", reason}}}};
+        bare ? QJsonObject{{"decision", accepted ? "allow" : "deny"}, {"reason", reason}}
+             : QJsonObject{{"hookSpecificOutput", QJsonObject{{"hookEventName", "PreToolUse"},
+                                                              {"permissionDecision", accepted ? "allow" : "deny"},
+                                                              {"permissionDecisionReason", reason}}}};
     printLine(decision);
 }
 
-int runEditGate(bool grok) {
-    const QJsonObject payload = QJsonDocument::fromJson(readStdin()).object();
-    if (grok != grokpayload::is(payload)) return 0;  // as in runStatus
+// No decision from Cortland: why, for a prompt of Grok's own.
+std::nullopt_t undecided(QString* why, const QString& reason) {
+    *why = reason;
+    return std::nullopt;
+}
+
+struct Verdict {
+    bool accepted = false;
+    QString reason;
+};
+
+// The person's answer about the edit in `payload`, or nothing and why not.
+std::optional<Verdict> reviewEdit(const QJsonObject& payload, bool grok, bool mustAsk, int timeoutMs, QString* why) {
     // agy's payload is camelCase and carries the call as toolCall.
-    const bool agy = payload.value("toolCall").isObject();
-    const Proposal proposal = agy ? agyProposal(payload) : claudeProposal(payload);
-    if (!proposal.valid) return 0;
+    const bool agy = !grok && payload.value("toolCall").isObject();
+    const Proposal proposal = grok ? grokProposal(payload) : agy ? agyProposal(payload) : claudeProposal(payload);
+    if (!proposal.valid) return undecided(why, QStringLiteral("Cortland has no review card for this kind of change."));
     QString path = expandTilde(proposal.path);
-    if (path.isEmpty()) return 0;
+    if (path.isEmpty()) return undecided(why, QStringLiteral("Cortland couldn't tell which file this changes."));
     if (!path.startsWith('/')) {
         const QString cwd = payload.value("cwd").toString();
-        if (!cwd.startsWith('/')) return 0;
+        if (!cwd.startsWith('/')) return undecided(why, QStringLiteral("Cortland couldn't tell which file this changes."));
         path = QDir(cwd).filePath(path);
     }
 
@@ -332,41 +367,72 @@ int runEditGate(bool grok) {
     QFile file(path);
     // agy refuses a write over an existing file without Overwrite; nothing to
     // review there.
-    if (proposal.mustNotExist && file.exists()) return 0;
+    if (proposal.mustNotExist && file.exists()) return undecided(why, {});
     if (file.exists()) {
-        if (file.size() > kMaxBodyBytes || !file.open(QIODevice::ReadOnly)) return 0;
+        if (file.size() > kMaxBodyBytes) return undecided(why, QStringLiteral("The file is too large to review in Cortland."));
+        if (!file.open(QIODevice::ReadOnly)) return undecided(why, QStringLiteral("Cortland couldn't read the file."));
         const QByteArray data = file.readAll();
         // Anything that isn't UTF-8 is treated as binary and left to the agent.
         QStringDecoder decode(QStringDecoder::Utf8);
         oldText = decode(data);
-        if (decode.hasError()) return 0;
+        if (decode.hasError()) return undecided(why, QStringLiteral("The file isn't text, so Cortland can't show the change."));
     }
 
     QString newText;
     if (proposal.write) {
         newText = proposal.content;
     } else {
-        if (proposal.from.isEmpty() || !oldText.contains(proposal.from)) return 0;
+        if (proposal.from.isEmpty() || !oldText.contains(proposal.from))
+            return undecided(why, QStringLiteral("Cortland didn't find the text to replace in the file."));
         newText = oldText;
         if (proposal.replaceAll) newText.replace(proposal.from, proposal.to);
         else newText.replace(newText.indexOf(proposal.from), proposal.from.size(), proposal.to);
     }
-    if (oldText == newText || (oldText.isEmpty() && newText.isEmpty()) || newText.toUtf8().size() > kMaxBodyBytes)
-        return 0;
+    if (oldText == newText) return undecided(why, QStringLiteral("Cortland sees no change to review."));
+    if (newText.toUtf8().size() > kMaxBodyBytes) return undecided(why, QStringLiteral("The file is too large to review in Cortland."));
 
     QJsonObject request{{"action", "show_diff"}, {"path", path}, {"old", oldText}, {"new", newText}};
     const QString pane = qEnvironmentVariable("CORTLAND_PANE_ID");
     if (!pane.isEmpty()) request["pane_id"] = pane;
-    const auto response = ipc::send(request);
-    if (!response || !response->value("ok").toBool() || !response->value("accepted").isBool()) return 0;
+    if (mustAsk) request["must_review"] = true;  // not accepted for nobody as Cortland closes
+    std::optional<QJsonObject> response;
+    if (grok) {
+        const auto outcome = ipc::waitForLine(request, timeoutMs, [&](const QByteArray& line) {
+            response = QJsonDocument::fromJson(line).object();
+            return true;
+        });
+        if (outcome == ipc::WaitOutcome::TimedOut) return undecided(why, QStringLiteral("Nobody answered in Cortland in time."));
+    } else {
+        response = ipc::send(request);
+    }
+    if (!response) return undecided(why, QStringLiteral("Cortland didn't answer."));
+    if (!response->value("ok").toBool() || !response->value("accepted").isBool())
+        return undecided(why, QStringLiteral("Cortland couldn't review this change."));
 
-    const bool accepted = response->value("accepted").toBool();
-    const QString reason =
-        accepted ? QStringLiteral("Approved in Cortland")
-                 : QStringLiteral("The user rejected this edit to %1 in Cortland's review panel. Ask the user how "
-                                  "to proceed instead of retrying the same edit.")
-                       .arg(QFileInfo(path).fileName());
-    printDecision(agy, accepted, reason);
+    if (response->value("accepted").toBool()) return Verdict{true, QStringLiteral("Approved in Cortland")};
+    return Verdict{false, QStringLiteral("The user rejected this edit to %1 in Cortland's review panel. Ask the user how "
+                                         "to proceed instead of retrying the same edit.")
+                              .arg(QFileInfo(path).fileName())};
+}
+
+int runEditGate(bool grok) {
+    QElapsedTimer clock;
+    clock.start();
+    const QJsonObject payload = QJsonDocument::fromJson(readStdin()).object();
+    // Grok's own prompt for edits is off (`--allow Edit`): with no decision the
+    // edit would run, so the gate has Grok ask.
+    const bool mustAsk = grok && qEnvironmentVariable("CORTLAND_GROK_EDIT_GATE") == "ask";
+    std::optional<Verdict> verdict;
+    QString why = QStringLiteral("Cortland didn't understand this change.");
+    if (grok == grokpayload::is(payload)) {  // as in runStatus
+        // Tests can't wait ten minutes; it never gets longer.
+        bool given = false;
+        const int shorter = qEnvironmentVariableIntValue("CORTLAND_GROK_GATE_MS", &given);
+        const int budget = given && shorter > 0 ? qMin(shorter, kGrokGateMs) : kGrokGateMs;
+        verdict = reviewEdit(payload, grok, mustAsk, int(qMax<qint64>(0, budget - clock.elapsed())), &why);
+    }
+    if (verdict) printDecision(grok || payload.value("toolCall").isObject(), verdict->accepted, verdict->reason);
+    else if (mustAsk) printLine({{"decision", "ask"}, {"reason", why}});
     return 0;
 }
 
@@ -379,6 +445,8 @@ int main(int argc, char** argv) {
     const bool grok = argc > 2 && qstrcmp(argv[2], "grok") == 0;
     // A nested agent's edits are gated too: only its status isn't the pane's.
     if (arg == "edit-gate") return runEditGate(grok);
+    // For the grok launchers, which turn Grok's own prompt off if this is 0.
+    if (arg == "gate-installed") return grok && grokgate::installed(qEnvironmentVariable("HOME")) ? 0 : 1;
     // For Pi's extension, which writes its status to the terminal itself.
     if (arg == "nested") {
         fputs(isNested() ? "yes\n" : "no\n", stdout);

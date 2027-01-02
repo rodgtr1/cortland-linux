@@ -3414,7 +3414,9 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         QPointer<IpcConnection> conn(c);
         const int id = m_desk->request(scope, path, oldText, newText, [conn](bool accepted) {
             if (conn) conn->reply({{"ok", true}, {"accepted", accepted}});
-        }, approval::isAmbiguous(raw), callerPaneId);
+        }, approval::isAmbiguous(raw), callerPaneId, r.value("must_review").toBool() ? std::function<void()>([conn] {
+            if (conn) conn->reply(fail("Cortland closed before anyone answered"));
+        }) : nullptr);
         if (id > 0 && conn) {
             // Parked: answer when a person decides, or drop the entry if the
             // hook process dies first.

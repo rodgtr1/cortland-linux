@@ -394,6 +394,7 @@ This is both the edit-approval request and the "open a file" command.
 | `old` | string | **yes** | Current file body. May be `""`. |
 | `new` | string | **yes** | Proposed body. May be `""`. |
 | `pane_id` | string | no | If it doesn't parse as a UUID it is **ignored silently** (the request is treated as unscoped), not rejected. It scopes "approve & remember" grants and worktree auto-approve to that pane. It also sets the pane's state to `ready` while the request is parked. |
+| `must_review` | bool | no | **[linux]** `true`: if Cortland closes while the request is parked, don't answer it for the person (below). Otherwise it changes nothing. Sent by Grok's edit gate in `ask` mode (§6.5). |
 
 Behavior:
 
@@ -437,6 +438,10 @@ Behavior:
      `working`. See §6.3 for an important caveat about half-close.
    - **Window closes while requests are queued:** every entry is resolved.
      Normal paths get `accepted:true`. `always_ask` paths get `accepted:false`.
+     **[linux]** A request with `must_review`, whatever its path, gets
+     `{"ok":false,"error":…}` and the event `withdrawn`. When `cortlandd` stops
+     or hands over to a new one, those get the same answer; the others'
+     connections just close.
 
 There is no server-side timeout. The client's timeout is the only bound
 (600 s for the Claude hook and for Pi).
@@ -1365,7 +1370,7 @@ bound. When it expires, Claude kills the hook and falls back to its own prompt.
   clients keep their requests parked.
 - **The window closes while requests are queued.** Normal paths resolve
   `accepted:true` (fail open). `always_ask` paths resolve `accepted:false`
-  (fail closed).
+  (fail closed). **[linux]** Requests with `must_review` get an error (§3.3).
 - **Cortland isn't running, or the socket isn't reachable.** The client gets
   no response and both clients fail open.
 - **Timeouts.** The server has none. Claude's hook timeout is 600 s and Pi's
@@ -1388,6 +1393,42 @@ refuses it anyway. The reply is one line:
 ```
 
 Empty output is the fail-open path: agy's own permission flow decides.
+
+### 6.5 Grok: `cortland-agent-status edit-gate grok`
+
+**[linux]** The same command as §6.1, with `grok` (§7.6). It gates
+`search_replace` (`file_path`, `old_string`, `new_string`, `replace_all`) and
+`write` (`file_path`, `content`), as §6.1's Edit and Write, and replies as §6.4
+does:
+
+```json
+{"decision":"allow","reason":"Approved in Cortland"}
+{"decision":"deny","reason":"The user rejected this edit to a.txt in Cortland's review panel. Ask the user how to proceed instead of retrying the same edit."}
+```
+
+To Grok, a hook's `allow` only means "not blocked": it still shows its own
+prompt. So that an edit is answered once, the launchers turn that prompt off
+with `--allow Edit` (§7.6), and then **silence lets the edit through**. In `ask`
+mode they also set `CORTLAND_GROK_EDIT_GATE=ask`, and with it the gate replies
+whenever it has no decision, and Grok shows its prompt with the reason:
+
+```json
+{"decision":"ask","reason":"The file is too large to review in Cortland."}
+```
+
+| No decision | |
+|---|---|
+| Cortland | not reachable, gone before answering, or refused the request |
+| The file | not UTF-8, over 4 MiB before or after, or unreadable |
+| The edit | `old_string` empty or not in the file, or nothing changes |
+| The input | not understood, `toolInputTruncated` is true, or the path has spaces or quotes around it (Grok drops them, so the card would name another file) |
+| Another tool | `hashline_edit`, and `Delete`, `StrReplace`, `Write` and `EditNotebook` of Grok's Cursor agent: no card shows these |
+| Time | no answer 590 s after the gate started, just before Grok's 600 s timeout. The card is withdrawn. |
+
+Without the variable the gate prints nothing in all of these, so `auto`,
+`bypass` and a Grok outside Cortland aren't interrupted. With it, the request
+carries `must_review` (§3.3), so a closing Cortland doesn't approve the edit. The hook sets
+`failClosed`, so a gate that crashes or is killed denies the edit.
 
 ---
 
@@ -1501,6 +1542,8 @@ installer installs it. Before its own confirmation dialog for a dangerous
 
 - **argv[1]:**
   - `edit-gate` runs §6.1.
+  - `gate-installed` **[linux]**, with `grok`, prints nothing and exits 0 if
+    Grok will run Cortland's edit gate, else 1 (§7.6).
   - `nested` **[linux]** prints `yes` if the agent that runs it is inside
     another agent in the pane (§5.3), else `no`, and reports nothing.
   - Any token from §5.2 is accepted, matched case-insensitively.
@@ -1660,8 +1703,8 @@ Code's format. Cortland owns one file there, `cortland.json`, and its skills in
 `trusted_folders.toml`). Detection is `~/.grok/`. A `GROK_HOME` elsewhere isn't
 supported. Checked against Grok 1.0.116.
 
-Each entry is `{"hooks":[{"type":"command","command":"<cmd>"}]}`, with no
-matcher or timeout:
+Each entry but the edit gate's is
+`{"hooks":[{"type":"command","command":"<cmd>"}]}`, with no matcher or timeout:
 
 | Event | Command | What is reported |
 |---|---|---|
@@ -1673,7 +1716,43 @@ matcher or timeout:
 | `SessionEnd` | `<bin>/cortland-agent-status idle grok` | `idle` |
 
 `Stop` and `SessionStart` also run `<bin>/cortland-telemetry grok` (below).
-There is no edit gate yet.
+
+**The edit gate** (§6.5) is one more `PreToolUse` group:
+
+```json
+{"matcher": "Edit|Write|Delete", "hooks": [{"type": "command",
+ "command": "<bin>/cortland-agent-status edit-gate grok", "timeout": 600, "failClosed": true}]}
+```
+
+`Edit` and `Write` match every edit tool Grok has. `Delete`, a tool of its
+Cursor agent, is there because `--allow Edit` lets it run too.
+
+**Approval modes** (the `grok()` wrapper and the `grok` worker shim):
+
+| Cortland mode | grok arguments |
+|---|---|
+| `ask`, edit gate installed | `--permission-mode default --allow Edit`, with `CORTLAND_GROK_EDIT_GATE=ask` |
+| `ask`, not installed | `--permission-mode default` (Grok asks by itself) |
+| `auto` | `--permission-mode default --allow Edit` (`acceptEdits` still asks before edits) |
+| `review` | `--permission-mode auto` |
+| `bypass` | `--always-approve` |
+
+The arguments stay as given when one is `--permission-mode`, `--always-approve`
+or `--yolo`, or the first is a subcommand of Grok's.
+
+The launchers ask at each start whether the gate is installed: they run the
+helper that the hook names as `cortland-agent-status gate-installed grok`, which
+exits 0 if it is. It isn't when:
+
+- `cortland.json` doesn't have the group exactly as above, or its helper isn't
+  executable.
+- `GROK_HOME` names another folder.
+- `~/.grok/disabled-hooks`, where Grok's `/hooks` keeps what was turned off,
+  names a `PreToolUse` hook of `cortland.json`.
+- An organization lets only its own hooks run: `allow_managed_hooks_only` (or
+  `allowManagedHooksOnly`) is in `requirements.toml` or `managed_config.toml`,
+  in `/etc/grok` or `~/.grok`, or in `/etc/claude-code/managed-settings.json`.
+- One of those files can't be read.
 
 **Usage.** The transcript in the payload is the session's `updates.jsonl`, a
 JSON object per line at `params.update`, with `signals.json` beside it:
@@ -1705,7 +1784,7 @@ whose payload names none.
 someone with both integrations has two Cortland hooks for each event. Only the
 one that says `grok` reports. Every helper, the edit gate included, exits 0
 silently when `grok` is missing on a Grok payload, or present on another
-agent's. A Grok payload is known by `hookEventName`, which Grok writes in snake
+agent's (the edit gate still answers `ask` there when it must, §6.5). A Grok payload is known by `hookEventName`, which Grok writes in snake
 case (`pre_tool_use`) beside Claude Code's `hook_event_name`; agy's is
 `PreToolUse`, and the others send none.
 
@@ -1804,7 +1883,7 @@ terminal library's default environment:
 | `CORTLAND_SOCKET_PATH` | `$HOME/.config/cortland/cortland.sock` | All clients |
 | `CORTLAND_APPROVAL_MODE` | Always `ask`. This is the fail-closed fallback. | Shell wrappers and shims |
 | `CORTLAND_APPROVAL_MODE_FILE` | `$HOME/.config/cortland/approval-mode`, a file holding one word (`ask`, `auto`, `review`, `bypass`), mode `0600` | Shell wrappers and shims read it every time an agent starts. |
-| `CORTLAND_SHIM_DIR` | `$HOME/.config/cortland/shims` (holds `claude`, `codex`, and `agy` shims, mode `0755`) | The worker launch script prepends it to `PATH`. |
+| `CORTLAND_SHIM_DIR` | `$HOME/.config/cortland/shims` (holds `claude`, `codex`, `agy`, and `grok` shims, mode `0755`) | The worker launch script prepends it to `PATH`. |
 | `CORTLAND_PROOF_DIR` | **[linux]** The pane's proof folder, `$XDG_RUNTIME_DIR/cortland/proof/<pane id>` (else under the cache folder, or on a managed remote host `~/.local/share/cortland/remote/shell/proof/`; `/tmp/cortland-proof-<uid>/` if that's inside a repository), mode `0700`, made before the pane starts and mounted at the same path in a sandboxed pane. Empty if it can't be made. `cortlandd` deletes one unused for a week. | Agents building proof; the `codex` wrapper and shims |
 | `CORTLAND_ACTIVE_APPROVAL_REVIEWER` | `auto_review` or `user`. Set **only** for a `command` worker whose program is `codex` and whose argv Cortland injects approval flags into (§8.3). | `cortland-agent-status` (`ready` becomes `gated`) |
 
@@ -1822,6 +1901,9 @@ Variables the shell integration and shims set themselves (not the app):
 - `__CORTLAND_COMMAND_RAN`, internal
 - `CORTLAND_ACTIVE_APPROVAL_REVIEWER`, set by the `codex()` wrapper or shim
   for each launch: `user` normally, `auto_review` in `review` mode
+- **[linux]** `CORTLAND_GROK_EDIT_GATE`, set by the `grok()` wrapper or shim for
+  each launch: `ask` in `ask` mode with the edit gate installed, else empty
+  (§6.5)
 
 ### 8.2 How the pane process is started
 
