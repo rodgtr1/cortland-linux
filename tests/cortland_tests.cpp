@@ -115,6 +115,7 @@
 #include "translator.h"
 #include "gitguard.h"
 #include "gitpanelmodel.h"
+#include "weblink.h"
 #include "worktrees.h"
 #include "integrations.h"
 #include "singleinstance.h"
@@ -1560,6 +1561,40 @@ struct KeptRig {
         return out;
     }
     static QString rowId(const QJsonObject& entry) { return "kept:" + entry.value("id").toString(); }
+};
+
+// open_url (weblink.h). Nothing here reaches a browser: a list stands in.
+struct LinkRig {
+    Automation automation;
+    QList<QUrl> opened;
+    bool browser = true;
+    static constexpr const char* kPane = "44444444-4444-4444-8444-4444444444a1";
+
+    LinkRig() {
+        automation.setLinkOpener([this](const QUrl& url) {
+            opened << url;
+            return browser;
+        });
+    }
+    // A headless worker's sandbox, as cortlandd tells the window of it.
+    void sandbox(const QJsonObject& more = {}) {
+        QJsonObject meta{{"headless", true}, {"sandbox", true}, {"sandboxRoot", "/work"}};
+        for (auto it = more.begin(); it != more.end(); ++it) meta[it.key()] = it.value();
+        automation.applyDaemonSnapshot(
+            {{"sessions", QJsonObject{{"s1", QJsonObject{{"paneId", kPane}, {"headless", true}, {"meta", meta}}}}}});
+    }
+    // The error it answers with, empty when it opened.
+    QString ask(const QJsonObject& request, bool restricted = false, const QString& from = {}, qint64 pid = 0) {
+        QJsonObject reply;
+        auto* c = new IpcConnection([&](const QJsonObject& r) { reply = r; }, &automation);
+        c->setRestricted(restricted);
+        c->setForwardedPane(from);
+        c->setPeerPid(pid);
+        automation.handle(c, QJsonDocument(request).toJson(QJsonDocument::Compact));
+        return reply.value("ok").toBool() ? QString() : reply.value("error").toString("no answer");
+    }
+    QString open(const QString& link) { return ask({{"action", "open_url"}, {"url", link}}); }
+    QString openBoxed(const QString& link) { return ask({{"action", "open_url"}, {"url", link}}, true, kPane); }
 };
 
 class CortlandTests : public QObject {
@@ -17047,6 +17082,270 @@ private slots:
         QCOMPARE(split.size(), 1);
         QVERIFY(!QFileInfo::exists(worktree::pathForBranch("queue/q2-other", repo)));
         QVERIFY(!QFileInfo::exists(ran));
+    }
+
+    void openUrlOpensWebLinks() {
+        LinkRig rig;
+        rig.sandbox();
+        const QString longest = "https://example.com/" + QString(weblink::kMaxBytes - 20, 'a');
+        QCOMPARE(longest.toUtf8().size(), 8192);
+        for (const QString& link : QStringList{"http://example.com", "https://example.com/a?b=c&d=%20#e", "HTTPS://Example.com:8443/",
+                                               "http://127.0.0.1:3000/", "http://[::1]:3000/",
+                                               "https://example.com/@user?to=a@b.test&x=https://y.test",
+                                               "https://example.com:0/", "https://example.com:65535/", longest}) {
+            rig.opened.clear();
+            QVERIFY2(rig.open(link).isEmpty(), qPrintable(link));
+            QVERIFY2(rig.openBoxed(link).isEmpty(), qPrintable(link));
+            QCOMPARE(rig.opened, (QList<QUrl>{QUrl(link, QUrl::StrictMode), QUrl(link, QUrl::StrictMode)}));
+        }
+        rig.opened.clear();
+        QCOMPARE(rig.open("HTTPS://Example.com:8443/"), QString());
+        QCOMPARE(rig.opened.first().toEncoded(), QByteArray("https://example.com:8443/"));
+    }
+
+    void openUrlRefusesEverythingElse() {
+        LinkRig rig;
+        rig.sandbox();
+        const QString tooLong = "https://example.com/" + QString(weblink::kMaxBytes - 19, 'a');
+        QCOMPARE(tooLong.toUtf8().size(), 8193);
+        // Fewer characters than the limit, more bytes.
+        const QString wide = "https://example.com/" + QString(5000, QChar(0xe9));
+        const QStringList links{
+            "", "example.com", "/etc/hosts", "~/file", "file:///etc/hosts", "file://localhost/etc/hosts", "FILE:///etc/hosts",
+            "mailto:a@example.com", "x-apple.systempreferences:com.apple.preference", "ssh://example.com", "javascript:alert(1)",
+            "http:", "https://", "https:///etc/hosts", "https:/example.com", "https:example.com", "https://?q", "https://:443/",
+            "https://user@example.com", "https://user:pw@example.com", "https://:pw@example.com", "https://@example.com",
+            "https://example.com\\@evil.test/", "https://example.com\\.evil.test/",
+            "https://example.com/\n", "https://exa\tmple.com/", QString("https://example.com/") + QChar(0x7f),
+            QString("https://example.com/") + QChar(0), QString("https://example.com/") + QChar(0x85),
+            " https://example.com", "-a https://example.com", "https://example.com:99999/", "https://example.com:65536/",
+            "https://example.com%40evil.test/", "https://example.com%2fevil.test/", tooLong, wide};
+        const QString refusal = "Only web links can be opened: http or https with a host, no user name or password, no control "
+                                "characters, and at most 8192 bytes";
+        for (const QString& link : links) {
+            QVERIFY2(rig.open(link) == refusal, qPrintable(link.left(80) + ": " + rig.open(link)));
+            QCOMPARE(rig.openBoxed(link), refusal);
+        }
+        const QString invalid = "Invalid arguments for command: open_url";
+        QCOMPARE(rig.ask({{"action", "open_url"}}), invalid);
+        QCOMPARE(rig.ask({{"action", "open_url"}, {"url", 5}}), invalid);
+        QCOMPARE(rig.ask({{"action", "open_url"}, {"url", QJsonValue()}}), invalid);
+        QCOMPARE(rig.opened.size(), 0);
+    }
+
+    void openUrlGoesOnlyWhereThePanesNetworkDoes() {
+        LinkRig rig;
+        rig.sandbox({{"sandboxAllowNetwork", false}});
+        QCOMPARE(rig.openBoxed("https://example.com"), QString("Not allowed from an offline pane: open_url"));
+        rig.sandbox({{"sandboxAllowNetwork", false}, {"sandboxHosts", QJsonArray{"example.com"}}});
+        QCOMPARE(rig.openBoxed("https://example.com"), QString("Not allowed from an offline pane: open_url"));
+        QCOMPARE(rig.opened.size(), 0);
+
+        rig.sandbox({{"sandboxHosts", QJsonArray{"example.com", "*.a.test:8443", "plain.test:80"}}});
+        const QStringList allowed{"https://example.com/x", "https://EXAMPLE.com:443/", "https://b.a.test:8443/",
+                                  "http://plain.test/", "http://example.com:443/"};
+        for (const QString& link : allowed) QVERIFY2(rig.openBoxed(link).isEmpty(), qPrintable(link));
+        QCOMPARE(rig.opened.size(), allowed.size());
+        rig.opened.clear();
+        const QList<QPair<QString, QString>> refused{
+            {"https://other.test/", "other.test:443"}, {"https://example.com.evil.test/", "example.com.evil.test:443"},
+            {"http://example.com/", "example.com:80"}, {"https://example.com:8443/", "example.com:8443"},
+            {"https://b.a.test/", "b.a.test:443"}, {"https://plain.test/", "plain.test:443"},
+            {"http://127.0.0.1/", "127.0.0.1:80"}, {"https://[::1]/", "[::1]:443"},
+            {"https://other.test/?https://example.com", "other.test:443"}, {"https://other.test#@example.com", "other.test:443"}};
+        for (const auto& [link, named] : refused)
+            QCOMPARE(rig.openBoxed(link), "Not allowed from this pane: its sandbox reaches only the hosts in allow_hosts, and " +
+                                              named + " isn't one");
+        rig.sandbox({{"sandboxHosts", QJsonArray{}}});
+        QVERIFY(!rig.openBoxed("https://example.com").isEmpty());
+        // What the request says of its pane or sandbox counts for nothing.
+        QVERIFY(!rig.ask({{"action", "open_url"}, {"url", "https://example.com"}, {"sandbox_network", true}, {"sandbox", false},
+                          {"pane_id", "44444444-4444-4444-8444-4444444444ff"}}, true, LinkRig::kPane).isEmpty());
+        QCOMPARE(rig.opened.size(), 0);
+
+        // Not found: no pane named, or one this window doesn't know, or not a sandboxed one.
+        const QString unknown = "Not allowed from a sandboxed pane Cortland can't find: open_url";
+        const QJsonObject ask{{"action", "open_url"}, {"url", "https://example.com"}, {"pane_id", LinkRig::kPane}};
+        rig.sandbox();
+        QCOMPARE(rig.ask(ask, true), unknown);
+        QCOMPARE(rig.ask(ask, true, "44444444-4444-4444-8444-4444444444ff"), unknown);
+        rig.sandbox({{"sandbox", false}});
+        QCOMPARE(rig.ask(ask, true, LinkRig::kPane), unknown);
+        QCOMPARE(rig.opened.size(), 0);
+    }
+
+    // A pane in this window is found by its process, on either socket.
+    void openUrlFindsTheCallersPane() {
+        struct TestTerminalView : TerminalView {
+            using TerminalView::classBegin;
+            using TerminalView::componentComplete;
+        };
+        QTemporaryDir dir;
+        const QByteArray oldHome = qgetenv("HOME");
+        QVERIFY(QDir().mkpath(dir.filePath("home")) && QDir().mkpath(dir.filePath("proj")));
+        qputenv("HOME", dir.filePath("home").toLocal8Bit());
+        write(dir.filePath("bwrap"), "#!/bin/sh\nexec sleep 120\n");
+        QFile::setPermissions(dir.filePath("bwrap"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        Sandbox::setBwrapPathOverride(dir.filePath("bwrap"));
+        const auto restore = qScopeGuard([&] {
+            qputenv("HOME", oldHome);
+            Sandbox::setBwrapPathOverride({});
+        });
+        LinkRig rig;
+        TestTerminalView offline, open;
+        int n = 0;
+        for (TestTerminalView* v : {&offline, &open}) {
+            v->classBegin();
+            v->setPaneId(QStringLiteral("44444444-4444-4444-8444-4444444444b%1").arg(++n));
+            v->setSize(QSizeF(800, 500));
+            v->setProperty("shellProgram", QStringLiteral("/bin/sh"));
+            v->setProperty("shellIntegration", false);
+            v->setSandboxed(true);
+            v->setSandboxAllowNetwork(v == &open);
+            v->setWorkingDirectory(dir.filePath("proj"));
+            v->componentComplete();
+            rig.automation.registerPane(v);
+            QTRY_VERIFY_WITH_TIMEOUT(v->processId() > 0, 10000);
+        }
+        const QJsonObject ask{{"action", "open_url"}, {"url", "https://example.com/"}};
+        for (bool restricted : {true, false}) {
+            QCOMPARE(rig.ask(ask, restricted, {}, offline.processId()), QString("Not allowed from an offline pane: open_url"));
+            QCOMPARE(rig.ask(ask, restricted, {}, open.processId()), QString());
+        }
+        QCOMPARE(rig.opened.size(), 2);
+    }
+
+    void openUrlSaysWhyItCouldnt() {
+        LinkRig rig;
+        rig.browser = false;
+        QCOMPARE(rig.open("https://example.com"), QString("Couldn't open the link: no web browser could be started."));
+        QCOMPARE(rig.opened.size(), 1);
+        rig.automation.setLinkOpener({});
+        QCOMPARE(rig.open("https://example.com"), QString("Couldn't open the link: no web browser could be started."));
+
+        LinkRig remote;
+        remote.sandbox();
+        remote.automation.setRemoteHost("buildbox");
+        const QString refusal = "Not available in remote windows: the link is from a program on buildbox.";
+        QCOMPARE(remote.open("https://example.com"), refusal);
+        QCOMPARE(remote.openBoxed("https://example.com"), refusal);
+        QCOMPARE(remote.opened.size(), 0);
+    }
+
+    // What sandboxed panes run in place of xdg-open, with a stand-in cortland-ctl.
+    void linkOpenerPassesOnOnlyWebLinks() {
+        QTemporaryDir dir;
+        const auto reset = qScopeGuard([] { shellintegration::setBaseDirectory({}); });
+        shellintegration::setBaseDirectory(dir.filePath("base"));
+        shellintegration::install();
+        const QString script = shellintegration::linkOpener(), log = dir.filePath("log");
+        QCOMPARE(QFileInfo(script).path(), shellintegration::directory());
+        QVERIFY(QFileInfo(script).isExecutable());
+        QVERIFY(QDir().mkpath(dir.filePath("bin")) && QDir().mkpath(dir.filePath("none")) && QDir().mkpath(dir.filePath("shims")));
+        const QByteArray fake = "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" >> '" + log.toUtf8() + "'\nexit 7\n";
+        for (const char* at : {"bin/cortland-ctl", "shims/cortland-ctl"}) {
+            write(dir.filePath(at), fake);
+            QFile::setPermissions(dir.filePath(at), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        }
+        QByteArray err;
+        auto run = [&](const QStringList& args, const QString& path = "bin", const QString& shims = "none") {
+            QFile::remove(log);
+            QProcess p;
+            QProcessEnvironment env;
+            env.insert("PATH", dir.filePath(path));
+            env.insert("CORTLAND_SHIM_DIR", dir.filePath(shims));
+            p.setProcessEnvironment(env);
+            p.start(script, args);
+            if (!p.waitForFinished(10000) || p.exitStatus() != QProcess::NormalExit) return -1;
+            err = p.readAllStandardError();
+            return p.exitCode();
+        };
+        auto called = [&] {
+            QFile f(log);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        for (const QString& link : QStringList{"https://example.com/", "HTTP://example.com", "hTTps://example.com/$(touch x)?a b&c=`id`;'\"*"}) {
+            QCOMPARE(run({link}), 7);  // cortland-ctl's own status
+            QCOMPARE(called(), "2\nopen-url\n" + link + "\n");
+            QCOMPARE(err, QByteArray());
+        }
+        for (const QStringList& args : QList<QStringList>{{"/etc/hosts"}, {"file:///etc/hosts"}, {"mailto:a@example.com"}, {""},
+                                                          {"https://a.test", "https://b.test"}, {"--version"},
+                                                          {"--", "https://a.test"}, {}}) {
+            QCOMPARE(run(args), 1);
+            QCOMPARE(err, QByteArray("xdg-open: a sandboxed pane can open only web links (http and https). Open anything else "
+                                     "from an ordinary pane.\n"));
+            QCOMPARE(called(), QString());
+        }
+        QCOMPARE(run({"https://example.com/"}, "none"), 127);
+        QVERIFY2(err.contains("cortland-ctl: command not found"), err.constData());
+        // A managed remote host's, which isn't on PATH.
+        QCOMPARE(run({"https://example.com/"}, "none", "shims"), 7);
+    }
+
+    // Where the script goes in a sandbox, and whose BROWSER is used.
+    void sandboxedPanesGetTheLinkOpener() {
+        QTemporaryDir dir;
+        const QString base = QFileInfo(dir.path()).canonicalFilePath();
+        const QString home = base + "/home", ws = home + "/proj";
+        QVERIFY(QDir().mkpath(ws));
+        const QByteArray oldHome = qgetenv("HOME");
+        qputenv("HOME", home.toUtf8());
+        write(base + "/bwrap", "#!/bin/sh\n");
+        QFile::setPermissions(base + "/bwrap", QFile::ReadOwner | QFile::ExeOwner);
+        Sandbox::setBwrapPathOverride(base + "/bwrap");
+        const auto restore = qScopeGuard([&] {
+            qputenv("HOME", oldHome);
+            Sandbox::setBwrapPathOverride({});
+        });
+        panelaunch::Request req;
+        req.startDirectory = ws;
+        req.sandboxed = true;
+        req.command = "true";
+        panelaunch::ConfigFields cfg;
+        auto browser = [&](const QStringList& outside, const QStringList& own = {}) {
+            req.baseEnv = QStringList{"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + home} + outside;
+            req.extraEnv = own;
+            const panelaunch::Result r = panelaunch::prepare(panelaunch::buildSpec(cfg, req));
+            if (!r.proofDir.isEmpty()) QDir(r.proofDir).removeRecursively();
+            QString value = "outside's";
+            for (int i = 0; i + 1 < r.sandboxArgs.size(); ++i) {
+                if (r.sandboxArgs[i] == "--unsetenv" && r.sandboxArgs[i + 1] == "BROWSER") value = "none";
+                if (r.sandboxArgs[i] == "--setenv" && r.sandboxArgs[i + 1] == "BROWSER") value = r.sandboxArgs.value(i + 2);
+            }
+            return value;
+        };
+        QCOMPARE(browser({"BROWSER=firefox"}), QString("none"));  // no script yet
+        shellintegration::install();
+        const QString script = shellintegration::linkOpener();
+        QCOMPARE(browser({}), script);
+        QCOMPARE(browser({"BROWSER=firefox"}), script);
+        QCOMPARE(browser({}, {"BROWSER=mine"}), QString("mine"));
+        cfg.sandboxEnv = {"BROWSER"};
+        QCOMPARE(browser({"BROWSER=firefox"}), QString("outside's"));
+        QCOMPARE(browser({}), script);
+
+        // Over the system's real file, and only when it's there.
+        Sandbox::Options o;
+        o.homeDir = home;
+        o.workspaceRoot = ws;
+        o.linkOpener = script;
+        auto over = [&](const QString& xdgOpen) {
+            o.xdgOpen = xdgOpen;
+            const QStringList args = Sandbox::buildArgs("/bin/sh", {}, o);
+            const qsizetype at = args.indexOf(script);
+            return at < 1 ? QString() : args[at - 1] + ' ' + args.value(at + 1);
+        };
+        QCOMPARE(over("/usr/bin/env"), "--ro-bind-try " + QFileInfo("/usr/bin/env").canonicalFilePath());
+        QVERIFY(QFile::link("/usr/bin/env", base + "/link"));
+        QCOMPARE(over(base + "/link"), "--ro-bind-try " + QFileInfo("/usr/bin/env").canonicalFilePath());
+        QCOMPARE(over("/usr/bin/no-such-xdg-open"), QString());
+        QCOMPARE(over(base + "/bwrap"), QString());  // outside the system's folders
+        o.linkOpener.clear();
+        QCOMPARE(over("/usr/bin/env"), QString());
+
+        // Uninstalled while the pane runs: its checks still start.
+        QVERIFY(!verify::sandboxedArgs({"--ro-bind-try", script, "/usr/bin/no-such-xdg-open", "--"}, ws, ws, "true", nullptr).contains(script));
     }
 
     // Its proxy is cortlandd's: without cortlandd it doesn't run in the window

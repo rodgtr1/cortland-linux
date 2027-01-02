@@ -887,24 +887,6 @@ QJsonObject approvalRequest(const QStringList& args) {
     throw CliError{"Unknown approval subcommand: " + sub};
 }
 
-QJsonObject extensionRequest(const QStringList& args) {
-    const QString sub = args.value(0);
-    if (sub == "validate") {
-        if (args.size() != 2) throw CliError{"extension validate requires exactly one folder"};
-        return {{"action", "extension_validate"},
-                {"path", QDir::cleanPath(QFileInfo(expandTilde(args[1])).absoluteFilePath())}};
-    }
-    if (sub == "install") {
-        if (args.size() != 2) throw CliError{"extension install requires exactly one repository URL"};
-        return {{"action", "extension_install"}, {"url", args[1]}};
-    }
-    if (sub == "update") {
-        if (args.size() != 2) throw CliError{"extension update requires exactly one extension id"};
-        return {{"action", "extension_update"}, {"id", args[1]}};
-    }
-    throw CliError{"extension requires a subcommand: validate <folder> | install <url> | update <id>"};
-}
-
 QJsonObject makeRequest(const QStringList& args) {
     const QString cmd = args[0];
     if (cmd == "ping") return {{"action", "ping"}};
@@ -913,6 +895,10 @@ QJsonObject makeRequest(const QStringList& args) {
     if (cmd == "open-diff") {
         if (args.size() != 2) throw CliError{"open-diff requires a file path"};
         return {{"action", "show_diff"}, {"path", expandTilde(args[1])}, {"old", ""}, {"new", ""}};
+    }
+    if (cmd == "open-url") {
+        if (args.size() != 2) throw CliError{"open-url requires a link"};
+        return {{"action", "open_url"}, {"url", args[1]}};
     }
     if (cmd == "agent-list") return {{"action", "agent_list"}};
     if (cmd == "agent-summary") {
@@ -988,13 +974,13 @@ QJsonObject makeRequest(const QStringList& args) {
     if (cmd == "wait") return waitRequest(args.mid(1));
     if (cmd == "worktree") return worktreeRequest(args.mid(1));
     if (cmd == "approval") return approvalRequest(args.mid(1));
-    if (cmd == "extension") return extensionRequest(args.mid(1));
     throw CliError{"Unknown command: " + cmd};
 }
 
 [[noreturn]] void usage() {
     puts(R"(Usage: cortland-ctl <command>
   ping | new-tab [cwd] | open-diff <file>
+  open-url <url>                                   open an http or https link in your browser
   agent-ready | agent-busy | agent-done | agent-idle
   agent-list                                       fleet status for every agent pane as JSON
   agent-summary [pane]                             detailed status (title, repo, last message, question) as JSON
@@ -1183,8 +1169,7 @@ QJsonObject makeRequest(const QStringList& args) {
   approval accept <id> [--remember file|folder|session]
   approval reject <id>                             accept or reject a pending edit approval
   events [--follow] [--pane pane] [--type agent_state|command|diff]
-                      stream events as JSONL; replays current pane state on connect
-  extension validate <folder> | install <url> | update <id>)");
+                      stream events as JSONL; replays current pane state on connect)");
     exit(1);
 }
 
@@ -1602,17 +1587,6 @@ int main(int argc, char** argv) {
         if (result.value("failed").toInt() > 0) return 1;
     } else if (a0 == "approval" && a1 == "list") {
         printJson(result.value("approvals").isArray() ? result.value("approvals") : QJsonValue(QJsonArray()));
-    } else if (a0 == "extension" && a1 == "validate") {
-        const QJsonObject v = result.value("validation").toObject();
-        if (v.isEmpty()) fail("Cortland returned no validation result");
-        printJson(v);
-        if (!v.value("valid").toBool()) return 1;
-    } else if (a0 == "extension" && a1 == "install") {
-        if (!result.contains("installation")) fail("Cortland returned no install result");
-        printJson(result.value("installation"));
-    } else if (a0 == "extension" && a1 == "update") {
-        if (!result.contains("update")) fail("Cortland returned no update result");
-        printJson(result.value("update"));
     }
     return 0;
 }

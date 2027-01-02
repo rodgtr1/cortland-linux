@@ -489,6 +489,11 @@ int main(int argc, char* argv[]) {
     // binding IpcServer in-process (local mode only — never in remote mode).
     DaemonControlClient daemonControl;
     daemonControl.setWindowLabel(DaemonControlClient::defaultWindowLabel(isRemote));
+    automation.setLinkOpener([](const QUrl& url) { return QDesktopServices::openUrl(url); });
+    if (isRemote) {
+        const QString host = remoteSpec.name.isEmpty() ? remoteSpec.host : remoteSpec.name;
+        automation.setRemoteHost(host.isEmpty() ? remoteTarget : host);
+    }
     const QString localHost = QSysInfo::machineHostName().trimmed();
     daemonControl.setTargetName(isRemote ? (remoteSpec.name.isEmpty() ? remoteSpec.host : remoteSpec.name)
                                          : (localHost.isEmpty() ? QStringLiteral("this machine") : localHost));
@@ -762,7 +767,7 @@ int main(int argc, char* argv[]) {
         QObject::connect(&daemonControl, &DaemonControlClient::reattached, &automation,
                          [&] { automation.dropProofForwards(); });
         QObject::connect(&daemonControl, &DaemonControlClient::forwardRequest, &automation,
-                         [&](int reqId, bool restricted, qint64 peerPid, const QString&, const QJsonObject& req) {
+                         [&](int reqId, bool restricted, qint64 peerPid, const QString& callerPane, const QJsonObject& req) {
                              // cortlandd's: a queue item's checks on its pinned
                              // base, run here where its own checks ran.
                              if (automation.forwardedBaseline(reqId, restricted, peerPid, req,
@@ -788,6 +793,7 @@ int main(int argc, char* argv[]) {
                                  &automation);
                              conn->setRestricted(restricted);
                              conn->setPeerPid(peerPid);
+                             conn->setForwardedPane(callerPane);
                              automation.handle(conn, QJsonDocument(req).toJson(QJsonDocument::Compact));
                          });
         QObject::connect(&automation, &Automation::currentPaneIdChanged, &daemonControl, [&] {

@@ -122,6 +122,11 @@ struct Options {
     // bwrap locks while the sandbox runs.
     QString agyDir;
     QString agyLock;
+    // The script programs inside run in place of xdg-open
+    // (shellintegration::linkOpener): mounted over the system's real file,
+    // `xdgOpen` or what it links to, where there is one. Empty: nothing is.
+    QString linkOpener;
+    QString xdgOpen = QStringLiteral("/usr/bin/xdg-open");
     // False for a program that's no agent (a formatter): none of the agents'
     // folders, which hold logins and are writable, and none of their state.
     bool agents = true;
