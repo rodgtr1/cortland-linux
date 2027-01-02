@@ -122,6 +122,10 @@ struct Options {
     // bwrap locks while the sandbox runs.
     QString agyDir;
     QString agyLock;
+    // The same for ~/.grok (groksandbox::prepare), and what stands in there for
+    // settings the person doesn't have (groksandbox::standInFolder).
+    QString grokDir;
+    QString grokStandIns;
     // The script programs inside run in place of xdg-open
     // (shellintegration::linkOpener): mounted over the system's real file,
     // `xdgOpen` or what it links to, where there is one. Empty: nothing is.

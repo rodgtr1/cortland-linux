@@ -1,5 +1,6 @@
 #include "sandbox.h"
 
+#include "groksandbox.h"
 #include "pathutil.h"
 #include "sandboxnet.h"
 
@@ -89,6 +90,8 @@ const char* const kHomeReadWrite[] = {
 const char* const kCodex = ".codex";
 // So does agy, in its folder (agysandbox.h).
 const char* const kAgy = ".gemini/antigravity-cli";
+// And Grok, in its folder (groksandbox.h, which has its settings too).
+const char* const kGrok = ".grok";
 // Where bwrap finds the lock it holds while a sandbox has agy's folder.
 const char* const kAgyLockInside = "/.cortland-agy/lock";
 
@@ -847,6 +850,21 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         else m.binds.insert(path, {QString(), true, true});
         for (const char* rel : kAgyPrivateState) m.privateTmpfs(home + '/' + QLatin1String(rel));
     }
+    // By destination, the stand-ins among Grok's settings and its private folders.
+    QStringList grokMade;
+    const QString grok = home + '/' + QLatin1String(kGrok);
+    if (QFileInfo(grok).isDir()) {
+        if (!opts.grokDir.isEmpty()) m.cover(opts.grokDir, grok, true);
+        else m.binds.insert(grok, {QString(), true, true});
+        for (const groksandbox::Setting& s : groksandbox::settings(home, opts.grokStandIns)) {
+            m.addFrom(s.source, grok + '/' + s.path, false);
+            if (s.source != grok + '/' + s.path) grokMade << grok + '/' + s.path;
+        }
+        for (const QString& name : groksandbox::privateFolders()) {
+            m.binds.insert(grok + '/' + name, {QString(), true, true});
+            if (!QFileInfo(grok + '/' + name).isDir()) grokMade << grok + '/' + name;
+        }
+    }
     for (const char* rel : kAntigravityApps)
         if (QFileInfo::exists(home + '/' + QLatin1String(rel))) m.privateTmpfs(home + '/' + QLatin1String(rel));
     for (const AgentConfig& c : kAgentConfig) m.protect(home + '/' + QLatin1String(c.path));
@@ -879,7 +897,7 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
 
     // Before the workspace and the extras, which may be inside one of these.
     if (!opts.agents) {
-        QStringList folders{home + '/' + QLatin1String(kCodex)};
+        QStringList folders{home + '/' + QLatin1String(kCodex), grok};
         for (const char* rel : kHomeReadWrite) folders << home + '/' + QLatin1String(rel);
         for (const QString& folder : std::as_const(folders))
             m.binds.removeIf([&](const auto& bind) { return within(bind.key(), folder); });
@@ -950,6 +968,9 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
     for (const QString& p : opts.extraReadOnly) addExtra(p, false);
     for (const QString& p : opts.extraReadWrite) addExtra(p, true);
     hidden -= opened;
+    // The person's own ~/.grok was asked for: bwrap would make what's missing in it.
+    if (const auto it = m.binds.constFind(grok); it != m.binds.cend() && !it->tmpfs && !it->cover)
+        for (const QString& path : std::as_const(grokMade)) m.binds.remove(path);
     if (!opts.proofDir.isEmpty()) m.add(opts.proofDir, true);
 
     // The control socket: the restricted one, at the path programs inside

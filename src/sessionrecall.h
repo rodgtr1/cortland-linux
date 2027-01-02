@@ -103,6 +103,7 @@ struct Roots {
     // <home>/.local/state/cortland/sandbox-agents: the agy folders of sandboxed
     // panes, one or more for each workspace (agysandbox.h). agyRoot has links to
     // their conversations while no sandbox runs; those are read here instead.
+    // Grok's are there too, one for each workspace (groksandbox.h).
     QString agySandboxes;
     QString grokSessions;    // <home>/.grok/sessions
     static Roots forHome(const QString& home);

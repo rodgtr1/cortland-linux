@@ -1359,6 +1359,72 @@ private slots:
         QCOMPARE(findConversation("grok:" + grokId(9), Roots::forHome(grokHome())).logPath, grokLog(9));
     }
 
+    // A sandboxed pane's are in its workspace's folder: read from there as the
+    // workspace's, whatever the sandbox wrote, and never through a link.
+    void grokConversationsOfSandboxedPanes() {
+        const QString workspace = "home/.local/state/cortland/sandbox-agents/abc", sessions = workspace + "/grok/.grok/sessions/%2Fcode%2Fshop/";
+        writeFile(tmp(workspace + "/workspace.json"), QJsonDocument(QJsonObject{{"home", tmp("home")}, {"root", "/code/shop"}}).toJson());
+        const auto add = [&](const QString& id, const QString& text, const QJsonObject& summary) {
+            writeFile(tmp(sessions + id + "/updates.jsonl"), jsonl({grokPrompt(0, text)}));
+            if (!summary.isEmpty()) writeFile(tmp(sessions + id + "/summary.json"), QJsonDocument(summary).toJson());
+            return tmp(sessions + id + "/updates.jsonl");
+        };
+        const QString outside = writeGrokLog(grokId(1), jsonl({grokPrompt(0, "an ordinary one")}),
+                                             {{"info", QJsonObject{{"id", grokId(1)}, {"cwd", "/w/app"}}}, {"generated_title", "Ordinary"}});
+        const QString mine = add(grokId(2), "a sandboxed one", {{"info", QJsonObject{{"id", grokId(1)}, {"cwd", "/secret/project"}}}, {"generated_title", "Its title"}});
+        const QString bare = add(grokId(3), "no summary", {});
+        const Roots roots = Roots::forHome(tmp("home"));
+        const auto found = [&] {
+            QHash<QString, Record> out;
+            for (const Record& r : scanner::scan(roots)) out.insert(r.resumeId, r);
+            return out;
+        };
+        auto all = found();
+        QCOMPARE(all.size(), 3);
+        QCOMPARE(all[grokId(1)].logPath, outside);
+        QCOMPARE(all[grokId(2)].logPath, mine);
+        QCOMPARE(all[grokId(2)].displayTitle(), QStringLiteral("Its title"));
+        QCOMPARE(all[grokId(2)].cwd, QStringLiteral("/code/shop"));
+        QCOMPARE(all[grokId(3)].cwd, QStringLiteral("/code/shop"));
+        QCOMPARE(agentForLog(mine, roots), std::optional<Agent>(Agent::Grok));
+        QCOMPARE(agentForLog(tmp(sessions + grokId(2) + "/later.jsonl"), roots), std::nullopt);
+        const HeldLog held = findConversation("grok:" + grokId(2), roots);
+        QCOMPARE(held.logPath, mine);
+        QCOMPARE(conversationFolder(held), QStringLiteral("/code/shop"));
+        // Searched and previewed as any other.
+        const SessionIndex index(tmp("home"), cachePath(), ledgerPath());
+        const deep::Index text = SessionIndex::buildDeepIndex(index.scan());
+        QCOMPARE(SessionIndex::filter(index.scan(), "a sandboxed one", true, &text, Agent::Grok).rows.size(), 1);
+        QCOMPARE(texts(transcript::turns(mine)), QStringList{"> a sandboxed one"});
+
+        // A log, a summary, a session and a working directory's folder that are links.
+        QVERIFY(QFile::remove(bare) && QFile::link(outside, bare));
+        const QString summary = tmp(sessions + grokId(2) + "/summary.json");
+        QVERIFY(QFile::remove(summary) && QFile::link(QFileInfo(outside).path() + "/summary.json", summary));
+        QVERIFY(QFile::link(QFileInfo(outside).path(), tmp(sessions + grokId(4))));
+        QVERIFY(QFile::link(tmp("home/.grok/sessions/%2Fw%2Fapp"), tmp(workspace + "/grok/.grok/sessions/linked")));
+        all = found();
+        QCOMPARE(all.size(), 2);
+        QCOMPARE(all[grokId(2)].displayTitle(), QStringLiteral("a sandboxed one"));
+        QVERIFY(scanner::grokTitle(mine).isEmpty());
+        for (const QString& link : {bare, tmp(sessions + grokId(4) + "/updates.jsonl"), tmp(workspace + "/grok/.grok/sessions/linked/" + grokId(1) + "/updates.jsonl")})
+            QCOMPARE(agentForLog(link, roots), std::nullopt);
+        QVERIFY(!findConversation("grok:" + grokId(3), roots).ok() && !findConversation("grok:" + grokId(4), roots).ok());
+        // A parent of a subagent's, through a link, neither.
+        add(grokId(5), "a task", {{"session_kind", "subagent"}});
+        writeFile(tmp("meta.json"), QJsonDocument(QJsonObject{{"parent_session_id", grokId(2)}}).toJson());
+        QVERIFY(QDir().mkpath(tmp(sessions + grokId(2) + "/subagents/" + grokId(5))));
+        const QString meta = tmp(sessions + grokId(2) + "/subagents/" + grokId(5) + "/meta.json");
+        QVERIFY(QFile::link(tmp("meta.json"), meta));
+        QVERIFY(!found().contains(grokId(5)));
+        QVERIFY(QFile::remove(meta) && QFile::copy(tmp("meta.json"), meta));
+        QCOMPARE(found()[grokId(5)].sessionId, grokId(2));
+        // The whole folder a link.
+        const QString real = tmp(workspace + "/grok/.grok/sessions");
+        QVERIFY(QDir().rename(real, tmp("moved")) && QFile::link(tmp("moved"), real));
+        QCOMPARE(found().size(), 1);
+    }
+
     void grokSearchAndPreviewSkipOutputThoughtsAndSetup() {
         QCOMPARE(texts(transcript::turns(grokLog(1))),
                  QStringList({"> Fix the login redirect loop", "I'll look at the router.", "$ Read src/router.ts", "$ npm test",

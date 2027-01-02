@@ -156,8 +156,6 @@ void DaemonServer::queueSpawnReviewer(const QString& root, const QString& id, co
     const taskboard::Worker* worker = t.worker(it->workerId);
     const QStringList argv = queue::reviewerArgv(*it, m_config->queueReviewer(), m_config->queueWorker(), cliInstalled);
     if (argv.isEmpty()) return queueReviewNotStarting(root, *it);
-    if (const QString why = queue::sandboxAgentError(it->sandbox, {argv}); !why.isEmpty())
-        return queueReviewerCantStart(root, *it, why);
     if (!queueHasWindow()) return queueHoldReview(root, *it);
     m_queues[root].reviewWaiting.remove(id);
     queueCloseStrayReviewers();
@@ -560,9 +558,7 @@ QJsonObject DaemonServer::queueApplyVerdict(const QString& root, queue::Item& it
         const bool hasChecks = repoHasChecks(root, m_config);
         for (const QString& fid : item.followups) {
             auto f = queue::loadItem(qdir, fid);
-            if (!f || f->state != queue::State::Draft || !queue::canMarkReady(*f, hasChecks) ||
-                !queueSandboxAgentError(*f).isEmpty())
-                continue;
+            if (!f || f->state != queue::State::Draft || !queue::canMarkReady(*f, hasChecks)) continue;
             queue::apply(*f, queue::Event::MarkReady);
             if (queue::saveItem(qdir, *f)) readied << fid;
         }
@@ -702,15 +698,6 @@ void DaemonServer::queueStopReview(const QString& root, queue::Item& item, const
     item.reviewStarted.clear();
     item.reviewer.clear();
     item.reviewModel.clear();
-}
-
-QString DaemonServer::queueSandboxAgentError(const queue::Item& item) const {
-    if (!m_config) return {};
-    QList<QStringList> commands{queue::workerArgv(item, m_config->queueWorker())};
-    // No reviewer runs with review off.
-    if (queue::reviewModeOf(item, m_config->queueReview()) != queue::ReviewMode::Off)
-        commands << queue::reviewerArgv(item, m_config->queueReviewer(), m_config->queueWorker());
-    return queue::sandboxAgentError(item.sandbox, commands);
 }
 
 void DaemonServer::queueReviewerCantStart(const QString& root, queue::Item& item, const QString& why) {
@@ -1898,8 +1885,6 @@ void DaemonServer::queueAskAgent(IpcConnection* conn, const QString& root, queue
     if (!m_config) return failed(QStringLiteral("No configuration"));
     QStringList argv = QProcess::splitCommand(m_config->queueWorker().trimmed());
     if (argv.isEmpty()) return failed(QStringLiteral("No worker command to ask ([queue] worker)"));
-    // It always runs sandboxed.
-    if (const QString why = queue::sandboxAgentError(true, {argv}, true); !why.isEmpty()) return failed(why);
     if (!item.stack.isEmpty())
         if (const auto st = queue::loadStack(qdir, item.stack)) {
             ctx.stackTitle = st->title;

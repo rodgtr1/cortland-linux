@@ -19,7 +19,7 @@ HEADERS += \
     daemonbridge.h \
     daemonserver.h \
     daemonqueue_p.h \
-    egressproxy.h codexlogin.h \
+    egressproxy.h codexlogin.h groklogin.h loginrenewal.h \
     headlessvt.h \
     ../../src/remotemux.h \
     ../../src/agenthooks.h \
@@ -45,7 +45,7 @@ HEADERS += \
     ../../src/riskalarm.h \
     ../../src/riskscan.h \
     ../../src/sandbox.h \
-    ../../src/sandboxsessions.h ../../src/codexsandbox.h ../../src/agysandbox.h ../../src/privatefiles.h \
+    ../../src/sandboxsessions.h ../../src/codexsandbox.h ../../src/agysandbox.h ../../src/groksandbox.h ../../src/privatefiles.h \
     ../../src/searchcore.h \
     ../../src/shellintegration.h \
     ../../src/taskboard.h \
@@ -98,7 +98,7 @@ SOURCES += \
     daemoncandidate.cpp \
     daemonrisk.cpp \
     daemonfs.cpp \
-    egressproxy.cpp codexlogin.cpp \
+    egressproxy.cpp codexlogin.cpp groklogin.cpp loginrenewal.cpp \
     headlessvt.cpp \
     ../../src/agenthooks.cpp \
     ../../src/agentmail.cpp \
@@ -120,7 +120,7 @@ SOURCES += \
     ../../src/riskalarm.cpp \
     ../../src/riskscan.cpp \
     ../../src/sandbox.cpp \
-    ../../src/sandboxsessions.cpp ../../src/codexsandbox.cpp ../../src/agysandbox.cpp ../../src/privatefiles.cpp \
+    ../../src/sandboxsessions.cpp ../../src/codexsandbox.cpp ../../src/agysandbox.cpp ../../src/groksandbox.cpp ../../src/privatefiles.cpp \
     ../../src/searchcore.cpp \
     ../../src/shellintegration.cpp \
     ../../src/taskboard.cpp \

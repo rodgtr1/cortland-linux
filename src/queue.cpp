@@ -2892,17 +2892,6 @@ QStringList reviewerArgv(const Item& it, const QString& configured, const QStrin
     return QProcess::splitCommand(cmd);
 }
 
-QString sandboxAgentError(bool sandboxed, const QList<QStringList>& commands, bool drafting) {
-    const bool grok = std::any_of(commands.cbegin(), commands.cend(), [](const QStringList& argv) {
-        return !argv.isEmpty() && QFileInfo(argv.first()).fileName() == QLatin1String("grok");
-    });
-    if (!sandboxed || !grok) return {};
-    if (drafting)
-        return QStringLiteral("Cortland can't run Grok in its sandbox yet, and an agent that drafts an answer always runs in "
-                              "one: choose another agent as [queue]'s worker");
-    return QStringLiteral("Grok can't run in Cortland's sandbox yet: turn off this item's sandbox, or choose another agent");
-}
-
 QString weakenedLabel(const QString& message, const QString& path, int line) {
     const QString where = line > 0 ? QStringLiteral("%1:%2").arg(path).arg(line) : path;
     // The message names the file alone; its folder too, when it's in one.
@@ -6482,6 +6471,7 @@ QStringList agentChoices(const Installed& installed) {
         {QStringLiteral("claude"), QStringLiteral("claude --model sonnet")},
         {QStringLiteral("codex"), QStringLiteral("codex")},
         {QStringLiteral("agy"), QStringLiteral("agy --model gemini-4-neon-medium -i")},
+        {QStringLiteral("grok"), QStringLiteral("grok")},
     };
     QStringList out;
     for (const auto& [program, command] : all)

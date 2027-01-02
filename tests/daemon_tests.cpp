@@ -76,6 +76,8 @@
 #include "sandbox.h"
 #include "codexlogin.h"
 #include "agysandbox.h"
+#include "groklogin.h"
+#include "groksandbox.h"
 #include "codexsandbox.h"
 #include "sandboxsessions.h"
 #include "bwraptest.h"
@@ -2716,6 +2718,146 @@ private slots:
         pty.write("\n");
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(last), 10000);
         pty.closeSession();
+    }
+
+    // A saved Grok login; expires `in` seconds from now.
+    static QByteArray grokLogin(const QString& key, qint64 in, const QString& refresh) {
+        return QJsonDocument(QJsonObject{{QStringLiteral("https://auth.x.ai::client"),
+                                          QJsonObject{{QStringLiteral("key"), key},
+                                                      {QStringLiteral("auth_mode"), QStringLiteral("oidc")},
+                                                      {QStringLiteral("refresh_token"), refresh},
+                                                      {QStringLiteral("expires_at"), QDateTime::currentDateTimeUtc().addSecs(in).toString(QStringLiteral("yyyy-MM-ddTHH:mm:ss")) +
+                                                                                         QStringLiteral(".123456789Z")}}}}).toJson();
+    }
+
+    // The same for Grok as for Codex below: its own `grok models`, away from any
+    // project, judged only by what it saved.
+    void grokLoginIsRenewedOutsideForEverySandbox() {
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + QStringLiteral("/home"), base = home + QStringLiteral("/state");
+        const QString auth = home + QStringLiteral("/.grok/auth.json"), next = home + QStringLiteral("/next.json");
+        const QString seen = home + QStringLiteral("/seen"), bin = home + QStringLiteral("/bin"), shims = home + QStringLiteral("/si/shims");
+        for (const QString& d : {home + QStringLiteral("/.grok"), bin, shims}) QVERIFY(QDir().mkpath(d));
+        auto write = [](const QString& path, const QByteArray& data) {
+            QSaveFile f(path);
+            return f.open(QIODevice::WriteOnly) && f.write(data) == data.size() && f.commit();
+        };
+        auto read = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        auto program = [&](const QString& path, const QByteArray& text) {
+            return write(path, text) && QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        };
+        // As the real one: says it's signed out, whatever it does.
+        QVERIFY(program(bin + QStringLiteral("/grok"),
+                        "#!/bin/sh\necho \"run $(pwd) home=$GROK_HOME early=$GROK_AUTH_EARLY_INVALIDATION_SECS update=$GROK_DISABLE_AUTOUPDATER"
+                        " other=$XAI_API_KEY$GROK_AUTH$GROK_AUTH_PATH$GROK_DEPLOYMENT_KEY pane=$CORTLAND_PANE_ID files=$(ls -A) in=$(cat) args=$*\" >> \"$HOME/seen\"\n"
+                        "echo 'You are not authenticated.'; cat \"$GROK_HOME/auth.json\"; cat \"$GROK_HOME/auth.json\" >&2\n"
+                        "[ -e \"$HOME/hang\" ] && { sleep 60 & echo $! > \"$HOME/child\"; wait; }\n"
+                        "[ -e \"$HOME/next.json\" ] && mv \"$HOME/next.json\" \"$GROK_HOME/auth.json\"\nexit $(cat \"$HOME/code\" 2>/dev/null || echo 1)\n"));
+        QVERIFY(program(shims + QStringLiteral("/grok"), "#!/bin/sh\necho shim >> \"$HOME/seen\"\n"));
+        shellintegration::setBaseDirectory(home + QStringLiteral("/si"));
+        const auto ordinary = qScopeGuard([] { shellintegration::setBaseDirectory({}); });
+        QStringList copies;
+        for (const char* ws : {"/a", "/b"}) {
+            const QString root = home + QLatin1String(ws);
+            QVERIFY(QDir().mkpath(root));
+            copies << groksandbox::prepare(base, {home, root}).folder + QStringLiteral("/auth.json");
+        }
+        auto everywhere = [&](const QByteArray& login) {
+            const QByteArray want = groksandbox::loginForSandbox(login).value_or("?");
+            return std::all_of(copies.cbegin(), copies.cend(), [&](const QString& c) { return read(c) == want; });
+        };
+        bool needed = true;
+        QStringList logged;
+        const auto environment = [&] {
+            QProcessEnvironment e;
+            e.insert(QStringLiteral("PATH"), shims + QLatin1Char(':') + bin + QStringLiteral(":/usr/bin:/bin"));
+            for (const char* name : {"XAI_API_KEY", "GROK_AUTH", "GROK_AUTH_PATH", "GROK_DEPLOYMENT_KEY"}) e.insert(QLatin1String(name), QStringLiteral("other"));
+            e.insert(QStringLiteral("GROK_HOME"), QStringLiteral("/elsewhere"));
+            e.insert(QStringLiteral("CORTLAND_PANE_ID"), QStringLiteral("p"));
+            return e;
+        };
+        GrokLogin keeper(base, home, [&] { return needed; }, environment), second(base, home, [&] { return needed; }, environment);
+        connect(&keeper, &GrokLogin::log, this, [&](const QString& m) { logged << m; });
+        GrokLogin::Limits limits;
+        QCOMPARE(limits.aheadSeconds, qint64(600));
+        limits.pauseSeconds = 0;
+        keeper.setLimits(limits);
+        second.setLimits(limits);
+        QSignalSpy done(&keeper, &GrokLogin::renewed);
+
+        // With time left, or with no sandbox to need it, Grok isn't started.
+        const QByteArray fresh = grokLogin(QStringLiteral("ACCESS-0"), 3600, QStringLiteral("SECRET-R0"));
+        QVERIFY(write(auth, fresh));
+        keeper.check();
+        QVERIFY(!keeper.renewing() && everywhere(fresh) && !read(copies[0]).contains("SECRET"));
+        const QByteArray old = grokLogin(QStringLiteral("ACCESS-1"), 500, QStringLiteral("SECRET-R1"));
+        QVERIFY(write(auth, old));
+        needed = false;
+        keeper.check();
+        QVERIFY(!keeper.renewing() && everywhere(old));
+        // Nor for one that has nothing to renew it with, or that Cortland doesn't know.
+        needed = true;
+        QVERIFY(write(auth, QByteArray(old).replace("refresh_token", "other")));
+        keeper.check();
+        QVERIFY(!keeper.renewing());
+
+        // Then once, however many ask, and all the workspaces get the result.
+        QVERIFY(write(auth, old));
+        const QByteArray renewed = grokLogin(QStringLiteral("ACCESS-2"), 6 * 3600, QStringLiteral("SECRET-R2"));
+        QVERIFY(write(next, renewed));
+        keeper.check();
+        second.check();
+        keeper.check();
+        QVERIFY(keeper.renewing() && !second.renewing());
+        QVERIFY(done.wait(10000));
+        QCOMPARE(done.takeFirst().at(0).toBool(), true);  // though it exited 1 and said it's signed out
+        QCOMPARE(read(auth), renewed);
+        QVERIFY(everywhere(renewed));
+        QCOMPARE(read(seen), ("run " + base + "/grok-renewal home=" + home + "/.grok early=10800 update=1 other= pane= files= in= args=models\n").toUtf8());
+
+        // One that saves nothing isn't renewed, though it exits 0. An expired one is
+        // tried too, and each only so often, whoever asks.
+        QVERIFY(QFile::remove(seen) && write(home + QStringLiteral("/code"), "0"));
+        QVERIFY(write(auth, grokLogin(QStringLiteral("ACCESS-3"), -60, QStringLiteral("SECRET-R3"))));
+        for (int i = 0; i < 3; ++i) {
+            keeper.check();
+            QVERIFY(keeper.renewing());
+            QVERIFY(done.wait(10000));
+            QCOMPARE(done.takeFirst().at(0).toBool(), false);
+        }
+        for (GrokLogin* k : {&keeper, &second}) {
+            k->check();
+            QVERIFY(!k->renewing());
+        }
+        QCOMPARE(read(seen).count("run "), 3);
+        // Never two tries close together, and one that hangs is stopped with what it started.
+        QVERIFY(write(auth, grokLogin(QStringLiteral("ACCESS-4"), 60, QStringLiteral("SECRET-R4"))));
+        limits.pauseSeconds = 300;
+        limits.timeoutMs = 700;
+        keeper.setLimits(limits);
+        keeper.check();
+        QVERIFY(!keeper.renewing());
+        limits.pauseSeconds = 0;
+        keeper.setLimits(limits);
+        QVERIFY(write(home + QStringLiteral("/hang"), "x"));
+        keeper.check();
+        QVERIFY(keeper.renewing());
+        QVERIFY(done.wait(10000));
+        const pid_t child = pid_t(read(home + QStringLiteral("/child")).trimmed().toInt());
+        QVERIFY(child > 1);
+        QTRY_VERIFY(::kill(child, 0) != 0 || read(QStringLiteral("/proc/%1/stat").arg(child)).contains(") Z "));
+
+        // Signing out takes the copies away, and nothing brings a login back.
+        QVERIFY(QFile::remove(auth));
+        QTRY_VERIFY_WITH_TIMEOUT(std::none_of(copies.cbegin(), copies.cend(), [](const QString& c) { return QFileInfo::exists(c); }), 5000);
+        QVERIFY(!QFileInfo::exists(auth));
+        QVERIFY(!logged.isEmpty());
+        const QString log = logged.join('\n');
+        QVERIFY2(!log.contains(QStringLiteral("SECRET")) && !log.contains(QStringLiteral("ACCESS")) && !log.contains(QStringLiteral("authenticated")), qPrintable(log));
+        for (const QFileInfo& f : QDir(base).entryInfoList(QDir::Files)) QVERIFY2(!read(f.filePath()).contains("SECRET") && !read(f.filePath()).contains("ACCESS"), qPrintable(f.filePath()));
     }
 
     // A saved ChatGPT login; expires `in` seconds from now.
@@ -23858,7 +24000,8 @@ private slots:
         const QString id = QStringLiteral("qresa");
         const QString worker = agent == QLatin1String("agy") ? bin + QStringLiteral(" --conversation ") + conv
                                                              : bin + QStringLiteral(" --model m1");
-        const bool sandbox = agent != QLatin1String("grok");  // Grok needs it off
+        // Grok's sandboxed one is queueGrokWorksReviewsAndResumesSandboxed.
+        const bool sandbox = agent != QLatin1String("grok");
         QVERIFY(startResumable(q, id, worker, {}, sandbox));
         const QString pane = q.window->byPane.keys().first();
         if (agent == QLatin1String("claude"))
@@ -23973,7 +24116,6 @@ private slots:
         more[QStringLiteral("cwd")] = q.root;
         return q.rig.ipc(more);
     }
-    static QString grokRefusal() { return queue::sandboxAgentError(true, {{QStringLiteral("grok")}}); }
 
     // With its sandbox off, an item's Grok worker gets its brief and reports,
     // and its Grok reviewer gives the verdict, named by its model.
@@ -24012,78 +24154,10 @@ private slots:
         }
     }
 
-    // Grok can't run in Cortland's sandbox yet: a sandboxed item whose worker or
-    // reviewer runs it isn't marked ready, added ready or retried, and one
-    // that is ready anyway goes back to a draft instead of starting. Its
-    // sandbox is never turned off for it.
-    void queueGrokRefusedInTheSandbox() {
-        GrokOnPath path;
-        QueueTabRig q;
-        wire(q.rig);
-        q.worker = "grok";  // [queue]'s own
-        QVERIFY(q.ready(""));
-        q.rig.write(QStringLiteral("worker.sh"), "sleep 60\n");
-        q.window->runCommands = true;
-        path.install(q);
-        const QString id = QStringLiteral("qgrok"), sh = QStringLiteral("sh"), grok = QStringLiteral("grok --model grok-4.6");
-        auto save = [&](const QString& worker, const QString& reviewBy, bool sandbox, queue::State state = queue::State::Draft) {
-            queue::Item it;
-            it.id = id;
-            it.title = QStringLiteral("item qgrok");
-            it.doneWhen = QStringLiteral("It works.");
-            it.worker = worker;
-            it.reviewBy = reviewBy;
-            it.sandbox = sandbox;
-            it.state = state;
-            return queue::saveItem(q.qdir, it);
-        };
-        auto item = [&] { return *queue::loadItem(q.qdir, id); };
-        const QString why = id + QStringLiteral(": ") + grokRefusal();
-        // Its worker, its reviewer, [queue]'s worker.
-        for (const auto& [worker, reviewer] : {std::pair{grok, sh}, {sh, grok}, {QString(), sh}}) {
-            QVERIFY(save(worker, reviewer, true));
-            const QJsonObject refused = grokAct(q, "queue_ready", id);
-            QVERIFY(!refused.value(QStringLiteral("ok")).toBool());
-            QCOMPARE(refused.value(QStringLiteral("error")).toString(), why);
-            QCOMPARE(item().state, queue::State::Draft);
-            QVERIFY(item().sandbox);
-            QVERIFY(save(worker, reviewer, false));
-            const QJsonObject ready = grokAct(q, "queue_ready", id);
-            QVERIFY2(ready.value(QStringLiteral("ok")).toBool(), qPrintable(ready.value(QStringLiteral("error")).toString()));
-        }
-        QVERIFY(save(sh, sh, true));
-        QVERIFY(grokAct(q, "queue_ready", id).value(QStringLiteral("ok")).toBool());
-
-        // Added ready, as queue add --ready does.
-        const int before = int(queue::loadItems(q.qdir).size());
-        const QJsonObject added = q.rig.ipc({{QStringLiteral("action"), QStringLiteral("queue_add")}, {QStringLiteral("cwd"), q.root},
-                                             {QStringLiteral("text"), QStringLiteral("Do it.")}, {QStringLiteral("title"), QStringLiteral("x")},
-                                             {QStringLiteral("done_when"), QStringLiteral("It works.")}, {QStringLiteral("ready"), true}});
-        QVERIFY(!added.value(QStringLiteral("ok")).toBool());
-        QVERIFY2(added.value(QStringLiteral("error")).toString().contains(grokRefusal()), qPrintable(added.value(QStringLiteral("error")).toString()));
-        QCOMPARE(int(queue::loadItems(q.qdir).size()), before);
-
-        // Retried: refused as it is, fine unsandboxed, as you chose.
-        QVERIFY(save(grok, sh, true, queue::State::Review));
-        QCOMPARE(grokAct(q, "queue_retry", id).value(QStringLiteral("error")).toString(), why);
-        QCOMPARE(item().state, queue::State::Review);
-        QVERIFY(grokAct(q, "queue_retry", id, {{QStringLiteral("unsandboxed"), true}}).value(QStringLiteral("ok")).toBool());
-        QVERIFY(!item().sandbox);
-
-        // Ready already, when [queue]'s worker became Grok.
-        QVERIFY(save({}, {}, true, queue::State::Ready));
-        QVERIFY(q.start().value(QStringLiteral("ok")).toBool());
-        QTRY_COMPARE_WITH_TIMEOUT(item().state, queue::State::Draft, 10000);
-        QCOMPARE(item().reason, QStringLiteral("couldn't start: ") + grokRefusal());
-        QVERIFY(item().sandbox && item().task.isEmpty() && item().branch.isEmpty());
-        QVERIFY(q.splits().isEmpty());
-        QVERIFY(queueBranches(q).isEmpty());
-        QVERIFY(q.rig.read(QStringLiteral("grok-ran")).isEmpty());
-    }
-
-    // A Grok worker that ran unsandboxed isn't resumed once its item's sandbox
-    // is on: Resume and Send back say why, and the feedback is kept.
-    void queueGrokNotResumedIntoTheSandbox() {
+    // Grok's conversations are where they were begun: a worker that ran in a
+    // sandbox isn't resumed without one, nor the other way round. Resume and Send
+    // back say why, and the feedback is kept.
+    void queueGrokResumesOnlyWhereItBegan() {
         GrokOnPath path;
         QueueTabRig q;
         wire(q.rig);
@@ -24095,57 +24169,144 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(queue::loadItem(q.qdir, id)->workerConversation, QStringLiteral("grok:") + conv, 10000);
         makeWorktree(q, id);
         QVERIFY(workerGone(q, id, pane));
-        queue::Item it = *queue::loadItem(q.qdir, id);
-        it.sandbox = true;
-        QVERIFY(queue::saveItem(q.qdir, it));
         const int splits = int(q.splits().size());
-        for (const char* action : {"queue_resume", "queue_send_back"}) {
-            const QJsonObject refused = grokAct(q, action, id, {{QStringLiteral("text"), QStringLiteral("Add the empty case.")}});
-            QVERIFY(!refused.value(QStringLiteral("ok")).toBool());
-            QVERIFY2(refused.value(QStringLiteral("error")).toString().contains(grokRefusal()),
-                     qPrintable(refused.value(QStringLiteral("error")).toString()));
+        for (const bool sandboxed : {true, false}) {
+            queue::Item it = *queue::loadItem(q.qdir, id);
+            it.sandbox = sandboxed;
+            it.workerWorkspace = sandboxed ? QString() : it.worktree;
+            QVERIFY(queue::saveItem(q.qdir, it));
+            const QString why = sandboxed ? QStringLiteral("begun without a sandbox") : QStringLiteral("begun in a sandboxed pane, and can only be resumed in one");
+            for (const char* action : {"queue_resume", "queue_send_back"}) {
+                const QJsonObject refused = grokAct(q, action, id, {{QStringLiteral("text"), QStringLiteral("Add the empty case.")}});
+                QVERIFY(!refused.value(QStringLiteral("ok")).toBool());
+                QVERIFY2(refused.value(QStringLiteral("error")).toString().contains(why), qPrintable(refused.value(QStringLiteral("error")).toString()));
+            }
+            QCOMPARE(int(q.splits().size()), splits);
+            QCOMPARE(queue::loadItem(q.qdir, id)->state, queue::State::Review);
+            QCOMPARE(shown(q, id).value(QStringLiteral("unsent_feedback")).toString(), QStringLiteral("Add the empty case."));
         }
-        QCOMPARE(int(q.splits().size()), splits);
-        QCOMPARE(queue::loadItem(q.qdir, id)->state, queue::State::Review);
-        QCOMPARE(shown(q, id).value(QStringLiteral("unsent_feedback")).toString(), QStringLiteral("Add the empty case."));
     }
 
-    // [queue]'s reviewer became Grok while a sandboxed item ran: no reviewer
-    // starts, and the item is yours, saying why.
-    void queueGrokReviewerRefusedOnceRunning() {
-        GrokOnPath path;
+    // In real sandboxes: a Grok worker begins a conversation, is gone, and is
+    // resumed in it by another sandbox of its worktree, reports, and a Grok
+    // reviewer accepts. Neither gets the token that renews the login, and nothing
+    // is left in the person's own ~/.grok.
+    void queueGrokWorksReviewsAndResumesSandboxed() {
+        REQUIRE_BWRAP();
+        QTemporaryDir homeDir(QStringLiteral("/tmp/cd-gh-XXXXXX"));
+        const QString home = QFileInfo(homeDir.path()).canonicalFilePath(), grok = home + QStringLiteral("/.grok");
+        const QByteArray oldHome = qgetenv("HOME"), oldPath = qgetenv("PATH");
+        const auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); qputenv("PATH", oldPath); });
+        qputenv("HOME", home.toUtf8());
+        QVERIFY(QDir().mkpath(grok));
         ReviewRig r;
         if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
         wire(r.q.rig);
-        QVERIFY(r.ready("reviewer = \"sh\"\n"));
-        path.install(r.q);
-        r.q.rig.write(QStringLiteral("worker-gated.sh"),
-                      "d=$(dirname \"$0\")\nwhile [ ! -e \"$d/go\" ]; do sleep 0.1; done\n"
-                      "exec bash \"$d/worker.sh\" \"$@\"\n");
+        QVERIFY(r.ready("auto_resume = 0\n"));
+        // Where every sandbox has it, the reviewer's too: the real one never runs.
+        const QString bin = home + QStringLiteral("/.local/bin"), conv = QStringLiteral("01a2d3f4-0000-7000-8000-000000000001");
+        QVERIFY(QDir().mkpath(bin));
+        QFile fake(bin + QStringLiteral("/grok"));
+        QVERIFY(fake.open(QIODevice::WriteOnly));
+        fake.write(QByteArray("#!/bin/bash\nlog=~/.grok/sessions/%2Fx/" + conv.toUtf8() + "/updates.jsonl\n"
+                                 "case \"$*\" in\n"
+                                 "*'Review queue item'*) s=reviewer ;;\n"
+                                 "*'--resume " + conv.toUtf8() + "'*) s=resumed ;;\n"
+                                 "*) s=worker ;;\nesac\n"
+                                 "{ echo \"sandbox=$CORTLAND_SANDBOX\"; cat ~/.grok/auth.json; echo; cat \"$log\" 2>&1; } > $s.tmp; mv $s.tmp $s.out\n"
+                                 "case $s in\n"
+                                 "worker) mkdir -p \"$(dirname \"$log\")\"; echo '{\"begun\":\"in the sandbox\"}' > \"$log\"; : > begun.out ;;\n"
+                                 "resumed) ctl report 'It works.' > report.out 2>&1 ;;\n"
+                                 "reviewer) ctl queue verdict qgrok accept 'It does what the spec asks.' > verdict.out 2>&1 ;;\n"
+                                 "esac\nsleep 60\n"));
+        fake.close();
+        QVERIFY(fake.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        QVERIFY(QFile::copy(r.ctl, bin + QStringLiteral("/ctl")));
+        qputenv("PATH", bin.toUtf8() + ":/usr/bin:/bin");
+        QFile auth(grok + QStringLiteral("/auth.json"));
+        QVERIFY(auth.open(QIODevice::WriteOnly));
+        auth.write(grokLogin(QStringLiteral("ACCESS-1"), 3600 * 5, QStringLiteral("SECRET-R1")));
+        auth.close();
+        r.q.rig.write(QStringLiteral("repo/.git/info/exclude"), ".cortland/\n*.out\n*.tmp\n");
+        r.q.window->paneCwd = [&](const QJsonObject& req) {
+            return worktree::ensure(req.value(QStringLiteral("worktree")).toString(), r.q.root).value.value_or(QString());
+        };
+        r.q.window->launchPane = [&](const QJsonObject& req, const QString& paneId, const QString& cwd) {
+            auto list = [&](const char* key) {
+                QStringList out;
+                for (const QJsonValue& v : req.value(QLatin1String(key)).toArray()) out << v.toString();
+                return out;
+            };
+            panelaunch::Request p;
+            p.paneId = paneId;
+            p.argv = list("command");
+            p.startDirectory = cwd;
+            p.baseEnv = QProcessEnvironment::systemEnvironment().toStringList();
+            p.extraEnv = list("env");
+            p.controlSocketPath = r.q.rig.ctrl;
+            p.sandboxSocketPath = cortlandd::sandboxControlSocketPath(r.q.rig.ctrl);
+            p.daemonSocketPath = r.q.rig.sock;
+            p.sandboxed = req.value(QStringLiteral("sandbox")).toBool();
+            p.sandboxExtraRo = list("sandbox_ro");
+            p.sandboxExtraRw = list("sandbox_rw");
+            return panelaunch::prepare(panelaunch::buildSpec({}, p));
+        };
         queue::Item it;
         it.id = QStringLiteral("qgrok");
         it.title = QStringLiteral("item qgrok");
-        it.state = queue::State::Ready;
-        it.worker = QStringLiteral("bash ") + r.q.rig.dir.filePath(QStringLiteral("worker-gated.sh"));
-        queue::saveItem(r.q.qdir, it);
-        r.approve(it);
+        it.doneWhen = QStringLiteral("It works.");
+        it.worker = QStringLiteral("grok --model grok-4.6");
+        it.reviewBy = QStringLiteral("grok --model grok-4.5");
+        QVERIFY(queue::saveItem(r.q.qdir, it) && it.sandbox);
+        const QJsonObject ready = grokAct(r.q, "queue_ready", it.id);
+        QVERIFY2(ready.value(QStringLiteral("ok")).toBool(), qPrintable(ready.value(QStringLiteral("error")).toString()));
         QVERIFY(r.q.start().value(QStringLiteral("ok")).toBool());
         QTRY_COMPARE_WITH_TIMEOUT(r.item(it.id)->state, queue::State::Running, 15000);
-        r.q.rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"sh\"\nreviewer = \"grok\"\n");
-        QTRY_COMPARE_WITH_TIMEOUT(r.q.status().value(QStringLiteral("reviewer")).toString(), QStringLiteral("grok"), 10000);
-        r.q.rig.write(QStringLiteral("go"), "");
-        QTRY_COMPARE_WITH_TIMEOUT(r.item(it.id)->verdict, QStringLiteral("needs_you"), 30000);
-        const queue::Item after = *r.item(it.id);
-        QCOMPARE(after.state, queue::State::Review);
-        QCOMPARE(after.verdictText, QStringLiteral("The reviewer couldn't start: ") + grokRefusal());
-        QVERIFY(after.sandbox && after.reviewPending.isEmpty() && after.reviewModel.isEmpty());
-        QCOMPARE(r.q.splits().size(), 1);
-        QTRY_VERIFY_WITH_TIMEOUT(r.needsYou(it.id, QStringLiteral("review")), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!r.q.window->byPane.isEmpty(), 15000);
+        const QString worktree = r.item(it.id)->worktree, pane = r.q.window->byPane.keys().first();
+        const auto said = [&](const char* name) {
+            QFile f(worktree + QLatin1Char('/') + QLatin1String(name) + QStringLiteral(".out"));
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(worktree + QStringLiteral("/begun.out")), 20000);
+
+        // Its hook names the log as it is inside; it's kept as it is here.
+        const QString inside = QStringLiteral("/sessions/%2Fx/") + conv + QStringLiteral("/updates.jsonl");
+        reportTranscript(r.q, pane, grok + inside);
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(it.id)->workerConversation, QStringLiteral("grok:") + conv, 10000);
+        QCOMPARE(QFileInfo(r.item(it.id)->workerWorkspace).canonicalFilePath(), QFileInfo(worktree).canonicalFilePath());
+        const QString log = groksandbox::grokFolder(panelaunch::sandboxAgentsBase(), r.item(it.id)->workerWorkspace) + inside;
+        QVERIFY2(QFileInfo(log).isFile(), qPrintable(log));
+        bool kept = false;
+        DaemonControlClient window;
+        window.setMultiAttach(true);
+        QVERIFY(window.attach(r.q.rig.sock, r.q.rig.ctrl, false, 3000));
+        for (const QJsonValue& v : window.snapshot().value(QStringLiteral("sessions")).toObject())
+            kept = kept || v.toObject().value(QStringLiteral("logPath")).toString() == log;
+        QVERIFY(kept);
+        window.detach();
+
+        QVERIFY(workerGone(r.q, it.id, pane));
+        const QJsonObject resumed = ipcWhileWindowWorks(r.q, {{QStringLiteral("action"), QStringLiteral("queue_resume")},
+                                                              {QStringLiteral("id"), it.id}, {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY2(resumed.value(QStringLiteral("ok")).toBool(), qPrintable(resumed.value(QStringLiteral("error")).toString()));
+        QTRY_COMPARE_WITH_TIMEOUT(r.item(it.id)->verdict, QStringLiteral("accept"), 40000);
+        QCOMPARE(r.item(it.id)->reviewModel, QStringLiteral("grok-4.5"));
+        for (const char* who : {"worker", "resumed", "reviewer"})
+            QVERIFY2(said(who).contains("sandbox=1") && said(who).contains("ACCESS-1") && !said(who).contains("SECRET"), said(who).constData());
+        QVERIFY(!said("worker").contains("in the sandbox") && said("resumed").contains("in the sandbox"));
+        const QList<QJsonObject> splits = r.q.splits();
+        QCOMPARE(splits.size(), 3);
+        for (const QJsonObject& split : splits) {
+            QVERIFY(split.value(QStringLiteral("sandbox")).toBool());
+            QCOMPARE(split.value(QStringLiteral("command")).toArray().first().toString(), QStringLiteral("grok"));
+        }
+        QCOMPARE(QDir(grok).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot), QStringList{QStringLiteral("auth.json")});
     }
 
-    // An agent asked to draft an answer always runs sandboxed, so never Grok,
-    // whatever the item's own sandbox.
-    void queueGrokDoesntDraft() {
+    // Grok drafts an answer as any [queue] worker does: always sandboxed, whatever
+    // the item's own sandbox.
+    void queueGrokDraftsSandboxed() {
         GrokOnPath path;
         LeadRig r;
         if (!QFileInfo(r.ctl).isExecutable()) QSKIP("cortland-ctl binary not built in build/tools/cortland-ctl");
@@ -24165,15 +24326,16 @@ private slots:
         r.q.rig.write(QStringLiteral("config.toml"), "[queue]\nenabled = true\nworker = \"grok\"\nreview = \"off\"\n");
         QTRY_COMPARE_WITH_TIMEOUT(r.q.status().value(QStringLiteral("default_worker")).toString(), QStringLiteral("grok"), 10000);
         const int splits = int(r.q.splits().size());
-        const QJsonObject asked = grokAct(r.q, "queue_ask_agent", id);
-        QVERIFY(!asked.value(QStringLiteral("ok")).toBool());
-        QCOMPARE(asked.value(QStringLiteral("error")).toString(),
-                 QStringLiteral("Cortland can't run Grok in its sandbox yet, and an agent that drafts an answer always runs in one: "
-                                "choose another agent as [queue]'s worker"));
-        QCOMPARE(int(r.q.splits().size()), splits);
-        QVERIFY(r.show(id).value(QStringLiteral("draft")).isUndefined());
+        const QJsonObject asked = ipcWhileWindowWorks(r.q, {{QStringLiteral("action"), QStringLiteral("queue_ask_agent")},
+                                                            {QStringLiteral("id"), id}, {QStringLiteral("cwd"), r.q.root}});
+        QVERIFY2(asked.value(QStringLiteral("ok")).toBool(), qPrintable(asked.value(QStringLiteral("error")).toString()));
+        QCOMPARE(int(r.q.splits().size()), splits + 1);
+        const QJsonObject split = r.q.splits().last();
+        QCOMPARE(split.value(QStringLiteral("command")).toArray().first().toString(), QStringLiteral("grok"));
+        QVERIFY(split.value(QStringLiteral("sandbox")).toBool());
+        r.q.rig.write(QStringLiteral("drafter-go"), "Yes, from the card.\nThe plan says so.\n");
+        QTRY_VERIFY_WITH_TIMEOUT(QJsonDocument(r.show(id)).toJson().contains("Yes, from the card."), 20000);
         QCOMPARE(r.item(id)->state, queue::State::Blocked);
-        QVERIFY(r.q.rig.read(QStringLiteral("grok-ran")).isEmpty());
     }
 
     // A Send back that can't reach a worker (none running, and resuming it

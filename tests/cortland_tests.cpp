@@ -76,6 +76,7 @@
 #include "remotetransport.h"
 #include "sandbox.h"
 #include "agysandbox.h"
+#include "groksandbox.h"
 #include "codexsandbox.h"
 #include "sandboxsessions.h"
 #include "bwraptest.h"
@@ -15793,6 +15794,274 @@ private slots:
         agysandbox::refresh(base, home, -1);
         QCOMPARE(agysandbox::folders(base).size(), 1);
         QCOMPARE(content(db(2)), "DB-MINE");
+    }
+
+    // Live: what a sandboxed Grok sees of ~/.grok, what it can change, and where
+    // its conversations stay.
+    void sandboxLiveGivesGrokItsWorkspacesFolder() {
+        Sandbox::setBwrapPathOverride({});
+        REQUIRE_BWRAP();
+        QTemporaryDir dir;
+        const QString home = QFileInfo(dir.path()).canonicalFilePath() + "/home", grok = home + "/.grok";
+        const QByteArray oldHome = qgetenv("HOME");
+        auto restore = qScopeGuard([&] { qputenv("HOME", oldHome); });
+        qputenv("HOME", home.toUtf8());
+        const QString app = home + "/w/app", other = home + "/w/other";
+        for (const QString& d : {app + "/.git", other + "/.git", grok}) QVERIFY(QDir().mkpath(d));
+        auto save = [&](const QString& path, const QByteArray& data) {
+            QDir().mkpath(QFileInfo(path).path());
+            write(path, data);
+        };
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+        };
+        const QStringList hidden{"sessions/%2Fw/x/updates.jsonl", "sessions/session_search.sqlite", "memory-v2/m", "worktrees.db", "logs/unified.jsonl",
+                                 "mcp_credentials.json", "active_sessions.json", "daemon/state"};
+        for (const QString& f : hidden) save(grok + '/' + f, "SECRET-STATE\n");
+        const QStringList files{"config.toml", "trusted_folders.toml", "sandbox.toml", "requirements.toml", "managed_config.toml",
+                                "disabled-hooks", "hooks-paths"};
+        const QStringList folders{"hooks", "skills", "commands", "plugins", "installed-plugins", "bundled", "bundles", "docs", "vendor", "bin"};
+        for (const QString& f : files) save(grok + '/' + f, "SETTING\n");
+        for (const QString& f : folders) save(grok + '/' + f + "/f", "SETTING\n");
+        for (const char* f : {"statusline.sh", "later.toml", "downloads/grok-1"}) save(grok + '/' + f, "SETTING\n");
+        save(grok + "/agent_id", "INSTALLED");
+        const QByteArray login = R"({"https://auth.x.ai::c":{"key":"ACCESS-TOKEN","auth_mode":"oidc","refresh_token":"SECRET-REFRESH","expires_at":"2099-01-02T03:04:05.123456789Z"}})";
+        save(grok + "/auth.json", login);
+        save(home + "/private/key", "PRIVATE");
+
+        const QString base = panelaunch::sandboxAgentsBase();
+        panelaunch::Result pane;
+        panelaunch::ConfigFields cfg;
+        QString text;
+        QStringList dirs;
+        auto tidyPanes = qScopeGuard([&] {
+            for (const QString& d : dirs)
+                if (!d.isEmpty()) QDir(d).removeRecursively();
+        });
+        auto exec = [&](const QString& program, const QStringList& args) {
+            QProcess p;
+            p.setProcessChannelMode(QProcess::MergedChannels);
+            p.start(program, args);
+            p.waitForFinished(20000);
+            text = QString::fromUtf8(p.readAll());
+            return p.exitStatus() == QProcess::NormalExit ? p.exitCode() : -1;
+        };
+        auto run = [&](const QString& directory, const QString& script) {
+            panelaunch::Request req;
+            req.paneId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            req.baseEnv = {"PATH=/usr/bin:/bin", "SHELL=/bin/sh", "HOME=" + home};
+            req.startDirectory = directory;
+            req.sandboxed = true;
+            req.command = script;
+            pane = panelaunch::prepare(panelaunch::buildSpec(cfg, req));
+            dirs << pane.proofDir;
+            return pane.ok ? exec(pane.program, pane.args) : -2;
+        };
+        auto all = [&] {
+            QStringList out;
+            QDirIterator it(grok, QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+            while (it.hasNext()) out << it.next();
+            out.sort();
+            return out;
+        };
+        const QStringList before = all();
+
+        // The settings and the login, and nothing of any project's.
+        QCOMPARE(run(app, "ls -RA ~/.grok; grep -r . ~/.grok; ls -l ~/.grok/auth.json"), 0);
+        QCOMPARE(text.count("SETTING"), files.size() + folders.size() + 3);
+        QVERIFY2(text.contains("ACCESS-TOKEN") && text.contains("INSTALLED") && text.contains("-rw-------"), qPrintable(text));
+        QVERIFY2(!text.contains("SECRET") && !text.contains("refresh") && !text.contains("session_search") && !text.contains("worktrees.db"), qPrintable(text));
+        QVERIFY2(!pane.args.join(' ').contains("TOKEN") && !pane.env.join(' ').contains("TOKEN") && !pane.notice.contains("TOKEN"), "token");
+        QVERIFY2(!pane.notice.contains("Grok"), qPrintable(pane.notice));
+
+        // None can be changed, moved away or replaced, present or missing.
+        auto readOnly = [&] {
+            QString script = "cd ~/.grok; ";
+            for (const QString& f : files) script += QString("echo MINE >> %1 && echo WROTE %1; rm -f %1; mv %1 away && echo MOVED %1; ").arg(f);
+            for (const QString& f : folders) script += QString("echo MINE > %1/mine && echo WROTE %1; rm -rf %1; mv %1 away && echo MOVED %1; ").arg(f);
+            return run(app, script + "grep -rs MINE . ; true");
+        };
+        QCOMPARE(readOnly(), 0);
+        QVERIFY2(!text.contains("WROTE") && !text.contains("MOVED") && !text.contains("MINE"), qPrintable(text));
+        QCOMPARE(all(), before);
+        // What the edit gate's check goes by is the same with nothing there.
+        for (const QString& f : files) QVERIFY(QFile::remove(grok + '/' + f));
+        for (const QString& f : folders) QVERIFY(QDir(grok + '/' + f).removeRecursively());
+        QVERIFY(QFile::link(home + "/nowhere", grok + "/config.toml"));
+        QCOMPARE(readOnly(), 0);
+        QVERIFY2(!text.contains("WROTE") && !text.contains("MOVED") && !text.contains("MINE"), qPrintable(text));
+        QCOMPARE(run(app, "cd ~/.grok; cat " + files.join(' ') + " | wc -c; ls -A " + folders.join(' ') + " | grep -v : | grep -c ."), 1);
+        QCOMPARE(text.simplified(), QString("0 0"));
+        // Nor has Cortland made any of it in the real folder.
+        for (const QString& f : files + folders) QVERIFY2(!QFileInfo::exists(grok + '/' + f), qPrintable(f));
+        {
+            const QString helpers = dir.path() + "/helpers", etc = dir.path() + "/etc";
+            fakeHelpers(helpers);
+            AgentInstaller installer(home, helpers);
+            QVERIFY(installer.install("grok"));
+            QVERIFY(grokgate::installed(home, etc));
+            QDir().mkpath(dir.path() + "/inside/.grok");
+            for (const auto& st : groksandbox::settings(home, groksandbox::standInFolder(base)))
+                QVERIFY(QFile::link(st.source, dir.path() + "/inside/.grok/" + st.path));
+            QVERIFY(grokgate::installed(dir.path() + "/inside", etc));
+        }
+
+        // A conversation stays in the workspace's folder, for its next pane only.
+        const QString id = "01a2d3f4-0000-7000-8000-000000000001", session = "~/.grok/sessions/%2Fw%2Fapp/" + id;
+        const QByteArray prompt = R"({"timestamp":1798876800,"params":{"update":{"sessionUpdate":"user_message_chunk","_meta":{"promptIndex":0},"content":{"type":"text","text":"begun inside"}}}})";
+        QCOMPARE(run(app, "mkdir -p " + session + "; echo '" + prompt + "' > " + session + "/updates.jsonl; echo x > ~/.grok/daemon/sock"), 0);
+        QVERIFY(!QFileInfo::exists(grok + "/sessions/%2Fw%2Fapp"));
+        QCOMPARE(run(app, "cat " + session + "/updates.jsonl; ls -A ~/.grok/daemon | wc -l"), 0);
+        QVERIFY2(text.contains("begun inside") && text.trimmed().endsWith("\n0"), qPrintable(text));
+        QVERIFY(run(other, "cat " + session + "/updates.jsonl") != 0);
+        QVERIFY(groksandbox::used(base, app) && !groksandbox::used(base, home + "/w/never"));
+        const codexsandbox::Workspace w{home, app};
+        const QString log = groksandbox::outsidePath(base, w, grok + "/sessions/%2Fw%2Fapp/" + id + "/updates.jsonl");
+        QVERIFY(content(log).contains("begun inside"));
+        QCOMPARE(groksandbox::outsidePath(base, w, home + "/x"), home + "/x");
+        const auto records = sessionrecall::scanner::scan(sessionrecall::Roots::forHome(home));
+        QVERIFY(std::any_of(records.cbegin(), records.cend(), [&](const sessionrecall::Record& r) { return r.resumeId == id && r.cwd == app && r.logPath == log; }));
+
+        // An ordinary pane says where it can be resumed, by Session Recall and
+        // from a shell, and only for one that's a sandbox's.
+        const QString why = groksandbox::whyNotOutside(base, home, id);
+        QVERIFY2(why.contains("~/w/app") && why.contains("can only be resumed in one"), qPrintable(why));
+        QVERIFY(groksandbox::whyNotOutside(base, home, "x").isEmpty());
+        {
+            const QString bin = home + "/fake", script = home + "/i.bash";
+            save(bin + "/grok", "#!/bin/sh\necho RAN \"$@\"\n");
+            QFile::setPermissions(bin + "/grok", QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+            shellintegration::setBaseDirectory(home + "/si");
+            const auto ordinary = qScopeGuard([] { shellintegration::setBaseDirectory({}); });
+            shellintegration::install();
+            write(script, shellintegration::bashScript().toUtf8());
+            const QString env = "export TERM_PROGRAM=Cortland PATH=" + bin + ":/usr/bin:/bin; ", mine = "01a2d3f4-0000-7000-8000-000000000002";
+            for (const QString& how : {". " + script + "; grok", shellintegration::shimDirectory() + "/grok"}) {
+                for (const char* flag : {" --resume ", " --resume=", " -r "}) {
+                    QVERIFY(exec("bash", {"-c", env + how + flag + id}) != 0);
+                    QVERIFY2(text.contains(app) && text.contains("can only be resumed in one") && !text.contains("RAN"), qPrintable(text));
+                }
+                QCOMPARE(exec("bash", {"-c", env + how + " --resume " + mine}), 0);
+                QVERIFY2(text.contains("RAN") && !text.contains("sandboxed"), qPrintable(text));
+            }
+            // A sandbox can't claim one of the person's own.
+            QCOMPARE(run(app, "mkdir -p ~/.grok/sessions/x/" + mine + "; echo > ~/.grok/sessions/x/" + mine + "/updates.jsonl"), 0);
+            QVERIFY(!groksandbox::whyNotOutside(base, home, mine).isEmpty());
+            QVERIFY(QDir().mkpath(grok + "/sessions/y/" + mine));
+            QVERIFY(groksandbox::whyNotOutside(base, home, mine).isEmpty());
+            QCOMPARE(exec("bash", {"-c", env + ". " + script + "; grok --resume " + mine}), 0);
+        }
+
+        // Links and folders in the way don't stop the next pane, nor lead a
+        // write or the login anywhere.
+        QCOMPARE(run(app, "cd ~/.grok; rm -f auth.json; ln -s ~/private/key auth.json; rm -rf daemon; true"), 0);
+        const QString own = groksandbox::grokFolder(base, app);
+        QVERIFY(QFile::remove(own + "/config.toml") && QDir(own + "/hooks").removeRecursively());
+        QVERIFY(QFile::link(home + "/private/key", own + "/config.toml") && QFile::link(home + "/private", own + "/hooks"));
+        QCOMPARE(run(app, "cat ~/.grok/auth.json ~/.grok/config.toml; ls ~/.grok/hooks"), 0);
+        QVERIFY2(text.contains("ACCESS-TOKEN") && !text.contains("PRIVATE") && text.contains("cortland.json"), qPrintable(text));
+        QCOMPARE(content(home + "/private/key"), QString("PRIVATE"));
+        QCOMPARE(QDir(home + "/private").entryList(QDir::NoDotAndDotDot | QDir::AllEntries), QStringList{"key"});
+        QCOMPARE(content(grok + "/auth.json").toUtf8(), login);
+
+        // A check with the pane's kept arguments runs, with its folder there or gone.
+        {
+            QString error;
+            const QString folder = codexsandbox::workspaceFolder(base, app);
+            QVERIFY2(exec(pane.program, verify::sandboxedArgs(pane.sandboxArgs, app, app, "ls ~/.grok/config.toml", &error)) == 0, qPrintable(text));
+            QVERIFY(QDir().rename(folder, base + "/away"));
+            QVERIFY2(exec(pane.program, verify::sandboxedArgs(pane.sandboxArgs, app, app, "ls ~/.grok/config.toml", &error)) == 0, qPrintable(text));
+            QVERIFY(QDir().rename(base + "/away", folder));
+        }
+
+        // The person's extras open the real one, and nothing is made in it.
+        cfg.sandboxExtraRo = {"~/.grok"};
+        const QStringList real = all();
+        QCOMPARE(run(app, "cat ~/.grok/worktrees.db && ! echo x > ~/.grok/x"), 0);
+        cfg.sandboxExtraRo.clear();
+        cfg.sandboxExtraRw = {"~/.grok"};
+        QCOMPARE(run(app, "cat ~/.grok/worktrees.db && ! echo x >> ~/.grok/hooks/cortland.json"), 0);
+        QCOMPARE(all(), real);
+        cfg.sandboxExtraRw.clear();
+
+        // A login that can't be used gives none, and a notice; an expired one too.
+        save(grok + "/auth.json", R"({"tokens":["SECRET-REFRESH"]})");
+        QVERIFY(run(app, "cat ~/.grok/auth.json") != 0);
+        QVERIFY2(pane.notice.contains("couldn't read your Grok login") && !pane.notice.contains("SECRET"), qPrintable(pane.notice));
+        save(grok + "/auth.json", QByteArray(login).replace("2099", "2020"));
+        QCOMPARE(run(app, "true"), 0);
+        QVERIFY2(pane.notice.contains("Grok's login has expired") && pane.notice.contains("once in an ordinary pane"), qPrintable(pane.notice));
+        QVERIFY(QFile::remove(grok + "/auth.json"));
+        QVERIFY(run(app, "cat ~/.grok/auth.json") != 0);
+        QVERIFY2(!pane.notice.contains("Grok"), qPrintable(pane.notice));
+
+        // A workspace that's gone keeps its conversations, and leaves nothing else.
+        QVERIFY(QDir(home + "/w").removeRecursively());
+        groksandbox::tidy(base, {app, other}, -60);
+        QVERIFY(QFileInfo(groksandbox::grokFolder(base, other)).isDir());
+        groksandbox::tidy(base, {}, -60);
+        QVERIFY(!QFileInfo::exists(groksandbox::grokFolder(base, other)) && QFileInfo::exists(log));
+    }
+
+    // What counts as a login of Grok's, and that no copy has what could renew it.
+    void grokLoginCopies() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", base = dir.path() + "/state", auth = home + "/.grok/auth.json";
+        QVERIFY(QDir().mkpath(home + "/ws"));
+        QVERIFY(groksandbox::prepare(base, {home, home + "/ws"}).folder.isEmpty() && !QFileInfo::exists(base));  // no ~/.grok
+        QVERIFY(QDir().mkpath(home + "/.grok"));
+        auto content = [](const QString& path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
+        };
+        const QByteArray good = R"({"i::c":{"key":"ACCESS-1","auth_mode":"oidc","refresh_token":"REFRESH-1","expires_at":"2027-01-02T09:04:05.123456789Z",
+                                            "more":{"Refresh-Token":"REFRESH-2","refreshToken":["REFRESH-3"],"n":7}}})";
+        write(auth, good);
+        const QString copy = groksandbox::prepare(base, {home, home + "/ws"}).folder + "/auth.json";
+        QVERIFY2(content(copy).contains("ACCESS-1") && content(copy).contains("\"n\":7"), content(copy));
+        QVERIFY2(!content(copy).contains("REFRESH") && !content(copy).toLower().contains("refresh"), content(copy));
+        QVERIFY(groksandbox::canRenew(good) && !groksandbox::canRenew(content(copy)));
+        QCOMPARE(groksandbox::loginExpiry(good).value_or(0), QDateTime::fromString("2027-01-02T09:04:05Z", Qt::ISODate).toSecsSinceEpoch());
+        QCOMPARE(groksandbox::loginExpiry(content(copy)), groksandbox::loginExpiry(good));
+        // The last of several; an API key doesn't expire.
+        QCOMPARE(groksandbox::loginExpiry(R"({"a":{"key":"K","expires_at":"2027-01-02T00:00:00Z"},"b":{"key":"K","expires_at":"2027-01-03T00:00:00+00:00"}})").value_or(0),
+                 QDateTime::fromString("2027-01-03T00:00:00Z", Qt::ISODate).toSecsSinceEpoch());
+        QVERIFY(!groksandbox::loginExpiry(R"({"a":{"key":"K"}})") && groksandbox::loginForSandbox(R"({"a":{"key":"K"}})"));
+
+        for (const QByteArray& bad : {QByteArray(), good.left(60), QByteArray("[]"), QByteArray("7"), QByteArray(R"({"key":"K"})"),
+                                      QByteArray(R"({"i":{"key":""}})"), QByteArray(R"({"i":{"token":"T"}})"), QByteArray(R"({"i":{"key":["K"]}})"),
+                                      QByteArray(R"({"i":{"key":"K","expires_at":"soon"}})"), QByteArray(R"({"i":{"key":"K","expires_at":7}})"),
+                                      // The same token under another name.
+                                      QByteArray(R"({"i":{"key":"K","refresh_token":"REFRESH-1","renew_with":"v1:REFRESH-1"}})")}) {
+            QVERIFY2(!groksandbox::loginForSandbox(bad), bad);
+            write(auth, good);
+            groksandbox::syncLogins(base, home);
+            QVERIFY(QFileInfo::exists(copy));
+            write(auth, bad);
+            groksandbox::syncLogins(base, home);
+            QVERIFY2(!QFileInfo::exists(copy), bad);
+            QCOMPARE(content(auth), bad);
+        }
+        // Another account's replaces it, by rename; signing out removes it.
+        write(auth, good);
+        groksandbox::syncLogins(base, home);
+        QFile held(copy);
+        QVERIFY(held.open(QIODevice::ReadOnly));
+        write(auth, QByteArray(good).replace("ACCESS-1", "ACCESS-2"));
+        groksandbox::syncLogins(base, home);
+        QVERIFY(content(copy).contains("ACCESS-2") && held.readAll().contains("ACCESS-1"));
+        QCOMPARE(QFile::permissions(copy) & (QFile::ReadGroup | QFile::ReadOther | QFile::WriteGroup | QFile::WriteOther), QFile::Permissions());
+        for (const bool empty : {true, false}) {
+            write(auth, good);
+            groksandbox::syncLogins(base, home);
+            QVERIFY(QFileInfo::exists(copy));
+            if (empty) write(auth, "{}");
+            else QVERIFY(QFile::remove(auth));
+            groksandbox::syncLogins(base, home);
+            QVERIFY(!QFileInfo::exists(copy));
+            QVERIFY(groksandbox::prepare(base, {home, home + "/ws"}).notice.isEmpty());
+        }
     }
 
     // What counts as a login, and that nothing less replaces a good copy.

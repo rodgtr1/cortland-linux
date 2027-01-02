@@ -220,14 +220,9 @@ std::optional<QByteArray> credentialsForSandbox(const QByteArray& saved) {
     return QJsonDocument(withoutRefreshTokens(doc.object(), false).toObject()).toJson(QJsonDocument::Compact);
 }
 
-// One of the person's login files. `gone` only when it surely isn't there.
+// One of the person's login files.
 QByteArray savedFile(const QString& home, const char* name, bool* gone = nullptr) {
-    const QString path = home + QStringLiteral("/.codex/") + QLatin1String(name);
-    const Fd fd(::open(QFile::encodeName(path).constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
-    if (gone) *gone = !fd.ok() && errno == ENOENT;
-    QFile f;
-    if (!fd.ok() || !f.open(fd.get(), QIODevice::ReadOnly)) return {};
-    return f.read(kMaxLogin);
+    return readOwnFile(home + QStringLiteral("/.codex/") + QLatin1String(name), gone);
 }
 
 void syncLoginsInto(const QString& folder, const QString& home) {
@@ -256,15 +251,6 @@ QStringList workspaceFolders(const QString& base) {
     for (const QFileInfo& f : QDir(base).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks))
         if (QFileInfo(f.filePath() + kCodex).isDir()) out << f.filePath();
     return out;
-}
-
-std::optional<Workspace> workspaceOf(const QString& folder) {
-    QFile f(folder + kAbout);
-    if (!f.open(QIODevice::ReadOnly)) return std::nullopt;
-    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
-    const Workspace w{o.value(QStringLiteral("home")).toString(), o.value(QStringLiteral("root")).toString()};
-    if (w.home.isEmpty()) return std::nullopt;
-    return w;
 }
 
 // Every conversation's id in ~/.codex, whatever file it's in.
@@ -339,6 +325,23 @@ QString workspaceFolder(const QString& base, const QString& root) {
     if (root.isEmpty()) return base + QStringLiteral("/none");
     return base + QLatin1Char('/') +
            QString::fromLatin1(QCryptographicHash::hash(QDir::cleanPath(root).toUtf8(), QCryptographicHash::Sha256).toHex().left(24));
+}
+
+std::optional<Workspace> workspaceOf(const QString& folder) {
+    QFile f(folder + kAbout);
+    if (!f.open(QIODevice::ReadOnly)) return std::nullopt;
+    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+    const Workspace w{o.value(QStringLiteral("home")).toString(), o.value(QStringLiteral("root")).toString()};
+    if (w.home.isEmpty()) return std::nullopt;
+    return w;
+}
+
+QByteArray readOwnFile(const QString& path, bool* gone) {
+    const Fd fd(::open(QFile::encodeName(path).constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC));
+    if (gone) *gone = !fd.ok() && errno == ENOENT;
+    QFile f;
+    if (!fd.ok() || !f.open(fd.get(), QIODevice::ReadOnly)) return {};
+    return f.read(kMaxLogin);
 }
 
 QString codexFolder(const QString& base, const QString& root) { return workspaceFolder(base, root) + kCodex; }

@@ -1708,8 +1708,6 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
             if (!queue::canMarkReady(it, hasChecks, &why)) return fail(QStringLiteral("%1: %2").arg(it.id, why));
             if (const QString bad = sandboxAllowError(it); !bad.isEmpty())
                 return fail(QStringLiteral("%1: %2").arg(it.id, bad));
-            if (const QString bad = queueSandboxAgentError(it); !bad.isEmpty())
-                return fail(QStringLiteral("%1: %2").arg(it.id, bad));
             queue::apply(it, queue::Event::MarkReady);
             marked << it;
             done << it.id;
@@ -2149,7 +2147,6 @@ void DaemonServer::queueAction(IpcConnection* conn, const QString& action, const
         }
         if (r.value(QStringLiteral("unsandboxed")).toBool()) it.sandbox = false;
         if (!queue::apply(it, queue::Event::Retry, &error)) return fail(error);
-        if (const QString bad = queueSandboxAgentError(it); !bad.isEmpty()) return fail(QStringLiteral("%1: %2").arg(it.id, bad));
         if (!queue::saveItem(qdir, it, &error)) return fail(error);
         queueTrust(root, it);
         // The new run gets reviews of its own (the old ones stay in its task file).
@@ -2368,7 +2365,6 @@ QJsonObject DaemonServer::queueAdd(const QString& root, const QJsonObject& r, bo
         QString why;
         if (!queue::canMarkReady(it, hasChecks, &why)) return why;
         if (const QString bad = sandboxAllowError(it); !bad.isEmpty()) return bad;
-        if (const QString bad = queueSandboxAgentError(it); !bad.isEmpty()) return bad;
         queue::apply(it, queue::Event::MarkReady);
         return {};
     };

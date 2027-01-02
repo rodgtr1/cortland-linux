@@ -32,6 +32,7 @@
 #include <unistd.h>
 
 #include "agysandbox.h"
+#include "groksandbox.h"
 #include "panelaunch.h"
 #include "agentinstaller.h"
 #include "approvals.h"
@@ -946,9 +947,13 @@ int main(int argc, char* argv[]) {
     HandoffCoordinator handoffs(&automation);
     // CORTLAND_RECALL_HOME points Session Recall at another home's logs (tests).
     SessionRecallModel recall(qEnvironmentVariable("CORTLAND_RECALL_HOME"));
-    recall.setWhyNot([](const sessionrecall::Record& r) {
-        return r.agent == sessionrecall::Agent::Agy
-            ? agysandbox::whyNotOutside(panelaunch::sandboxAgentsBase(), QDir::homePath(), r.resumeId) : QString();
+    recall.setWhyNot([&config](const sessionrecall::Record& r) {
+        if (r.agent == sessionrecall::Agent::Agy)
+            return agysandbox::whyNotOutside(panelaunch::sandboxAgentsBase(), QDir::homePath(), r.resumeId);
+        // With [sandbox] enabled it opens in a sandboxed pane of its workspace.
+        if (r.agent == sessionrecall::Agent::Grok && !config.sandboxEnabled())
+            return groksandbox::whyNotOutside(panelaunch::sandboxAgentsBase(), QDir::homePath(), r.resumeId);
+        return QString();
     });
     recall.setRunningPane([&automation](const QString& logPath) { return automation.paneRunningSession(logPath); });
     auto applyHandoff = [&] { handoffs.setConfiguredPrompt(config.value("handoff", "prompt").toString()); };

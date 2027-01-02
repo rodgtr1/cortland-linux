@@ -1,6 +1,7 @@
 #include "panelaunch.h"
 
 #include "agysandbox.h"
+#include "groksandbox.h"
 #include "config.h"
 #include "droppaths.h"
 #include "gitguard.h"
@@ -309,6 +310,9 @@ Result prepare(const Spec& spec) {
             : agysandbox::Prepared{};
         opts.agyDir = agy.folder;
         opts.agyLock = agy.lock;
+        const groksandbox::Prepared grok = groksandbox::prepare(sandboxAgentsBase(), {workspace.home, workspace.root});
+        opts.grokDir = grok.folder;
+        opts.grokStandIns = groksandbox::standInFolder(sandboxAgentsBase());
         args = Sandbox::buildArgs(program, args, opts);
         program = Sandbox::bwrapPath();
         out.sandboxArgs = args;
@@ -347,6 +351,7 @@ Result prepare(const Spec& spec) {
         }
         if (!codexProblem.isEmpty()) notices << codexProblem;
         if (!agy.notice.isEmpty()) notices << agy.notice;
+        if (!grok.notice.isEmpty()) notices << grok.notice;
         if (const auto expires = codexsandbox::loginExpiry(codexsandbox::savedLogin(home));
             !opts.codexDir.isEmpty() && expires && *expires <= QDateTime::currentSecsSinceEpoch()) {
             notices << QStringLiteral(
