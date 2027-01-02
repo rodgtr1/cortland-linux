@@ -68,7 +68,7 @@ bool typesValid(const QJsonObject& r) {
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
                                       "raise", "accepted", "wait", "sandbox_trust", "close_tab",
                                       "inherit_sandbox"};
-    static const QStringList ints = {"lines", "timeout_ms", "protocol_version"};
+    static const QStringList ints = {"lines", "timeout_ms", "protocol_version", "age_ms"};
     const QString action = r.value("action").toString();
     for (auto it = r.begin(); it != r.end(); ++it) {
         const QJsonValue v = it.value();
@@ -2354,7 +2354,7 @@ void Automation::handleTask(IpcConnection* c, const QString& action, const QJson
         w.status = "starting";
         // An agent starts with Cortland's brief as its prompt: who it is, the
         // request verbatim, its part, and how to ask and report.
-        static const QStringList agents = {"claude", "codex", "pi", "agy", "antigravity", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot"};
+        static const QStringList agents = {"claude", "codex", "pi", "agy", "antigravity", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot", "grok"};
         const bool isAgent = agents.contains(QFileInfo(argv.first()).fileName());
         const bool brief = r.contains("brief") ? r.value("brief").toBool() : isAgent;
         if (brief) {
@@ -3350,10 +3350,15 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
             const auto parsed = telemetry::TranscriptUsage::fromJsonString(r.value("telemetry").toString().toUtf8());
             if (!parsed) return invalid();
             usage = parsed->toJson().toVariantMap();
-            m_telemetry.insert(paneId, usage);
-        } else {
-            m_telemetry.remove(paneId);
         }
+        // Sent late (Grok's are), it says nothing once the pane has a newer one.
+        const qint64 askedAt = telemetry::askedAtMs(r);
+        if (askedAt < m_telemetryAt.value(paneId)) return c->reply(ok());
+        m_telemetryAt.insert(paneId, askedAt);
+        if (usage.isEmpty()) m_telemetry.remove(paneId);
+        else m_telemetry.insert(paneId, usage);
+        for (const QString& id : m_telemetryAt.keys())
+            if (id != paneId && !pane(id) && !m_headless.contains(id)) m_telemetryAt.remove(id);
         // Usage for panes that are gone is dropped; the reporter, and
         // headless workers (no pane, still in the inbox), are kept.
         for (const QString& id : m_telemetry.keys())
@@ -3409,7 +3414,9 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         QPointer<IpcConnection> conn(c);
         const int id = m_desk->request(scope, path, oldText, newText, [conn](bool accepted) {
             if (conn) conn->reply({{"ok", true}, {"accepted", accepted}});
-        }, approval::isAmbiguous(raw), callerPaneId);
+        }, approval::isAmbiguous(raw), callerPaneId, r.value("must_review").toBool() ? std::function<void()>([conn] {
+            if (conn) conn->reply(fail("Cortland closed before anyone answered"));
+        }) : nullptr);
         if (id > 0 && conn) {
             // Parked: answer when a person decides, or drop the entry if the
             // hook process dies first.

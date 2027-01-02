@@ -163,6 +163,10 @@ struct DaemonSession {
     QJsonObject meta;
     QVariantMap telemetry;
     QString logPath;
+    // When the hook behind the latest telemetry ran, and when the last command
+    // finished (telemetry::askedAtMs): a report sent late can be older.
+    qint64 telemetryAtMs = 0;
+    qint64 commandOverAtMs = 0;
     // The agent that sent its last proof (keptproof::agentName): it may have
     // exited, and logPath with it, by the time the pane closes.
     QString proofAgent;
@@ -189,7 +193,7 @@ struct DaemonSession {
     // An agent's status report, from its hooks.
     void agentToken(const QString& token);
     // What came with one, or alone when its terminal had the status: what the
-    // agent is doing (docs/protocol.md, 7.6).
+    // agent is doing (docs/protocol.md, 7.7).
     void agentActivity(const QJsonObject& activity);
     // Counts its agent's reports: the state can stay the same over one.
     quint64 reports = 0;

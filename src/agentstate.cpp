@@ -22,12 +22,15 @@ const QStringList kPromptMarkers = {
     "do you trust the files in this folder?",
     // agy's, likewise.
     "do you trust the contents of this project?",
+    // Grok's, likewise.
+    "do you trust the contents of this directory?",
 };
 
 const QStringList kTrustMarkers = {
     "is this a project you created or one you trust?",
     "do you trust the files in this folder?",
     "do you trust the contents of this project?",
+    "do you trust the contents of this directory?",
 };
 
 // agy's menus (a permission, a question), by their layout: the question's
@@ -53,6 +56,12 @@ bool isAnswerKey(const QByteArray& bytes) {
     const char last = bytes.back();
     const bool digit = bytes.size() == 1 && last >= '1' && last <= '9';
     return last == '\r' || last == '\n' || digit;
+}
+
+// Grok's folder-trust question also takes a bare y ("Yes, proceed   y").
+bool isGrokTrustPrompt(const QString& lowered) {
+    const QString hay = squash(lowered);
+    return containsLoose(hay, "do you trust the contents of this directory?") && containsLoose(hay, "yes, proceed");
 }
 
 // A marker must start a line once leading spaces and box borders are
@@ -187,6 +196,7 @@ void AgentStateDetector::apply(State s, bool authoritative) {
 void AgentStateDetector::reset() {
     m_explicit = false;
     m_promptReady = false;
+    m_promptTakesY = false;
     m_promptTail.clear();
     m_gatedPoll.stop();
     m_gated = false;
@@ -212,6 +222,7 @@ void AgentStateDetector::watchPromptBeforeHooks(const QByteArray& raw) {
     const QString text = StreamScanner::transcript(QString::fromUtf8(m_promptTail)).toLower();
     if (promptMarkers(text, false).isEmpty()) return;
     m_promptReady = true;
+    m_promptTakesY = isGrokTrustPrompt(text);
     apply(Ready, false);
 }
 
@@ -259,6 +270,7 @@ void AgentStateDetector::handleOutput(const QString& text) {
         m_quiet.stop();
         // The trust prompt comes before the hooks: answered, it is idle again.
         if (isTrustPrompt(m_recent)) m_promptReady = true;
+        m_promptTakesY = isGrokTrustPrompt(m_recent);
         apply(Ready, false);
         return;
     }
@@ -288,11 +300,13 @@ void AgentStateDetector::handleInput(const QByteArray& bytes) {
     // A prompt on screen with no hook to say so: only an answer moves on
     // from it (an arrow key choosing a line doesn't), or mail held for it
     // would go into the still-open prompt.
-    if (m_state == Ready && !isAnswerKey(bytes)) return;
+    const bool saidYes = m_promptReady && m_promptTakesY && bytes.toLower() == "y";
+    if (m_state == Ready && !isAnswerKey(bytes) && !saidYes) return;
     if (m_promptReady) {
         // Answered a prompt from before the hooks (the folder-trust one):
         // back to idle until they report.
         m_promptReady = false;
+        m_promptTakesY = false;
         m_promptTail.clear();
         m_suppressed = promptMarkers(m_recent, false);
         m_recent.clear();
@@ -322,4 +336,10 @@ void AgentStateDetector::processExited(bool worker) {
     }
 }
 
-void AgentStateDetector::approvalParked(bool parked) { apply(parked ? Ready : Working, true); }
+void AgentStateDetector::approvalParked(bool parked) {
+    // The turn may be over before its card is gone: Grok's hook for Ctrl+C can
+    // report done before the gate it stops hangs up. No report would follow to
+    // put a pane made busy here right again.
+    if (!parked && (m_state == Done || m_state == Idle)) return;
+    apply(parked ? Ready : Working, true);
+}

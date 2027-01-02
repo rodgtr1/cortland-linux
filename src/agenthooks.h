@@ -28,6 +28,9 @@ QList<StatusHook> sharedStatusHooks();
 // Additional status hooks supported by Claude Code.
 QList<StatusHook> claudeOnlyStatusHooks();
 
+// Grok's, in ~/.grok/hooks/cortland.json (docs/protocol.md §7.6).
+QList<StatusHook> grokStatusHooks();
+
 QString shellQuotedIfNeeded(const QString& path);
 QByteArray twoSpaceJson(const QJsonObject& obj);
 QString tomlString(QString value);
@@ -35,6 +38,9 @@ QString tomlString(QString value);
 // Appends all Cortland hooks for Claude Code into `hooks` (deduplicating by
 // helper basename + arguments so existing installs at another path count).
 void addClaudeHooks(QJsonObject& hooks, const QString& statusBin, const QString& telemetryBin);
+
+// The same for Grok, whose hook files have the same shape.
+void addGrokHooks(QJsonObject& hooks, const QString& statusBin, const QString& telemetryBin);
 
 // Builds a standalone Claude Code `--settings` JSON document containing all
 // Cortland hooks pointing at helpers in `helperDir`.

@@ -1,6 +1,8 @@
 #include "telemetrycore.h"
 
+#include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonValue>
 #include <QRegularExpression>
@@ -11,6 +13,7 @@ namespace telemetry {
 namespace {
 
 constexpr qint64 kChunkSize = 1 << 16;
+constexpr double kGrokTicksPerUSD = 1e10;
 
 // A JSON number as a token count. The Swift parsers read every number through
 // NSNumber.doubleValue and round, so a float-encoded integer such as 1.5e6 or
@@ -131,18 +134,31 @@ std::optional<TranscriptUsage> TranscriptUsage::fromJsonString(const QByteArray&
     return fromJson(doc.object());
 }
 
+qint64 askedAtMs(const QJsonObject& request) {
+    QElapsedTimer now;
+    now.start();
+    return now.msecsSinceReference() - std::clamp<qint64>(toCount(request.value("age_ms")), 0, 60'000);
+}
+
 // ---- Transcript parsing -------------------------------------------------------
 
 Agent agentFromName(const QString& name) {
     if (name == QLatin1StringView("codex")) return Agent::Codex;
     if (name == QLatin1StringView("pi")) return Agent::Pi;
     if (name == QLatin1StringView("agy")) return Agent::Agy;
+    if (name == QLatin1StringView("grok")) return Agent::Grok;
     return Agent::Claude;
 }
 
 TranscriptAggregator::TranscriptAggregator(Agent agent) : m_agent(agent) {}
 
 void TranscriptAggregator::addLine(QByteArrayView line) {
+    if (m_agent == Agent::Grok) {
+        // Most lines are pieces of an answer, which count for nothing, so only
+        // those that can matter are parsed.
+        if (!line.contains("\"totalTokens\"") && !line.contains("\"turn_completed\"") && !line.contains("\"user_message_chunk\""))
+            return;
+    }
     // A live transcript is appended to while it is read, so a half-written or
     // malformed line is skipped rather than failing the whole parse.
     QJsonParseError error;
@@ -153,6 +169,7 @@ void TranscriptAggregator::addLine(QByteArrayView line) {
     case Agent::Codex: addCodex(doc.object()); break;
     case Agent::Pi: addPi(doc.object()); break;
     case Agent::Agy: addAgy(doc.object()); break;
+    case Agent::Grok: addGrok(doc.object()); break;
     }
 }
 
@@ -322,6 +339,47 @@ void TranscriptAggregator::addAgy(const QJsonObject& object) {
     m_usage.contextTokens = now.input + now.cacheRead;
 }
 
+void TranscriptAggregator::addGrok(const QJsonObject& object) {
+    const QJsonObject params = object.value("params").toObject();
+    // Any line can say how full the context is. A totalTokens elsewhere in one
+    // is something else: a turn's sum, a tool's output.
+    if (const QJsonValue size = params.value("_meta").toObject().value("totalTokens"); size.isDouble())
+        m_grokContext = toCount(size);
+    const QJsonObject update = params.value("update").toObject();
+    const QString kind = update.value("sessionUpdate").toString();
+    if (kind == QLatin1StringView("user_message_chunk")) {
+        const QJsonObject meta = update.value("_meta").toObject();
+        if (const auto model = stringValue(meta.value("modelId"))) m_usage.model = model;
+        // The chunks of one prompt share its index. Going back in the session
+        // uses an index again, for another prompt.
+        const QJsonValue index = meta.value("promptIndex");
+        if (index.isDouble() && m_grokPrompt == toCount(index)) return;
+        m_grokPrompt = index.isDouble() ? std::optional(toCount(index)) : std::nullopt;
+        ++m_usage.userPrompts;
+        return;
+    }
+    if (kind != QLatin1StringView("turn_completed")) return;
+    m_grokPrompt.reset();
+    if (const auto id = stringValue(update.value("prompt_id"))) m_grokTurns.insert(*id);
+    if (!update.value("usage").isObject()) return;
+    // One turn's usage, however many model calls it took. inputTokens includes
+    // the cached part, and outputTokens the reasoning.
+    const QJsonObject usage = update.value("usage").toObject();
+    const qint64 input = toCount(usage.value("inputTokens"));
+    const qint64 cached = toCount(usage.value("cachedReadTokens"));
+    const qint64 output = toCount(usage.value("outputTokens"));
+    m_usage.inputTokens += std::max<qint64>(0, input - cached);
+    m_usage.cacheReadTokens += cached;
+    m_usage.outputTokens += output;
+    m_grokLastCalls = toCount(usage.value("modelCalls"));
+    m_usage.assistantResponses += std::max<qint64>(1, m_grokLastCalls);
+    m_grokLastTotal = usage.contains("totalTokens") ? toCount(usage.value("totalTokens")) : input + output;
+    if (const auto ticks = toNumber(usage.value("costUsdTicks"))) {
+        m_grokTicks += *ticks;
+        m_grokSawCost = true;
+    }
+}
+
 TranscriptUsage TranscriptAggregator::result() const {
     TranscriptUsage result = m_usage;
     switch (m_agent) {
@@ -350,6 +408,20 @@ TranscriptUsage TranscriptAggregator::result() const {
         break;
     case Agent::Agy:
         break;
+    case Agent::Grok:
+        if (m_grokSawCost) result.reportedCostUSD = m_grokTicks / kGrokTicksPerUSD;
+        if (!result.model) result.model = stringValue(m_grokSignals.value("primaryModelId"));
+        if (const qint64 window = toCount(m_grokSignals.value("contextWindowTokens")); window > 0)
+            result.reportedContextWindow = window;
+        // A turn of several calls adds them up, so its total isn't the
+        // context's size. After one of a single call it is, and the size in
+        // signals.json is wrong.
+        if (m_grokLastCalls == 1) {
+            result.contextTokens = m_grokLastTotal;
+        } else {
+            result.contextTokens = std::max(toCount(m_grokSignals.value("contextTokensUsed")), m_grokContext);
+        }
+        break;
     }
     return result;
 }
@@ -373,7 +445,14 @@ std::optional<TranscriptUsage> aggregateFile(Agent agent, const QString& path) {
         return true;
     });
     if (!opened) return std::nullopt;
+    if (agent == Agent::Grok) aggregator.setGrokSignals(grokSignals(path));
     return aggregator.result();
+}
+
+QJsonObject grokSignals(const QString& transcriptPath) {
+    QFile file(QFileInfo(transcriptPath).path() + QStringLiteral("/signals.json"));
+    if (!file.open(QIODevice::ReadOnly)) return {};
+    return QJsonDocument::fromJson(file.readAll()).object();
 }
 
 bool forEachLine(const QString& path, const LineHandler& handle, qint64 maxLineBytes) {

@@ -13,9 +13,9 @@
 namespace shellintegration {
 namespace {
 
-// The approval-mode helper and claude/codex/agy wrappers, shared by both
+// The approval-mode helper and claude/codex/agy/grok wrappers, shared by both
 // shells. claude and codex are identical to the Mac app's, so an agent behaves
-// the same on both; agy is Linux-only for now.
+// the same on both; agy and grok are Linux-only for now.
 // Says why agy can't resume a conversation that is kept in a sandbox's folder
 // (agysandbox.h) and has no link outside now: agy itself only says it isn't
 // found. In a sandbox there is nothing to find, so this says nothing there.
@@ -34,6 +34,17 @@ __cortland_agy_elsewhere() {
     [ -n "$db" ] || return 1
     root="$(command sed -n 's/^ *"root": "\(.*\)",\{0,1\}$/\1/p' "${db%/agy/*}/workspace.json" 2>/dev/null)"
     printf '%s\n' "This agy conversation belongs to the sandboxed panes of ${root:-another workspace}. If one is still open, close them all and try again in a moment. Or resume it in a sandboxed pane there." >&2
+}
+)SH";
+
+// Whether Cortland's edit gate will ask in Grok's place (grokgate.h). The helper
+// that Grok's hook names is the one that says so; one that's gone, or too old to
+// know the question, doesn't.
+const char* kGrokGate = R"SH(
+__cortland_grok_gate() {
+    local helper
+    helper="$(command sed -n "s|.*\"command\": *\"'\{0,1\}\(/[^\"'\\\\]*/cortland-agent-status\)'\{0,1\} edit-gate grok\".*|\1|p" "$HOME/.grok/hooks/cortland.json" 2>/dev/null | command head -n 1)"
+    [ -x "$helper" ] && "$helper" gate-installed grok </dev/null >/dev/null 2>&1
 }
 )SH";
 
@@ -147,6 +158,36 @@ agy() {
         review) command agy --mode auto "$@" ;;
         bypass) command agy --dangerously-skip-permissions "$@" ;;
         *) command agy --settings '{"agentMode":""}' "$@" ;;
+    esac
+}
+
+# Grok asks before edits even in its acceptEdits mode, and after a hook allows
+# one, so only `--allow Edit` stops it. In ask mode that leaves the asking to
+# Cortland's gate, which the variable tells never to stay silent: without the
+# gate, Grok asks by itself. The variable is emptied elsewhere, as this may run
+# inside another Grok. Keep the list of subcommands the same in kGrokShim.
+grok() {
+    local arg mode
+    case "${1-}" in
+        agent|clone|completions|dashboard|doctor|du|disk-usage|export|help|inspect|leader|login|logout|mcp|memory|models|plugin|sessions|setup|trace|update|usage|version|v|worker|worktree|wrap)
+            command grok "$@"; return ;;
+    esac
+    for arg in "$@"; do
+        case "$arg" in
+            --permission-mode|--permission-mode=*|--always-approve|--yolo) command grok "$@"; return ;;
+        esac
+    done
+    mode="$(__cortland_approval_mode)"
+    case "$mode" in
+        auto) CORTLAND_GROK_EDIT_GATE= command grok --permission-mode default --allow Edit "$@" ;;
+        review) CORTLAND_GROK_EDIT_GATE= command grok --permission-mode auto "$@" ;;
+        bypass) CORTLAND_GROK_EDIT_GATE= command grok --always-approve "$@" ;;
+        *)
+            if __cortland_grok_gate; then
+                CORTLAND_GROK_EDIT_GATE=ask command grok --permission-mode default --allow Edit "$@"
+            else
+                CORTLAND_GROK_EDIT_GATE= command grok --permission-mode default "$@"
+            fi ;;
     esac
 }
 )SH";
@@ -416,9 +457,34 @@ case "$mode" in
 esac
 )SH";
 
+// The same rules as the grok() wrapper's (kWrappers).
+const char* kGrokShim = R"SH(
+case "${1-}" in
+    agent|clone|completions|dashboard|doctor|du|disk-usage|export|help|inspect|leader|login|logout|mcp|memory|models|plugin|sessions|setup|trace|update|usage|version|v|worker|worktree|wrap)
+        exec grok "$@" ;;
+esac
+for arg in "$@"; do
+    case "$arg" in
+        --permission-mode|--permission-mode=*|--always-approve|--yolo) exec grok "$@" ;;
+    esac
+done
+
+export CORTLAND_GROK_EDIT_GATE=
+case "$mode" in
+    auto) exec grok --permission-mode default --allow Edit "$@" ;;
+    review) exec grok --permission-mode auto "$@" ;;
+    bypass) exec grok --always-approve "$@" ;;
+esac
+if __cortland_grok_gate; then
+    CORTLAND_GROK_EDIT_GATE=ask
+    exec grok --permission-mode default --allow Edit "$@"
+fi
+exec grok --permission-mode default "$@"
+)SH";
+
 const char* kRemotePathPrepend = R"SH(
 # Remote-managed panes put Cortland's shims first on PATH so interactive
-# `claude`/`codex`/`agy` invocations pick up per-launch hooks without touching
+# `claude`/`codex`/`agy`/`grok` invocations pick up per-launch hooks without touching
 # host agent configs or shell rc files.
 if [[ -n "$CORTLAND_SHIM_DIR" ]]; then
     case ":$PATH:" in
@@ -604,13 +670,15 @@ QString shimDirectory() { return baseDirectory() + QStringLiteral("/shims"); }
 QString agentsDirectory() { return baseDirectory() + QStringLiteral("/agents"); }
 
 QString bashScript() {
-    QString out = QString::fromUtf8(kBash) + QString::fromUtf8(kAgyElsewhere) + QString::fromUtf8(kWrappers);
+    QString out = QString::fromUtf8(kBash) + QString::fromUtf8(kAgyElsewhere) + QString::fromUtf8(kGrokGate) +
+                  QString::fromUtf8(kWrappers);
     if (g_remoteManagedMode) out += QString::fromUtf8(kRemotePathPrepend);
     return out;
 }
 
 QString zshScript() {
-    QString out = QString::fromUtf8(kZsh) + QString::fromUtf8(kAgyElsewhere) + QString::fromUtf8(kWrappers);
+    QString out = QString::fromUtf8(kZsh) + QString::fromUtf8(kAgyElsewhere) + QString::fromUtf8(kGrokGate) +
+                  QString::fromUtf8(kWrappers);
     if (g_remoteManagedMode) out += QString::fromUtf8(kRemotePathPrepend);
     return out;
 }
@@ -627,6 +695,7 @@ void install() {
     writeFile(shimDirectory() + "/codex", shim("codex", g_remoteManagedMode ? QByteArray(kCodexProof) + kCodexRemoteShim
                                                                : QByteArray(kCodexShim) + kCodexProof + kCodexShimRun), true);
     writeFile(shimDirectory() + "/agy", shim("agy", QByteArray(kAgyElsewhere) + kAgyShim), true);
+    writeFile(shimDirectory() + "/grok", shim("grok", QByteArray(kGrokGate) + kGrokShim), true);
     if (g_remoteManagedMode && !g_remoteHelperDir.isEmpty()) {
         QDir().mkpath(agentsDirectory());
         writeFile(agentsDirectory() + QStringLiteral("/claude-settings.json"),

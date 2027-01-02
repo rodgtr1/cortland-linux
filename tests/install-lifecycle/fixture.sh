@@ -248,7 +248,7 @@ seed_hooks
 inst_tty n --uninstall
 check "exits non-zero and says nothing was removed" sh -c "[ $RC != 0 ]"
 check "  ...'Nothing removed.'" has "Nothing removed."
-check "lists all four agents' hook files" sh -c "for a in 'Claude Code' Codex Pi Antigravity; do printf '%s' \"\$0\" | grep -q \"\$a\" || exit 1; done" "$OUT"
+check "lists all five agents' hook files" sh -c "for a in 'Claude Code' Codex Pi Antigravity Grok; do printf '%s' \"\$0\" | grep -q \"\$a\" || exit 1; done" "$OUT"
 check "points at Preferences → Agents → Remove" has "Preferences → Agents → Remove"
 check "still installed" installed_ok "$NEW_BUILD"
 check "hooks untouched" [ "$(hooks_sum)" = "$HOOKS_SUM" ]

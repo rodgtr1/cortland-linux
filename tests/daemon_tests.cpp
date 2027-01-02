@@ -61,6 +61,8 @@
 #include "gitguard.h"
 #include "gitpanelmodel.h"
 #include "gitwatch.h"
+#include "agenthooks.h"
+#include "grokgate.h"
 #include "ipcserver.h"
 #include "panelaunch.h"
 #include "pathutil.h"
@@ -20058,7 +20060,7 @@ private:
         bool ready() {  // after wire(m.r.q.rig)
             if (!m.ready()) return false;
             QDir().mkpath(path(QStringLiteral("bin")));
-            for (const char* agent : {"claude", "codex", "agy", "pi"})
+            for (const char* agent : {"claude", "codex", "agy", "pi", "grok"})
                 if (!QFile::link(QStringLiteral("/bin/bash"), path(QStringLiteral("bin/") + QString::fromLatin1(agent))))
                     return false;
             m.r.q.rig.write(QStringLiteral("env"),
@@ -20084,12 +20086,11 @@ private:
                                   "\"output_tokens\":" + QByteArray::number(tokens) + "}}}\n");
             return path(name);
         }
-        // The outer agent, "claude", with the input box of fake-agent.py, in
+        // The outer agent, "claude" unless said, with the input box of fake-agent.py, in
         // a turn the person's prompt began.
-        bool outer() {
-            if (!QFile::link(QStringLiteral("/usr/bin/python3"), path(QStringLiteral("claude")))) return false;
-            pane = m.agent(QStringLiteral("a"), {}, QUuid::createUuid().toString(QUuid::WithoutBraces),
-                           path(QStringLiteral("claude")));
+        bool outer(const QString& as = QStringLiteral("claude")) {
+            if (!QFile::link(QStringLiteral("/usr/bin/python3"), path(as))) return false;
+            pane = m.agent(QStringLiteral("a"), {}, QUuid::createUuid().toString(QUuid::WithoutBraces), path(as));
             if (pane.isEmpty()) return false;
             m.mode(QStringLiteral("a"), "busy");
             m.type(pane, "work\r");
@@ -20151,6 +20152,216 @@ private slots:
             QVERIFY2(n.telemetry.isEmpty(), agent);
             QCOMPARE(n.state(), QStringLiteral("working"));
         }
+    }
+
+    // What each of Grok's hooks makes of its pane, by the payloads Grok 1.0.116
+    // sends. `nothing`: the report says nothing, so the state before stays.
+    void grokHooksSetThePanesState() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QVERIFY(n.outer(QStringLiteral("grok")));
+        struct Step {
+            const char* arg;
+            const char* event;
+            const char* name;
+            const char* rest;
+            const char* state;
+        };
+        const char* nothing = nullptr;
+        const char* const sub = ",\"subagentType\":\"explore\",\"agent_type\":\"explore\"";
+        const QByteArray subEnd = QByteArray(sub) + ",\"reason\":\"end_turn\"";
+        const Step steps[] = {
+            {"ready grok", "notification", "Notification", ",\"notificationType\":\"permission_prompt\",\"message\":\"Tool permission requested\"", "ready"},
+            {"ready grok", "notification", "Notification", ",\"notificationType\":\"idle_prompt\"", nothing},
+            {"busy grok", "post_tool_use", "PostToolUse", ",\"tool_name\":\"run_terminal_command\",\"tool_input\":{\"command\":\"ls\"}", "working"},
+            {"ready grok", "notification", "Notification", ",\"notificationType\":\"task_complete\"", nothing},
+            {"ready grok", "notification", "Notification", ",\"notificationType\":\"agent_error\"", nothing},
+            {"ready grok", "notification", "Notification", ",\"notificationType\":\"elicitation_dialog\",\"message\":\"User question requested\"", "ready"},
+            {"busy grok", "post_tool_use", "PostToolUse", ",\"tool_name\":\"ask_user_question\",\"tool_input\":{}", "working"},
+            // The copies in Claude Code's settings.
+            {"done", "stop", "Stop", ",\"reason\":\"end_turn\",\"backgroundTasks\":[]", nothing},
+            {"idle", "session_end", "SessionEnd", "", nothing},
+            // A subagent's ends, then the agent's own with it still at work.
+            {"done grok", "stop_failure", "StopFailure", sub, nothing},
+            {"done grok", "stop_cancelled", "StopCancelled", sub, nothing},
+            {"done grok", "stop", "Stop", subEnd.constData(), nothing},
+            {"idle grok", "session_end", "SessionEnd", sub, nothing},
+            {"done grok", "stop", "Stop", ",\"reason\":\"end_turn\",\"backgroundTasks\":[{\"id\":\"t\",\"type\":\"shell\",\"status\":\"running\",\"command\":\"sleep 9\"}]", nothing},
+            {"done grok", "stop", "Stop", ",\"reason\":\"end_turn\",\"backgroundTasks\":[{\"id\":\"t\",\"type\":\"shell\",\"status\":\"completed\"}]", "done"},
+            {"busy grok", "user_prompt_submit", "UserPromptSubmit", ",\"prompt\":\"prove it\"", "working"},
+            {"done grok", "stop_cancelled", "StopCancelled", ",\"reason\":\"user_interrupt\",\"cancelledBy\":\"user\"", "done"},
+            {"busy grok", "pre_tool_use", "PreToolUse", ",\"tool_name\":\"read_file\",\"tool_input\":{}", "working"},
+            {"done grok", "stop_failure", "StopFailure", ",\"error\":\"server_error\"", "done"},
+            // It exits: SessionEnd, with one more Stop beside it.
+            {"idle grok", "session_end", "SessionEnd", ",\"reason\":\"shutdown\"", "idle"},
+            {"done grok", "stop", "Stop", ",\"reason\":\"shutdown\"", nothing},
+            {"done grok", "stop", "Stop", ",\"reason\":\"channel_closed\"", nothing},
+            // `grok`, but not Grok's.
+            {"busy grok", "PreToolUse", "", "", nothing},
+        };
+        QString now = QStringLiteral("working");
+        for (const Step& s : steps) {
+            const QByteArray payload = QByteArray("{\"hookEventName\":\"") + s.event + "\",\"hook_event_name\":\"" + s.name + "\"" + s.rest + "}";
+            n.states.clear();
+            // Nothing on stdout either, "prove it" included.
+            QCOMPARE(n.tool("status '" + QByteArray(s.arg) + "' '" + payload + "'"), "[" + QByteArray(s.arg) + " 0]\n");
+            if (s.state) {
+                now = QString::fromLatin1(s.state);
+                QTRY_VERIFY2_WITH_TIMEOUT(n.state() == now, payload.constData(), 5000);
+                // The event can come after the list says so.
+                QTRY_VERIFY2_WITH_TIMEOUT(n.states.contains(now), payload.constData(), 5000);
+            } else {
+                QTest::qWait(300);
+                QVERIFY2(n.states.isEmpty(), payload.constData());
+                QVERIFY2(n.state() == now, payload.constData());
+            }
+        }
+
+        // The other copies from Claude Code's settings: no usage, and an edit
+        // isn't put up for approval (the helper would wait for the answer).
+        const QByteArray log = n.transcript(QStringLiteral("grok.jsonl"), 7).toUtf8();
+        const QByteArray start = "'{\"hookEventName\":\"session_start\",\"hook_event_name\":\"SessionStart\",\"transcript_path\":\"" + log + "\"}'";
+        const QByteArray edit = "'{\"hookEventName\":\"pre_tool_use\",\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"" +
+                                n.path(QStringLiteral("new.txt")).toUtf8() + "\",\"content\":\"x\"}}'";
+        n.telemetry.clear();
+        QCOMPARE(n.tool("printf '%s' " + start + " | \"$T\"; echo \"[$?]\"; printf '%s' " + edit + " | \"$S\" edit-gate; echo \"[$?]\""),
+                 QByteArray("[0]\n[0]\n"));
+        QTest::qWait(300);
+        QVERIFY(n.telemetry.isEmpty());
+
+        // Another agent in Grok's pane is nested, as Grok is in another's.
+        n.states.clear();
+        QCOMPARE(n.tool("\"$d/bin/claude\" -c '. \"$0\"; status busy; status done' \"$d/env\"; echo over"), QByteArray("[busy 0]\n[done 0]\nover\n"));
+        QTest::qWait(300);
+        QVERIFY(n.states.isEmpty());
+    }
+
+    // Grok writes a turn's usage once its Stop hooks have returned: the helper
+    // leaves a copy of itself behind that waits for it and reports.
+    void grokUsageComesAfterTheStopHook() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QVERIFY(n.outer(QStringLiteral("grok")));
+        QDir().mkpath(n.path(QStringLiteral("g")));
+        const QByteArray log = n.path(QStringLiteral("g/updates.jsonl")).toUtf8();
+        n.m.r.q.rig.write(QStringLiteral("g/updates.jsonl"),
+                          "{\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"_meta\":{\"modelId\":\"grok-4.7\",\"promptIndex\":0}}}}\n");
+        const auto turn = [&](const char* name, const char* prompt, int output) {
+            n.m.r.q.rig.write(QString::fromLatin1(name),
+                              "{\"params\":{\"update\":{\"sessionUpdate\":\"turn_completed\",\"prompt_id\":\"" + QByteArray(prompt) +
+                                  "\",\"usage\":{\"inputTokens\":95152,\"outputTokens\":" + QByteArray::number(output) +
+                                  ",\"totalTokens\":95511,\"cachedReadTokens\":84480,\"modelCalls\":5,\"costUsdTicks\":657380000}}}}\n");
+        };
+        turn("turn1", "p1", 359);
+        turn("turn2", "p2", 41);
+        n.m.r.q.rig.write(QStringLiteral("signals"), "{\"contextTokensUsed\":19195,\"contextWindowTokens\":256000,\"primaryModelId\":\"grok-4.7\"}");
+        // $T grok with a payload; the copy it leaves must not hold its output.
+        const auto hook = [&](const char* event, const char* name, const QByteArray& rest, bool path = true) {
+            return "printf '%s' '{\"hookEventName\":\"" + QByteArray(event) + "\",\"hook_event_name\":\"" + name + "\"" +
+                   (path ? ",\"transcript_path\":\"" + log + "\"" : QByteArray()) + rest + "}' | \"$T\" grok | cat; echo \"[$?]\"\n";
+        };
+        const auto stop = [&](const char* prompt, const char* reason = "end_turn", const char* rest = "") {
+            return hook("stop", "Stop", ",\"reason\":\"" + QByteArray(reason) + "\",\"promptId\":\"" + prompt + "\"" + rest);
+        };
+        const auto copies = [&] {  // still running for this pane
+            int count = 0;
+            for (const QString& pid : QDir(QStringLiteral("/proc")).entryList({QStringLiteral("[0-9]*")}, QDir::Dirs)) {
+                QFile env(QStringLiteral("/proc/%1/environ").arg(pid));
+                if (QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(pid)) == NestRig::helper("cortland-telemetry") &&
+                    env.open(QIODevice::ReadOnly) && env.readAll().contains(n.pane.toUtf8()))
+                    ++count;
+            }
+            return count;
+        };
+        const auto last = [&] { return n.telemetry.last().value(QStringLiteral("telemetry")).toObject(); };
+
+        // A new session is blank; its first turn's line comes after the hook.
+        QCOMPARE(n.tool(hook("session_start", "SessionStart", ",\"source\":\"new\"", false)), QByteArray("[0]\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 0, 5000);
+        n.telemetry.clear();
+        QElapsedTimer t;
+        t.start();
+        QCOMPARE(n.tool(stop("p1")), QByteArray("[0]\n"));
+        QVERIFY2(t.elapsed() < 4000, "the hook waited");
+        QCOMPARE(copies(), 1);
+        QVERIFY(n.telemetry.isEmpty());
+        n.tool("cat \"$d/turn1\" >> \"$d/g/updates.jsonl\"; cat \"$d/signals\" > \"$d/g/signals.json\"");
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 359, 5000);
+        QCOMPARE(last().value(QStringLiteral("inputTokens")).toInt(), 95152 - 84480);
+        QCOMPARE(last().value(QStringLiteral("reportedCostUSD")).toDouble(), 0.065738);
+        QCOMPARE(last().value(QStringLiteral("contextTokens")).toInt(), 19195);
+        QCOMPARE(last().value(QStringLiteral("model")).toString(), QStringLiteral("grok-4.7"));
+        QCOMPARE(n.telemetry.last().value(QStringLiteral("logPath")).toString().toUtf8(), log);
+        QTRY_COMPARE_WITH_TIMEOUT(copies(), 0, 2000);
+
+        // Not the end of a turn of this session: nothing waits or reports.
+        n.telemetry.clear();
+        n.tool(stop("p2", "shutdown") + stop("p2", "end_turn", ",\"subagentType\":\"explore\"") +
+               hook("session_start", "SessionStart", ",\"subagentType\":\"explore\"", false) +
+               hook("stop", "Stop", ",\"reason\":\"end_turn\""));
+        QCOMPARE(copies(), 0);
+        QTest::qWait(300);
+        QVERIFY(n.telemetry.isEmpty());
+
+        // The line never comes: what's there, and no copy left after 5 s.
+        t.start();
+        n.tool(stop("p2"));
+        QTRY_COMPARE_WITH_TIMEOUT(copies(), 0, 7000);
+        QVERIFY2(t.elapsed() < 6500, qPrintable(QString::number(t.elapsed())));
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 359, 2000);
+
+        // The pane begins a new session while the copy waits: it stays blank.
+        n.telemetry.clear();
+        n.tool(stop("p2") + hook("session_start", "SessionStart", ",\"source\":\"new\"", false));
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 0, 5000);
+        n.tool("cat \"$d/turn2\" >> \"$d/g/updates.jsonl\"; cat \"$d/signals\" > \"$d/g/signals.json\"");
+        QTRY_COMPARE_WITH_TIMEOUT(copies(), 0, 7000);
+        QTest::qWait(300);
+        QCOMPARE(n.telemetry.size(), 1);
+
+        // Resumed: reported at once, both turns.
+        n.tool(hook("session_start", "SessionStart", ",\"source\":\"load\""));
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 400, 5000);
+
+        // A late report from before the one the pane has doesn't count.
+        const auto late = [&](int tokens, int ageMs) {
+            return n.m.r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("report_telemetry")}, {QStringLiteral("pane_id"), n.pane},
+                                    {QStringLiteral("log_path"), QString::fromUtf8(log)}, {QStringLiteral("agent"), QStringLiteral("grok")},
+                                    {QStringLiteral("age_ms"), ageMs},
+                                    {QStringLiteral("telemetry"), QStringLiteral("{\"inputTokens\":1,\"outputTokens\":%1,\"cacheReadTokens\":0,"
+                                                                                 "\"cacheCreation5mTokens\":0,\"cacheCreation1hTokens\":0,\"assistantResponses\":1,"
+                                                                                 "\"userPrompts\":1,\"contextTokens\":1}").arg(tokens)}})
+                .value(QStringLiteral("ok")).toBool();
+        };
+        QVERIFY(late(500, 0));
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 500, 5000);
+        QVERIFY(late(450, 4000));
+        QTest::qWait(300);
+        QCOMPARE(n.tokens(), 500);
+    }
+
+    void grokInAnotherAgentsPaneIsNested() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QVERIFY(n.outer());
+        n.m.r.q.rig.write(QStringLiteral("stop.json"), "{\"hookEventName\":\"stop\",\"hook_event_name\":\"Stop\",\"reason\":\"end_turn\",\"backgroundTasks\":[]}");
+        const QByteArray done = "status \"done grok\" \"$(cat \"$d/stop.json\")\"";
+        // The event can come after the list says so.
+        QTRY_VERIFY_WITH_TIMEOUT(n.states.contains(QStringLiteral("working")), 5000);
+        n.states.clear();
+        QCOMPARE(n.tool("\"$d/bin/grok\" -c '. \"$0\"; " + done + "' \"$d/env\"; echo over"), QByteArray("[done grok 0]\nover\n"));
+        QTest::qWait(500);
+        QVERIFY2(n.states.isEmpty(), qPrintable(n.states.join(u' ')));
+        QCOMPARE(n.state(), QStringLiteral("working"));
+        // The same report from the pane's own agent does count.
+        QCOMPARE(n.tool(done), QByteArray("[done grok 0]\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.state(), QStringLiteral("done"), 5000);
     }
 
     // Claude's Stop with a background shell still running isn't the end: it
@@ -20781,7 +20992,7 @@ private slots:
         row("nothing readable", {}, false);
 
         // Every other agent Cortland knows, started by a shim or run by another.
-        for (const char* agent : {"antigravity", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot"}) {
+        for (const char* agent : {"antigravity", "opencode", "gemini", "amp", "droid", "cursor-agent", "copilot", "grok"}) {
             const QByteArray name(agent), bin = "/opt/x/" + name;
             const auto named = [&](const char* what) { return QByteArray(name + ' ' + what); };
             const P own = p(bin.constData(), 20), run = p((bin + " -p hi").constData(), 30);
@@ -28956,6 +29167,295 @@ exec sleep 120
         QVERIFY(rig.ipc({{"action", "approval_resolve"}, {"id", waiting().first()["id"]}, {"accepted", false}})["ok"].toBool());
         QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(rig.dir.filePath("claimed.out")), 10000);
         QVERIFY2(!rig.read("claimed.out").contains("\"allow\""), rig.read("claimed.out").constData());
+    }
+
+    // Grok's edits as review cards. In ask mode its launcher has turned Grok's
+    // own prompt off, so there every edit Cortland can't decide goes back to
+    // Grok to ask about; anywhere else the gate says nothing.
+    void grokEditGate() {
+        const QString gate = NestRig::helper("cortland-agent-status");
+        if (!QFileInfo(gate).isExecutable()) QSKIP("cortland-agent-status not built in build/tools");
+        HeadlessChecksRig rig;
+        wire(rig);
+        rig.write(QStringLiteral("config.toml"), "[approval]\nmode = \"ask\"\n");
+        QVERIFY(rig.listen());
+        auto killAll = qScopeGuard([&] { DaemonPty::killAllSessions(rig.sock); });
+        QVERIFY(rig.spawn());
+        rig.write(QStringLiteral("repo/one.txt"), "a\nb\na\n");
+        const QString one = rig.repo + "/one.txt";
+
+        // As Grok 1.0.116 sends it.
+        const auto payload = [&](const QString& tool, const QJsonObject& input) {
+            return QJsonObject{{"hookEventName", "pre_tool_use"}, {"hook_event_name", "PreToolUse"}, {"cwd", rig.repo},
+                               {"toolName", tool}, {"tool_name", tool}, {"toolInput", input}, {"tool_input", input},
+                               {"toolInputTruncated", false}};
+        };
+        const auto edit = [&](const QString& path, const QString& from, const QString& to, bool all = false) {
+            return payload("search_replace", {{"file_path", path}, {"old_string", from}, {"new_string", to}, {"replace_all", all}});
+        };
+        const auto start = [&](QProcess& p, const QByteArray& in, bool ask, const QString& sock, int ms = 0) {
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("CORTLAND_SOCKET_PATH", sock);
+            env.insert("CORTLAND_PANE_ID", rig.pane);
+            env.remove("CORTLAND_GROK_EDIT_GATE");
+            if (ask) env.insert("CORTLAND_GROK_EDIT_GATE", "ask");
+            if (ms) env.insert("CORTLAND_GROK_GATE_MS", QString::number(ms));
+            p.setProcessEnvironment(env);
+            p.start(gate, {"edit-gate", "grok"});
+            p.write(in);
+            p.closeWriteChannel();
+        };
+        const auto cards = [&] { return sendIpcSync(rig.ctrl, {{"action", "approval_list"}}).value("result")["approvals"].toArray(); };
+        const auto json = [](const QJsonObject& o) { return QJsonDocument(o).toJson(QJsonDocument::Compact); };
+        // What the person is shown, and what Grok hears of their answer.
+        const auto answered = [&](const QJsonObject& in, bool ask, bool accept, QJsonObject* card) {
+            QProcess p;
+            start(p, json(in), ask, rig.ctrl);
+            if (!QTest::qWaitFor([&] { return cards().size() == 1; }, 5000)) return QJsonObject{{"decision", "no card"}};
+            *card = cards().first().toObject();
+            rig.ipc({{"action", "approval_resolve"}, {"id", card->value("id")}, {"accepted", accept}});
+            p.waitForFinished(5000);
+            const QByteArray out = p.readAllStandardOutput();
+            return out.count('\n') == 1 && p.exitCode() == 0 ? QJsonDocument::fromJson(out).object() : QJsonObject();
+        };
+        const QJsonObject allow{{"decision", "allow"}, {"reason", "Approved in Cortland"}};
+        for (const bool ask : {true, false}) {
+            QJsonObject card;
+            QCOMPARE(answered(edit(one, "a", "c"), ask, true, &card), allow);
+            QCOMPARE(card["path"].toString(), one);
+            QCOMPARE(card["pane_id"].toString(), rig.pane);
+            QCOMPARE(card["added"].toInt(), 1);
+            QCOMPARE(answered(edit("one.txt", "a", "c", true), ask, true, &card), allow);
+            QCOMPARE(card["path"].toString(), one);
+            QCOMPARE(card["added"].toInt(), 2);
+            QCOMPARE(answered(payload("write", {{"file_path", rig.repo + "/new.txt"}, {"content", "hi\n"}}), ask, true, &card), allow);
+            QVERIFY(card["is_new"].toBool());
+            const QJsonObject no = answered(edit(one, "b", "c"), ask, false, &card);
+            QCOMPARE(no["decision"].toString(), QString("deny"));
+            QVERIFY(no["reason"].toString().contains("rejected this edit to one.txt"));
+        }
+
+        // No decision: with the variable Grok asks, without it nothing is said.
+        const auto undecided = [&](const char* what, const QByteArray& in, const QString& sock, int ms = 0) {
+            for (const bool ask : {true, false}) {
+                QProcess p;
+                start(p, in, ask, sock, ms);
+                if (!p.waitForFinished(10000)) return QStringLiteral("%1: still waiting").arg(what);
+                const QByteArray out = p.readAllStandardOutput();
+                const QJsonObject said = QJsonDocument::fromJson(out).object();
+                const bool good = p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0 &&
+                                  (ask ? said.keys() == QStringList{"decision", "reason"} && said["decision"] == "ask" &&
+                                             !said["reason"].toString().isEmpty()
+                                       : out.isEmpty());
+                if (!good) return QStringLiteral("%1 (%2): %3").arg(QLatin1String(what), ask ? "ask" : "no variable", QString::fromUtf8(out));
+            }
+            return QString();
+        };
+        rig.write(QStringLiteral("repo/binary"), QByteArray("\xff\xfe\x00z", 4));
+        rig.write(QStringLiteral("repo/large"), QByteArray(4 * 1024 * 1024 + 1, 'a'));
+        QJsonObject cut = edit(one, "a", "c");
+        cut["toolInputTruncated"] = true;
+        QJsonObject nowhere = edit("one.txt", "a", "c");
+        nowhere.remove("cwd");
+        QJsonObject foreign = edit(one, "a", "c");
+        foreign.remove("hookEventName");
+        const QList<std::pair<const char*, QByteArray>> cases{
+            {"binary", json(edit(rig.repo + "/binary", "z", "y"))},
+            {"over 4 MiB", json(edit(rig.repo + "/large", "a", "b"))},
+            {"grows over 4 MiB", json(payload("write", {{"file_path", one}, {"content", QString(4 * 1024 * 1024 + 1, 'x')}}))},
+            {"text not found", json(edit(one, "zzz", "c"))},
+            {"no text to replace", json(edit(one, "", "c"))},
+            {"no change", json(edit(one, "a", "a"))},
+            {"truncated", json(cut)},
+            {"no folder", json(nowhere)},
+            {"a folder", json(edit(rig.repo, "a", "c"))},
+            {"quoted path", json(edit("\"" + one + "\"", "a", "c"))},
+            {"path with a space before it", json(edit(" " + one, "a", "c"))},
+            {"no content", json(payload("write", {{"file_path", one}}))},
+            {"no path", json(payload("write", {{"content", "x"}}))},
+            {"hashline_edit", json(payload("hashline_edit", {{"file_path", one}, {"edits", QJsonArray()}}))},
+            {"Delete", json(payload("Delete", {{"path", one}}))},
+            {"StrReplace", json(payload("StrReplace", {{"path", one}, {"old_string", "a"}, {"new_string", "c"}}))},
+            {"not Grok's", json(foreign)},
+            {"not JSON", "{\"hookEventName\":"},
+            {"nothing", ""},
+        };
+        for (const auto& [what, in] : cases) QCOMPARE(undecided(what, in, rig.ctrl), QString());
+        QCOMPARE(cards().size(), 0);
+        QCOMPARE(undecided("Cortland unreachable", json(edit(one, "a", "c")), rig.dir.filePath("none.sock")), QString());
+        // Nobody answers: the card goes too.
+        QCOMPARE(undecided("timeout", json(edit(one, "a", "c")), rig.ctrl, 700), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(cards().size(), 0, 5000);
+        // Cortland refuses the request, or is gone before the answer.
+        {
+            QTemporaryDir fake;
+            IpcServer server(fake.filePath("s"));
+            bool refuse = true;
+            connect(&server, &IpcServer::request, &server, [&](IpcConnection* c, const QByteArray&) {
+                if (refuse) c->reply({{"ok", false}, {"error", "no"}});
+                else c->deleteLater();
+            });
+            QVERIFY(server.listen());
+            for (const bool how : {true, false}) {
+                refuse = how;
+                QProcess p;
+                start(p, json(edit(one, "a", "c")), true, fake.filePath("s"));
+                QTRY_COMPARE_WITH_TIMEOUT(p.state(), QProcess::NotRunning, 5000);
+                QCOMPARE(QJsonDocument::fromJson(p.readAllStandardOutput()).object()["decision"].toString(), QString("ask"));
+            }
+        }
+
+        // Claude Code's hooks, which Grok runs as well: silent, whatever is set.
+        QProcess p;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert("CORTLAND_SOCKET_PATH", rig.ctrl);
+        env.insert("CORTLAND_GROK_EDIT_GATE", "ask");
+        p.setProcessEnvironment(env);
+        p.start(gate, {"edit-gate"});
+        p.write(json(edit(one, "a", "c")));
+        p.closeWriteChannel();
+        QVERIFY(p.waitForFinished(5000));
+        QCOMPARE(p.readAllStandardOutput(), QByteArray());
+
+        // What the launchers ask it.
+        const auto installed = [&](const QString& home, const QStringList& args) {
+            QProcess q;
+            QProcessEnvironment e = QProcessEnvironment::systemEnvironment();
+            e.insert("HOME", home);
+            e.remove("GROK_HOME");
+            q.setProcessEnvironment(e);
+            q.start(gate, args);
+            q.waitForFinished(5000);
+            return q.exitCode();
+        };
+        const QString home = rig.dir.filePath("grokhome");
+        QVERIFY(QDir().mkpath(home + "/.grok/hooks"));
+        QCOMPARE(installed(home, {"gate-installed", "grok"}), 1);
+        rig.write(QStringLiteral("grokhome/.grok/hooks/cortland.json"),
+                  json({{"hooks", QJsonObject{{"PreToolUse", QJsonArray{grokgate::group(agenthooks::shellQuotedIfNeeded(gate))}}}}}));
+        if (!grokgate::installed(home)) QSKIP("this machine's own Grok policy turns hooks off");
+        QCOMPARE(installed(home, {"gate-installed", "grok"}), 0);
+        QCOMPARE(installed(home, {"gate-installed"}), 1);
+
+        // Both launchers, asking the real helper.
+        const QString base = rig.dir.path();
+        rig.write(QStringLiteral("bin/grok"), "#!/bin/sh\necho \"gate=$CORTLAND_GROK_EDIT_GATE $*\"\n");
+        QVERIFY(QFile::setPermissions(base + "/bin/grok", QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        rig.write(QStringLiteral("i.bash"), shellintegration::bashScript().toUtf8());
+        rig.write(QStringLiteral("mode"), "ask\n");
+        {
+            const auto restore = qScopeGuard([] { shellintegration::setBaseDirectory({}); });
+            shellintegration::setBaseDirectory(base + "/local");
+            shellintegration::install();
+        }
+        const auto launched = [&](const QString& how) {
+            QProcess q;
+            QProcessEnvironment e = QProcessEnvironment::systemEnvironment();
+            e.insert("HOME", home);
+            e.insert("TERM_PROGRAM", "Cortland");
+            e.insert("CORTLAND_APPROVAL_MODE_FILE", base + "/mode");
+            e.insert("PATH", base + "/bin:/usr/bin:/bin");
+            for (const char* name : {"GROK_HOME", "CORTLAND_SHELL_INTEGRATION_ACTIVE"}) e.remove(name);
+            q.setProcessEnvironment(e);
+            if (how == "wrapper") q.start("bash", {"--norc", "-c", ". \"$1\"; grok hi", "-", base + "/i.bash"});
+            else q.start(base + "/local/shims/grok", {"hi"});
+            q.waitForFinished(5000);
+            return QString::fromUtf8(q.readAllStandardOutput()).trimmed();
+        };
+        const QString gated = "gate=ask --permission-mode default --allow Edit hi", grokAsks = "gate= --permission-mode default hi";
+        const auto both = [&](const char* name, const QByteArray& text, const QString& want) {
+            rig.write(QStringLiteral("grokhome/.grok/") + name, text);
+            QStringList wrong;
+            for (const char* how : {"wrapper", "shim"})
+                if (const QString got = launched(how); got != want) wrong << QStringLiteral("%1, %2: %3").arg(how, name, got);
+            rig.remove(QStringLiteral("grokhome/.grok/") + name);
+            return wrong.join('\n');
+        };
+        QCOMPARE(launched("wrapper"), gated);
+        QCOMPARE(launched("shim"), gated);
+        QCOMPARE(both("disabled-hooks", "global/mine:pre_tool_use[0].hooks[0]\n", gated), QString());
+        QCOMPARE(both("disabled-hooks", "global/cortland:pre_tool_use[1].hooks[0]\n", grokAsks), QString());
+        QCOMPARE(both("requirements.toml", "[models]\n", gated), QString());
+        QCOMPARE(both("requirements.toml", "allow_managed_hooks_only = true\n", grokAsks), QString());
+        QCOMPARE(both("managed_config.toml", "allow_managed_hooks_only = true\n", grokAsks), QString());
+    }
+
+    // cortlandd stops, or hands over to a new one, with edits waiting: their
+    // connections close with no reply, and the gate has Grok ask.
+    void closingCortlanddHasGrokAsk() {
+        const QString bin = NestRig::helper("cortlandd"), gate = NestRig::helper("cortland-agent-status");
+        if (!QFileInfo(bin).isExecutable() || !QFileInfo(gate).isExecutable()) QSKIP("cortlandd or the helpers aren't built in build/tools");
+        for (const bool takeover : {false, true}) {
+            QTemporaryDir dir(QStringLiteral("/tmp/cd-closing-XXXXXX"));
+            const QString sock = dir.filePath("d.sock"), ctrl = dir.filePath("c.sock");
+            QVERIFY(QDir().mkpath(dir.filePath(".config/cortland")));
+            {
+                QFile config(dir.filePath(".config/cortland/config.toml"));
+                QVERIFY(config.open(QIODevice::WriteOnly) && config.write("[approval]\nmode = \"ask\"\n") > 0);
+            }
+            QProcess first, second;
+            const auto stop = qScopeGuard([&] {
+                for (QProcess* p : {&first, &second}) {
+                    if (p->state() == QProcess::NotRunning) continue;
+                    p->kill();
+                    p->waitForFinished(2000);
+                }
+            });
+            const auto start = [&](QProcess& p, const QString& build, const QStringList& more) {
+                QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+                env.insert("HOME", dir.path());
+                env.insert("XDG_CONFIG_HOME", dir.filePath(".config"));
+                env.insert("XDG_STATE_HOME", dir.filePath("state"));
+                env.insert("CORTLAND_DAEMON_BUILD_ID", build);
+                p.setProcessEnvironment(env);
+                p.start(bin, QStringList{"--socket", sock, "--control-socket", ctrl, "--idle-timeout", "10000"} + more);
+                return p.waitForStarted(3000);
+            };
+            QVERIFY(start(first, "closing-old", {}));
+            QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(sock) && QFileInfo::exists(ctrl), 3000);
+
+            const int events = sendIpcNoReply(ctrl, {{"action", "events"}, {"type", "diff"}, {"backlog", false}});
+            const auto park = [&](const char* name, bool marked) {
+                QJsonObject req{{"action", "show_diff"}, {"path", dir.filePath(name)}, {"old", ""}, {"new", "x\n"}};
+                if (marked) req["must_review"] = true;
+                return sendIpcNoReply(ctrl, req);
+            };
+            const int plain = park("plain.txt", false), marked = park("marked.txt", true);
+            QVERIFY(events >= 0 && plain >= 0 && marked >= 0);
+            QProcess grok;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("CORTLAND_SOCKET_PATH", ctrl);
+            env.insert("CORTLAND_GROK_EDIT_GATE", "ask");
+            env.remove("CORTLAND_PANE_ID");
+            grok.setProcessEnvironment(env);
+            grok.start(gate, {"edit-gate", "grok"});
+            grok.write(QJsonDocument(QJsonObject{{"hookEventName", "pre_tool_use"}, {"tool_name", "write"},
+                                                 {"tool_input", QJsonObject{{"file_path", dir.filePath("grok.txt")}, {"content", "x\n"}}}}).toJson());
+            grok.closeWriteChannel();
+            QTRY_COMPARE_WITH_TIMEOUT(sendIpcSync(ctrl, {{"action", "approval_list"}}).value("result")["approvals"].toArray().size(), 3, 5000);
+
+            if (takeover) QVERIFY(start(second, "closing-new", {"--takeover"}));
+            else first.terminate();
+            QVERIFY2(first.waitForFinished(8000), "cortlandd didn't stop");
+            const auto rest = [](int fd) {  // all until it closes
+                QByteArray all;
+                char buf[4096];
+                pollfd p{fd, POLLIN, 0};
+                while (::poll(&p, 1, 3000) == 1) {
+                    const ssize_t n = ::read(fd, buf, sizeof buf);
+                    if (n <= 0) break;
+                    all.append(buf, n);
+                }
+                ::close(fd);
+                return all;
+            };
+            QCOMPARE(rest(plain), QByteArray());
+            QCOMPARE(rest(marked), QByteArray());
+            QVERIFY(grok.waitForFinished(5000));
+            QCOMPARE(QJsonDocument::fromJson(grok.readAllStandardOutput()).object()["decision"].toString(), QString("ask"));
+            for (const QByteArray& line : rest(events).split('\n'))
+                QVERIFY2(QJsonDocument::fromJson(line).object()["decision"] != "accepted", line.constData());
+        }
     }
 
     // An agent working in its own pane (not a task's worker, nor the

@@ -25,6 +25,7 @@ HEADERS += \
     tools/daemon/egressproxy.h \
     src/singleinstance.h \
     src/agenthooks.h \
+    src/grokgate.h \
     src/agentinstaller.h \
     src/agentquestion.h \
     src/agentstate.h \

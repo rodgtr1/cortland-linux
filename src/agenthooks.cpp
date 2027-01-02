@@ -1,5 +1,7 @@
 #include "agenthooks.h"
 
+#include "grokgate.h"
+
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -63,6 +65,22 @@ QList<StatusHook> claudeOnlyStatusHooks() {
     };
 }
 
+QList<StatusHook> grokStatusHooks() {
+    return {
+        {"UserPromptSubmit", "busy"},
+        {"PreToolUse", "busy"},
+        {"PostToolUse", "busy"},
+        {"PostToolUseFailure", "busy"},
+        // A permission, a question; the helper leaves the others out.
+        {"Notification", "ready"},
+        // Grok runs one of these three at the end of a turn.
+        {"Stop", "done"},
+        {"StopCancelled", "done"},
+        {"StopFailure", "done"},
+        {"SessionEnd", "idle"},
+    };
+}
+
 QString shellQuotedIfNeeded(const QString& path) {
     static const QRegularExpression plain(QStringLiteral("^[A-Za-z0-9/._+\\-@%:,=]*$"));
     if (plain.match(path).hasMatch()) return path;
@@ -101,6 +119,27 @@ void addClaudeHooks(QJsonObject& hooks, const QString& statusBin, const QString&
     // verdict; 600 s is the human-review budget, written out so it's visible.
     addClaudeHook(hooks, QStringLiteral("PreToolUse"), status + QStringLiteral(" edit-gate"),
                   QStringLiteral("Edit|Write"), 600);
+}
+
+void addGrokHooks(QJsonObject& hooks, const QString& statusBin, const QString& telemetryBin) {
+    const QString status = shellQuotedIfNeeded(statusBin);
+    for (const StatusHook& h : grokStatusHooks())
+        addClaudeHook(hooks, QString::fromLatin1(h.event), status + QLatin1Char(' ') + QString::fromLatin1(h.state) + QStringLiteral(" grok"));
+    const QString telemetry = shellQuotedIfNeeded(telemetryBin) + QStringLiteral(" grok");
+    addClaudeHook(hooks, QStringLiteral("Stop"), telemetry);
+    addClaudeHook(hooks, QStringLiteral("SessionStart"), telemetry);
+    // Put back when it was edited: the launchers count only this one.
+    const QJsonObject gate = grokgate::group(status);
+    QJsonArray groups;
+    for (const QJsonValue& g : hooks.value(QStringLiteral("PreToolUse")).toArray()) {
+        const QJsonArray inner = g.toObject().value(QStringLiteral("hooks")).toArray();
+        const QString command = inner.first().toObject().value(QStringLiteral("command")).toString();
+        const bool old = inner.size() == 1 && command.contains(QLatin1String("cortland-agent-status")) &&
+                         command.endsWith(grokgate::kArguments);
+        if (!old) groups.append(g);
+    }
+    groups.append(gate);
+    hooks[QStringLiteral("PreToolUse")] = groups;
 }
 
 QByteArray claudeSettingsJson(const QString& helperDir) {

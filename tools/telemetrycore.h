@@ -39,14 +39,14 @@ struct TranscriptUsage {
     qint64 assistantResponses = 0;
     // Prompts the person typed. The dashboard shows this as "turns".
     qint64 userPrompts = 0;
-    // A cost the agent worked out itself (Pi does). It takes precedence over
+    // A cost the agent worked out itself (Pi and Grok do). It takes precedence over
     // the rate card, which is what lets a model the card doesn't know still
     // show a price.
     std::optional<double> reportedCostUSD;
     // How full the context window is right now: the full input footprint of
     // the last turn. It goes down after a compaction, unlike the sums above.
     qint64 contextTokens = 0;
-    // The window size the transcript recorded (Codex writes one). A positive
+    // The window size the agent recorded (Codex and Grok write one). A positive
     // value overrides the estimate in contextWindowTokens().
     std::optional<qint64> reportedContextWindow;
 
@@ -74,11 +74,16 @@ struct TranscriptUsage {
     static std::optional<TranscriptUsage> fromJsonString(const QByteArray& json);
 };
 
+// When the hook behind a `report_telemetry` or `reset_telemetry` ran: now, less
+// the request's age_ms. In milliseconds on this machine's monotonic clock, so
+// only good for comparing with another.
+qint64 askedAtMs(const QJsonObject& request);
+
 // ---- Transcript parsing -------------------------------------------------------
 
-enum class Agent { Claude, Codex, Pi, Agy };
+enum class Agent { Claude, Codex, Pi, Agy, Grok };
 
-// "codex", "pi" and "agy" pick their parsers. Anything else, including an empty
+// "codex", "pi", "agy" and "grok" pick their parsers. Anything else, including an empty
 // string, means Claude, as the helper's argv[1] does.
 Agent agentFromName(const QString& name);
 
@@ -91,6 +96,10 @@ public:
 
     // One line, without its newline.
     void addLine(QByteArrayView line);
+    // Grok: what signals.json, beside the transcript, says now.
+    void setGrokSignals(const QJsonObject& object) { m_grokSignals = object; }
+    // Grok: whether the turn that answered this prompt has been counted.
+    bool sawGrokTurn(const QString& promptId) const { return m_grokTurns.contains(promptId); }
     // The usage so far. It can be called again after more lines are added.
     TranscriptUsage result() const;
 
@@ -99,6 +108,7 @@ private:
     void addCodex(const QJsonObject& object);
     void addPi(const QJsonObject& object);
     void addAgy(const QJsonObject& object);
+    void addGrok(const QJsonObject& object);
 
     Agent m_agent;
     TranscriptUsage m_usage;
@@ -118,13 +128,28 @@ private:
         qint64 input = 0, output = 0, cacheRead = 0;
     };
     QHash<qint64, AgyStepUsage> m_agyStepUsage;
+    // Grok: the prompts whose turns were counted, the prompt being read (one
+    // can come in several chunks), the turns' cost, the last turn's calls and
+    // tokens, and the latest context size a line gave.
+    QSet<QString> m_grokTurns;
+    std::optional<qint64> m_grokPrompt;
+    double m_grokTicks = 0;
+    bool m_grokSawCost = false;
+    qint64 m_grokLastCalls = 0;
+    qint64 m_grokLastTotal = 0;
+    qint64 m_grokContext = 0;
+    QJsonObject m_grokSignals;
 };
 
 // Aggregates newline-separated transcript text held in memory.
 TranscriptUsage aggregate(Agent agent, QByteArrayView jsonl);
 
-// Streams the transcript at `path`. Unset if the file can't be opened.
+// Streams the transcript at `path`, with Grok's signals.json beside it. Unset if
+// the file can't be opened.
 std::optional<TranscriptUsage> aggregateFile(Agent agent, const QString& path);
+
+// The signals.json beside a Grok transcript; empty when it can't be read whole.
+QJsonObject grokSignals(const QString& transcriptPath);
 
 // Calls `handle` with each line of the file at `path`, newline excluded, reading
 // 64 KiB at a time so memory stays bounded however big the file is. A final

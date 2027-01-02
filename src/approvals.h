@@ -179,12 +179,16 @@ public:
     // `paneId` is what the request says; `callerPane` is the pane its process
     // really runs in (empty when unknown). Only the caller's proof folder
     // counts, so naming another pane doesn't open that pane's.
+    // With `unanswered`, a request only counts as decided if it was: should
+    // Cortland close while it's parked, that runs in place of `completion`.
     int request(const QString& paneId, const QString& path, const QString& oldText, const QString& newText,
-                Completion completion, bool mustAsk = false, const QString& callerPane = {});
+                Completion completion, bool mustAsk = false, const QString& callerPane = {},
+                std::function<void()> unanswered = {});
     // The client went away: drop the entry without answering it.
     void withdraw(int id);
     // Resolves every parked request as Cortland closes: normal paths are
-    // accepted (fail open), always_ask paths rejected (fail closed).
+    // accepted (fail open), always_ask paths rejected (fail closed), and those
+    // with an `unanswered` withdrawn.
     // No-op in daemon-proxy mode (cortlandd keeps approvals queued).
     void drainAll();
 
@@ -229,6 +233,7 @@ private:
         QString project;
         QString callerPane;
         Completion completion;
+        std::function<void()> unanswered;
         QDateTime requestedAt = QDateTime::currentDateTimeUtc();
     };
     approval::Ruling decideFor(const QString& paneId, const QString& path, const QString& callerPane) const;

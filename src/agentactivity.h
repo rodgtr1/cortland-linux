@@ -8,7 +8,7 @@
 
 // What an agent is doing right now, in one of a few plain phrases ("Running
 // tests"), from what its hooks already tell cortland-agent-status
-// (docs/protocol.md §7.6).
+// (docs/protocol.md §7.7).
 //
 // The helper turns a tool call into a kind here, before anything is sent: the
 // command and the file's path stay in the hook, as they can hold secrets.

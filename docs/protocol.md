@@ -35,7 +35,7 @@ Conventions used here:
 4. [Event stream (`events`)](#4-event-stream-events)
 5. [Agent status model](#5-agent-status-model)
 6. [Edit gate (approval desk) protocol](#6-edit-gate-approval-desk-protocol)
-7. [Hook contract (Claude Code, Codex, Pi)](#7-hook-contract-claude-code-codex-pi)
+7. [Hook contract (Claude Code, Codex, Pi, agy, Grok)](#7-hook-contract-claude-code-codex-pi-agy-grok)
 8. [Environment exported into panes](#8-environment-exported-into-panes)
 9. [Pane ids and pane records](#9-pane-ids-and-pane-records)
 10. [Pane text semantics (`pane_read`, `wait_output`)](#10-pane-text-semantics-pane_read-wait_output)
@@ -220,6 +220,7 @@ ignored. `null` counts as absent.
 | `telemetry` | string (a JSON document *encoded as a string*) | `report_telemetry` |
 | `log_path` | string | `report_telemetry`, `reset_telemetry` (Linux only) |
 | `agent` | string | `report_telemetry`, `reset_telemetry` (Linux only) |
+| `age_ms` | integer | `report_telemetry`, `reset_telemetry` (Linux only) |
 | `protocol_version` | integer | `agent_status` |
 | `url` | string | `extension_install` |
 | `id` | string | `extension_update` |
@@ -393,6 +394,7 @@ This is both the edit-approval request and the "open a file" command.
 | `old` | string | **yes** | Current file body. May be `""`. |
 | `new` | string | **yes** | Proposed body. May be `""`. |
 | `pane_id` | string | no | If it doesn't parse as a UUID it is **ignored silently** (the request is treated as unscoped), not rejected. It scopes "approve & remember" grants and worktree auto-approve to that pane. It also sets the pane's state to `ready` while the request is parked. |
+| `must_review` | bool | no | **[linux]** `true`: if Cortland closes while the request is parked, don't answer it for the person (below). Otherwise it changes nothing. Sent by Grok's edit gate in `ask` mode (§6.5). |
 
 Behavior:
 
@@ -436,6 +438,10 @@ Behavior:
      `working`. See §6.3 for an important caveat about half-close.
    - **Window closes while requests are queued:** every entry is resolved.
      Normal paths get `accepted:true`. `always_ask` paths get `accepted:false`.
+     **[linux]** A request with `must_review`, whatever its path, gets
+     `{"ok":false,"error":…}` and the event `withdrawn`. When `cortlandd` stops
+     or hands over to a new one, every waiting request's connection closes with
+     no reply, with or without the field: a client must not read that as approval.
 
 There is no server-side timeout. The client's timeout is the only bound
 (600 s for the Claude hook and for Pi).
@@ -462,7 +468,7 @@ them.
 | `pane_id` | string | **yes** | Must be a UUID. |
 | `status` | string | **yes** | Must be a token recognized by §5.2: trimmed, case-insensitive, and must map to a state. An unknown token makes the request invalid. |
 | `protocol_version` | integer | no | Missing is treated as `0`. See §5.4. |
-| `activity` | object | no | **[linux]** What the agent is doing, as a kind (§7.6). Only cortlandd reads it. |
+| `activity` | object | no | **[linux]** What the agent is doing, as a kind (§7.7). Only cortlandd reads it. |
 | `activity_only` | bool | no | **[linux]** The status went by the terminal already: only `activity` counts. |
 
 Behavior: if `protocol_version` is lower than 2, the pane is first flagged as
@@ -864,7 +870,8 @@ stdout, trimmed:
 | `pane_id` | string | **yes** | UUID. **The pane does not have to exist**, because it may still be starting up. |
 | `telemetry` | string | **yes** | A **JSON document encoded as a string**, containing a `TranscriptUsage` object. If it doesn't decode, the request is invalid. |
 | `log_path` | string | no | Linux only. The transcript the usage came from: the agent session the pane is in. |
-| `agent` | string | no | Linux only. `claude`, `codex` or `agy`: whose transcript `log_path` is. |
+| `agent` | string | no | Linux only. `claude`, `codex`, `agy` or `grok`: whose transcript `log_path` is. |
+| `age_ms` | integer | no | Linux only. How long ago the hook behind the report ran, for one sent late (Grok's, §7.6); 0 without it, at most 60000. A report older than the pane's latest report or reset gets `{"ok":true}` and changes nothing. One from before the pane's shell command finished keeps its usage and not its `log_path`. |
 
 `TranscriptUsage` uses Swift's default Codable form with **camelCase keys**.
 The `Int` keys are **required** when decoding, and the optional keys are
@@ -1185,8 +1192,8 @@ gate (§6). The server can't tell, so the helpers do, from `/proc`
 
 - They walk up from the hook's parent. A process is an agent when its
   `argv[0]` is named `claude`, `codex`, `agy` (or `antigravity`, the same
-  agent), `pi`, `opencode`, `gemini`, `amp`, `droid`, `cursor-agent`, or
-  `copilot`. A script that launches
+  agent), `pi`, `opencode`, `gemini`, `amp`, `droid`, `cursor-agent`,
+  `copilot`, or `grok`. A script that launches
   one (a shim, npm's `codex.js`) runs under its interpreter's name, so it
   doesn't count. The first agent found is the hook's own; another above it
   means the hook's agent is nested.
@@ -1251,6 +1258,10 @@ events, `pane_list`, and waits.
   by their layout (a `1.` choice, `↑/↓ Navigate`, `esc to cancel`), and while
   one is on screen a `busy` or `gated` report from another tool leaves the
   state `ready`.
+- **Folder-trust questions. [linux]** Claude's, agy's and Grok's (`Do you trust
+  the contents of this directory?`) come before any hook runs, so they are
+  known by their text. Answered (Enter, a digit, or `y` for Grok's), the pane is
+  `idle` until the hooks report.
 - **Heuristics for panes with no hooks.** Prompt-marker phrases such as
   `do you want to proceed?`, `allow command?`, or `do you want to` together
   with `1. yes` set the state to `ready`. Working cues (`esc to interrupt`,
@@ -1259,7 +1270,9 @@ events, `pane_list`, and waits.
   `done` sets it to `working`. Marker lists are in `AgentStateDetector.swift`.
 - **Parked edits** (§6). When a pane's first parked `show_diff` arrives, the
   server applies `ready`. When the last one resolves or is withdrawn, it
-  applies `working`. Both go through the same authoritative path as a report.
+  applies `working`, unless the pane is `done` or `idle` by then (**[linux]**):
+  an interrupted agent can report the end of its turn before its hook hangs
+  up. Both go through the same authoritative path as a report.
 
 ### 5.6 `agent_status` and the two state stores
 
@@ -1359,7 +1372,7 @@ bound. When it expires, Claude kills the hook and falls back to its own prompt.
   clients keep their requests parked.
 - **The window closes while requests are queued.** Normal paths resolve
   `accepted:true` (fail open). `always_ask` paths resolve `accepted:false`
-  (fail closed).
+  (fail closed). **[linux]** Requests with `must_review` get an error (§3.3).
 - **Cortland isn't running, or the socket isn't reachable.** The client gets
   no response and both clients fail open.
 - **Timeouts.** The server has none. Claude's hook timeout is 600 s and Pi's
@@ -1383,9 +1396,45 @@ refuses it anyway. The reply is one line:
 
 Empty output is the fail-open path: agy's own permission flow decides.
 
+### 6.5 Grok: `cortland-agent-status edit-gate grok`
+
+**[linux]** The same command as §6.1, with `grok` (§7.6). It gates
+`search_replace` (`file_path`, `old_string`, `new_string`, `replace_all`) and
+`write` (`file_path`, `content`), as §6.1's Edit and Write, and replies as §6.4
+does:
+
+```json
+{"decision":"allow","reason":"Approved in Cortland"}
+{"decision":"deny","reason":"The user rejected this edit to a.txt in Cortland's review panel. Ask the user how to proceed instead of retrying the same edit."}
+```
+
+To Grok, a hook's `allow` only means "not blocked": it still shows its own
+prompt. So that an edit is answered once, the launchers turn that prompt off
+with `--allow Edit` (§7.6), and then **silence lets the edit through**. In `ask`
+mode they also set `CORTLAND_GROK_EDIT_GATE=ask`, and with it the gate replies
+whenever it has no decision, and Grok shows its prompt with the reason:
+
+```json
+{"decision":"ask","reason":"The file is too large to review in Cortland."}
+```
+
+| No decision | |
+|---|---|
+| Cortland | not reachable, gone before answering, or refused the request |
+| The file | not UTF-8, over 4 MiB before or after, or unreadable |
+| The edit | `old_string` empty or not in the file, or nothing changes |
+| The input | not understood, `toolInputTruncated` is true, or the path has spaces or quotes around it (Grok drops them, so the card would name another file) |
+| Another tool | `hashline_edit`, and `Delete`, `StrReplace`, `Write` and `EditNotebook` of Grok's Cursor agent: no card shows these |
+| Time | no answer 590 s after the gate started, just before Grok's 600 s timeout. The card is withdrawn. |
+
+Without the variable the gate prints nothing in all of these, so `auto`,
+`bypass` and a Grok outside Cortland aren't interrupted. With it, the request
+carries `must_review` (§3.3), so a closing Cortland doesn't approve the edit. The hook sets
+`failClosed`, so a gate that crashes or is killed denies the edit.
+
 ---
 
-## 7. Hook contract (Claude Code, Codex, Pi, agy)
+## 7. Hook contract (Claude Code, Codex, Pi, agy, Grok)
 
 There are two installers, and they are supposed to write the same entries:
 
@@ -1491,18 +1540,23 @@ installer installs it. Before its own confirmation dialog for a dangerous
 
 ### 7.4 Helper command-line contracts
 
-**`cortland-agent-status <status|edit-gate>`**
+**`cortland-agent-status <status|edit-gate> [grok]`**
 
 - **argv[1]:**
   - `edit-gate` runs §6.1.
+  - `gate-installed` **[linux]**, with `grok`, prints nothing and exits 0 if
+    Grok will run Cortland's edit gate, else 1 (§7.6).
   - `nested` **[linux]** prints `yes` if the agent that runs it is inside
     another agent in the pane (§5.3), else `no`, and reports nothing.
   - Any token from §5.2 is accepted, matched case-insensitively.
   - Anything else prints `usage: cortland-agent-status busy|ready|done|idle|edit-gate`
     to stderr and exits 2.
+- **argv[2] [linux]:** `grok` from Cortland's Grok hooks, for every mode but
+  `nested`. It has to match the payload: with `grok` on another agent's, or
+  without it on Grok's, the helper does nothing and exits 0 (§7.6).
 - **stdin:** read only if it isn't a TTY. Parsed as JSON for `message`, which
   is used to drop the idle reminder, for `hook_event_name` and `prompt`
-  (below), and, on Linux, for what the agent is doing (§7.6).
+  (below), and, on Linux, for what the agent is doing (§7.7).
 - **stdout [linux]:** nothing, except for `busy` on a `UserPromptSubmit` whose
   `prompt` asks for proof in the person's own words ("prove it", "show me it
   works": `proof::personAsksForProof`). Then, after reporting the status, it prints one line,
@@ -1533,11 +1587,13 @@ installer installs it. Before its own confirmation dialog for a dangerous
   sent (§5.3).
 - **Exit:** always 0, except for the usage error.
 
-**`cortland-telemetry [claude|codex|pi|agy]`**
+**`cortland-telemetry [claude|codex|pi|agy|grok]`**
 
 - Exits silently unless `CORTLAND_PANE_ID` is non-empty, and, on Linux, for an
   agent inside another one (§5.3).
-- argv[1] selects the transcript parser (default `claude`).
+- argv[1] selects the transcript parser (default `claude`). **[linux]** A Grok
+  payload without `grok`, or `grok` with another agent's, exits silently
+  (§7.6).
 - stdin (read only if it isn't a TTY) is the hook payload JSON. The transcript
   path is `transcript_path`, else `agent_transcript_path`, else agy's
   `transcriptPath`, with `~` expanded. If `hook_event_name` (agy:
@@ -1546,6 +1602,8 @@ installer installs it. Before its own confirmation dialog for a dangerous
   `{"action":"report_telemetry","pane_id":…,"telemetry":"<TranscriptUsage JSON>"}`.
   Otherwise, at SessionStart, it sends
   `{"action":"reset_telemetry","pane_id":…}`. Both are fire-and-forget.
+- **[linux]** For Grok's `Stop` it exits at once and a detached copy of it
+  reports, with `age_ms` (§7.6).
 
 ### 7.5 agy, Antigravity CLI (`~/.gemini/config/hooks.json`)
 
@@ -1639,7 +1697,122 @@ is a line per step. Each model call is a `PLANNER_RESPONSE` step carrying
 typed prompt is a `USER_INPUT` step with `source` `USER_EXPLICIT`. Steps are
 counted once per `step_index`.
 
-### 7.6 What the agent is doing
+### 7.6 Grok (`~/.grok/hooks/cortland.json`)
+
+**[linux]** xAI's `grok` reads every `*.json` in `~/.grok/hooks`, in Claude
+Code's format. Cortland owns one file there, `cortland.json`, and its skills in
+`~/.grok/skills`; it writes nothing else under `~/.grok` (never `config.toml` or
+`trusted_folders.toml`). Detection is `~/.grok/`. A `GROK_HOME` elsewhere isn't
+supported. Checked against Grok 1.0.116.
+
+Each entry but the edit gate's is
+`{"hooks":[{"type":"command","command":"<cmd>"}]}`, with no matcher or timeout:
+
+| Event | Command | What is reported |
+|---|---|---|
+| `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure` | `<bin>/cortland-agent-status busy grok` | `busy` |
+| `Notification` | `<bin>/cortland-agent-status ready grok` | `ready` when `notificationType` is `permission_prompt` or `elicitation_dialog` (a question). Nothing for any other (`idle_prompt`, `task_complete`, `agent_error`, …). |
+| `Stop` | `<bin>/cortland-agent-status done grok` | `done` when `reason` is `end_turn`, or `busy` if `backgroundTasks` has an entry whose `status` is `running`: Grok starts a turn by itself when it ends. Nothing for any other `reason`: as Grok exits it runs one more `Stop` (`shutdown`, `channel_closed`) beside `SessionEnd`. |
+| `StopCancelled` | `<bin>/cortland-agent-status done grok` | `done`. Runs in place of `Stop` when the person interrupts the turn or declines a tool, and at Grok's own limits. |
+| `StopFailure` | `<bin>/cortland-agent-status done grok` | `done`, as for Claude Code |
+| `SessionEnd` | `<bin>/cortland-agent-status idle grok` | `idle` |
+
+`Stop` and `SessionStart` also run `<bin>/cortland-telemetry grok` (below).
+
+**The edit gate** (§6.5) is one more `PreToolUse` group:
+
+```json
+{"matcher": "Edit|Write|Delete", "hooks": [{"type": "command",
+ "command": "<bin>/cortland-agent-status edit-gate grok", "timeout": 600, "failClosed": true}]}
+```
+
+`Edit` and `Write` match every edit tool Grok has. `Delete`, a tool of its
+Cursor agent, is there because `--allow Edit` lets it run too.
+
+**Approval modes** (the `grok()` wrapper and the `grok` worker shim):
+
+| Cortland mode | grok arguments |
+|---|---|
+| `ask`, edit gate installed | `--permission-mode default --allow Edit`, with `CORTLAND_GROK_EDIT_GATE=ask` |
+| `ask`, not installed | `--permission-mode default` (Grok asks by itself) |
+| `auto` | `--permission-mode default --allow Edit` (`acceptEdits` still asks before edits) |
+| `review` | `--permission-mode auto` |
+| `bypass` | `--always-approve` |
+
+The arguments stay as given when one is `--permission-mode`, `--always-approve`
+or `--yolo`, or the first is a subcommand of Grok's.
+
+The launchers ask at each start whether the gate is installed: they run the
+helper that the hook names as `cortland-agent-status gate-installed grok`, which
+exits 0 if it is. It isn't when:
+
+- `cortland.json` doesn't have the group exactly as above, or its helper isn't
+  executable.
+- `GROK_HOME` names another folder.
+- `~/.grok/disabled-hooks`, where Grok's `/hooks` keeps what was turned off,
+  names a `PreToolUse` hook of `cortland.json`.
+- An organization lets only its own hooks run: `allow_managed_hooks_only` (or
+  `allowManagedHooksOnly`) is in `requirements.toml` or `managed_config.toml`,
+  in `/etc/grok` or `~/.grok`, or in `/etc/claude-code/managed-settings.json`.
+- One of those files can't be read.
+
+**Usage.** The transcript in the payload is the session's `updates.jsonl`, a
+JSON object per line at `params.update`, with `signals.json` beside it:
+
+- `sessionUpdate` `turn_completed` has one turn's `usage`, and the turns are
+  summed. `inputTokens` includes `cachedReadTokens`, and `outputTokens` the
+  reasoning. `costUsdTicks` is the cost, 10,000,000,000 to the dollar, sent as
+  `reportedCostUSD`.
+- `user_message_chunk` is a typed prompt, counted once for the chunks that share
+  a `_meta.promptIndex`. Its `_meta.modelId` is the model.
+- `signals.json` has the window, `contextWindowTokens`. The context's size is the
+  last turn's `totalTokens` if it took one model call (`modelCalls`), as
+  `contextTokensUsed` is wrong then. After several calls it's the larger of
+  `contextTokensUsed` and the latest `params._meta.totalTokens`.
+
+Grok writes the turn's line, and then `signals.json`, only after its `Stop` hooks
+have returned. So on a `Stop` whose `reason` is `end_turn` the helper exits at
+once and leaves a copy of itself, in a session of its own and with no file of the
+hook's open. The copy waits for the `turn_completed` whose `prompt_id` is the
+payload's `promptId`, then for a newer `signals.json`, and reports what is there
+once they've come, or just before it is 5 s old, when it ends whatever happens.
+Its report carries `age_ms`, so Cortland drops it when the pane has since had a
+later turn's or another session's (§3.24). Any other `reason`, and a subagent's
+`Stop` or `SessionStart`, report nothing. `SessionStart` reports at once: the
+transcript of a resumed session (`source` `load`), or a reset for a new one,
+whose payload names none.
+
+**Which hook speaks.** Grok also runs the hooks in `~/.claude/settings.json`, so
+someone with both integrations has two Cortland hooks for each event. Only the
+one that says `grok` reports. Every helper, the edit gate included, exits 0
+silently when `grok` is missing on a Grok payload, or present on another
+agent's (the edit gate still answers `ask` there when it must, §6.5). A Grok payload is known by `hookEventName`, which Grok writes in snake
+case (`pre_tool_use`) beside Claude Code's `hook_event_name`; agy's is
+`PreToolUse`, and the others send none.
+
+**Subagents** run the same hooks, with `subagentType` in the payload. Their
+prompts, tools and permission prompts count. Their `Stop*` and `SessionEnd`
+(Grok runs one as each subagent finishes) report nothing.
+
+**Nothing is printed** on `UserPromptSubmit`: Grok discards what an allowing hook
+prints there, so the "prove it" note (§7.4) has no way in.
+
+**Limits.**
+
+- Until the person trusts a folder, Grok runs none of their own hooks in it. Its
+  question is known by its text (§5.5).
+- Grok runs `StopCancelled` apart from its turns, so if the next prompt follows
+  an interrupt at once, its `done` can arrive after that prompt's `busy`. The
+  next tool puts it right.
+- With `grok --leader` (off by default) one shared process runs the hooks of
+  every session, with the environment it was started in, so a pane's state can
+  go to another pane or nowhere.
+
+**Removal** deletes `cortland.json` only when every entry in it is one Cortland
+writes. Otherwise, or when it's a link, it refuses and changes nothing.
+Installing adds what is missing and keeps what someone else put in the file.
+
+### 7.7 What the agent is doing
 
 **[linux]** The hooks above also say what the agent is doing now; no hook was
 added for it. `cortland-agent-status busy` turns the payload into a **kind** and
@@ -1675,6 +1848,13 @@ else is `build` or `command`.
 | Tool ends | `PostToolUse`, `PostToolUseFailure`, with `duration_ms` | `PostToolUse`, which Cortland does not install | `PostToolUse`, with `toolCall` again |
 | Background | `run_in_background`, `backgroundTaskId`; `Stop` lists `background_tasks` | none said | `IsDaemon`, `WaitMsBeforeAsync` |
 
+Grok sends Claude Code's event and field names beside its own, so it's read as
+Claude Code is, with its own tool names: the shell is `run_terminal_command`;
+edits are `search_replace` and `write`; `read_file`, `grep` and `list_dir` read.
+A subagent's event has `subagentType` and its own `session_id`, which is sent as
+`agent`. A command went to the background when `isBackgrounded` is true or
+`tool_response.type` is `BackgroundTaskStarted`. `Stop` lists `backgroundTasks`.
+
 **Codex shows no line.** Without its end event nobody can tell when a tool
 finished, and a new hook has to be trusted by the person in `/hooks` first, so
 the helper sends no activity for it. Pi sends none either.
@@ -1705,7 +1885,7 @@ terminal library's default environment:
 | `CORTLAND_SOCKET_PATH` | `$HOME/.config/cortland/cortland.sock` | All clients |
 | `CORTLAND_APPROVAL_MODE` | Always `ask`. This is the fail-closed fallback. | Shell wrappers and shims |
 | `CORTLAND_APPROVAL_MODE_FILE` | `$HOME/.config/cortland/approval-mode`, a file holding one word (`ask`, `auto`, `review`, `bypass`), mode `0600` | Shell wrappers and shims read it every time an agent starts. |
-| `CORTLAND_SHIM_DIR` | `$HOME/.config/cortland/shims` (holds `claude`, `codex`, and `agy` shims, mode `0755`) | The worker launch script prepends it to `PATH`. |
+| `CORTLAND_SHIM_DIR` | `$HOME/.config/cortland/shims` (holds `claude`, `codex`, `agy`, and `grok` shims, mode `0755`) | The worker launch script prepends it to `PATH`. |
 | `CORTLAND_PROOF_DIR` | **[linux]** The pane's proof folder, `$XDG_RUNTIME_DIR/cortland/proof/<pane id>` (else under the cache folder, or on a managed remote host `~/.local/share/cortland/remote/shell/proof/`; `/tmp/cortland-proof-<uid>/` if that's inside a repository), mode `0700`, made before the pane starts and mounted at the same path in a sandboxed pane. Empty if it can't be made. `cortlandd` deletes one unused for a week. | Agents building proof; the `codex` wrapper and shims |
 | `CORTLAND_ACTIVE_APPROVAL_REVIEWER` | `auto_review` or `user`. Set **only** for a `command` worker whose program is `codex` and whose argv Cortland injects approval flags into (§8.3). | `cortland-agent-status` (`ready` becomes `gated`) |
 
@@ -1723,6 +1903,9 @@ Variables the shell integration and shims set themselves (not the app):
 - `__CORTLAND_COMMAND_RAN`, internal
 - `CORTLAND_ACTIVE_APPROVAL_REVIEWER`, set by the `codex()` wrapper or shim
   for each launch: `user` normally, `auto_review` in `review` mode
+- **[linux]** `CORTLAND_GROK_EDIT_GATE`, set by the `grok()` wrapper or shim for
+  each launch: `ask` in `ask` mode with the edit gate installed, else empty
+  (§6.5)
 
 ### 8.2 How the pane process is started
 
@@ -3095,7 +3278,7 @@ that counts as a wait), began (the item's), progress? (while checks run, the que
 | `queue_proposal_discard` | `id` | Removes the proposal. Replies `{proposal, discarded: true}`. Not from an agent's pane. |
 | `queue_list` | `state`, `stack`, `refresh` | `{root, default_branch, items: [Item…], stacks: [Stack…], integration?: [Integration…], proposals?, errors?}` in panel order (`order`, then `created`). A Stack is `{id, title, items (its order), pr? (its PR URL, once `queue_stack_pr` made or found it), lead_pane?, ready?, held?, loose?}` for each stack an item listed belongs to. `lead_pane` is where its first unfinished item's questions would go now (docs/queue.md, "The lead"): `{pane, label (its name, else "#<short id>"), open (the pane is open), agent (an agent runs in it), moved? (true: the lead's own pane is closed, and this is the one other pane its conversation is open in), new_lead? (true: it can't be asked, and `queue_new_lead` can replace it), starting? (`{step ("gathering": its pane isn't open yet; "reading": its first turn), discussion (bool: the original discussion was found), items (how many it leads), since (when the step began)}` while a new lead takes over from it; from "reading", `pane` and `label` are the new one's)}`; with `open` or `agent` false, questions come to the person. Reading it moves nothing. Absent when that item has no lead, when nothing is unfinished, and for a sandboxed caller that may not see that pane. While a window or an event subscriber is connected, a `queue` event follows within about a second of it changing (the pane closed, its agent ended, its conversation opened elsewhere); the agent's working or idle isn't in it. Items of a finished run (a stack whose items are all done or dropped, or a loose item done or dropped) come without git's fields (`behind`, `behind_text`, `diff`): Past runs doesn't show them, and asking git for each on every refresh would slow the list as runs pile up; `queue_show` still has them. `proposals` lists the pending proposed plans, oldest first, each as its preview: `{id, title, stack (bool), intro?, created, pane?, pane_open (the proposing pane is still open: Change works), pane_label?, phases: [{index, title, label ("1 · title"), body, done_when, after_mode, after?, timeout?, budget_usd?, suggested: {worker?, review_by?, review?, sandbox? (false)}}], default_worker, default_reviewer, default_review, hands_off (the preselected mode), modes: [{key, label, detail, review, after_mode, ready}], choices (worker and reviewer commands whose CLI is installed), auto_reviewer ({worker command: the reviewer it gets by default})}`. `ready` is there once every phase of the stack is done and every fix of it too (accepted; dropped ones don't count). While a fix is open, a draft included, the same object is `held` instead, with `held: true`, and `pending` and `reason` on each draft in `fixes`: nothing is published from it. An accepted loose item that isn't merged has an entry too (`loose: true`, `id` the item's), by the same rule over its fixes at any depth. `ready` is the stack's review as a whole: `{branch (the newest done item's branch in the stack's order, which holds every phase before it: the branch for one PR), base (its first phase's base, else the default branch), dismissed (the stack file's `dismissed` is this branch), open_fixes (n), phases: [{id, title, label ("1 · title"), branch?, verdict?, verdict_label?, verdict_text?, review_model? (its reviewer's model), accepted_by?, accepted_commit?, finished?, evidence (files in its evidence folder), exceptions? (its `verification.exceptions`, below, less those every phase has)}], exceptions? (those every phase has), fixes: [{id, title, state, fix_of, from_review (a reviewer's follow-up), open (not done: not on `branch` yet), accepted_commit?}], commit? (the accepted commit of the item whose branch `branch` is: what a PR publishes), published_commit? (with `pr_url`: the commit origin's PR head was confirmed to have; `pr_current` is it equalling `commit`), uncommitted: [{id, label ("Phase 2 · title", or "Fix · title")}] (each phase and fix accepted with uncommitted changes left in its worktree: `worktree_note` is "left in place: it has uncommitted changes"; not on `branch`), exists (the branch is there), merged (into the default branch), pushed (git has `refs/remotes/origin/<branch>`: a local ref check, no network call; false with no `origin`), behind?, behind_text?, diff? ("+12 −3", base...branch), evidence (all phases')}`. |
 | `queue_overview` | none (no `cwd`) | Every repository with open work (docs/queue.md, "Every repository"): `{repos: [Repo…], needs_you (all of them), gh (the GitHub CLI is on cortlandd's PATH)}`, by folder name. A Repo is `{root, name (its folder's), label (the same, with folders above it when another has that name: "work/api"), runner: {running, why?, paused_why?} (as `queue_status`), needs_you (what the rail's badge counts there), items: [Open…], ready?: [{id (stack or loose item), title, loose, text, pr?, integration? (with no open PR: its integration view, as in `prs`; absent until it's been looked at)}] (accepted work that waits for its PR or needs you on it), prs?: [{id (stack or loose item), title, loose, pr, integration (its integration view, as `queue_list` has it, without `items` and `evidence`, and with `fix_pane` while its fix's agent is open), known?: {integration, at?} (when it can't be asked about now, so `integration` only says to refresh: the last view that said more, and when origin and GitHub last answered), error? (why it can't)}] (the open PRs the queue made; one may be in `ready` too), proposals?: [{id, title}], errors?}`. An Open is an item not done or dropped, in panel order: `{id, title, state, stack?: {id, title}, phase?: {number, total} (a fix's: the phase it fixes), fix_of?, step? (as `queue_list`'s), needs?: {kind ("review" \| "stale" \| a `blocked_kind`), text}, unsent? (why a message of Cortland's wasn't confirmed), pr?: {url, number?, state?, checks? ("none" \| "pending" \| "pass" \| "fail"), checked_at?}}`. `pr` is its stack's or loose item's, as last known, absent once it's known to be merged or closed. `needs_you` is the number of items with `needs`, `ready` and `proposals`. Reads only: no git, no `gh`; a change is read before the answer, and a `queue` event (`{kind: "queue", root}`) says one repository changed. Refused from a sandboxed pane and from a queue worker's, reviewer's or fix's pane. |
-| `queue_show` | `id`, `refresh` | `{item}`: the Item plus `integration?` (its stack's, or its loose item's, the same object `queue_list` gives for that unit), `lead_pane?` (when it has a lead: the same object as a Stack's, for this item), `head?` (the full commit id the item's branch is at now, for an item in review whose branch exists; pass it back as `queue_accept`'s `expect_commit`; not in `queue_list`), `timeline?` (its steps in order, each with how long it took, once it started or while it waits for the item it's after; docs/queue.md, "The timeline"): `{headline ("Fixing what the reviewer found · round 3 · 2h 19m so far", "Accepted · 3 rounds · 2h 18m in all"), round, began?, ended?, total_ms?, now? (as `step`), steps: [{key (the same from one look to the next), state ("done" \| "failed" (sent back, failed or stopped) \| "wait" \| "now" \| "next"), text, ms? (absent when it wasn't recorded, and on "now" and "next"), at?, since? and less_ms? (on "now", as in `step`), worker? (true on "now" when its worker is at it), doing? (then: `{text ("Running tests"), since}`, what the worker is doing, absent when its agent doesn't say, §7.6; "Running the checks" while its own `verify` runs, whatever its agent says), tests_ms? (how much of a worker's turn it ran tests, absent under a minute or when it isn't known), reason? (why, in one line), body? (the whole feedback, report, or question and answer, Markdown), checks? ([{name, state, ms?}]), who? ("lead" \| "you", who answered)}, or earlier ones folded: {key, state: "fold", text ("2 earlier rounds"), ms?, steps}]}`; an unknown `state` is to be shown as its `text`. `spec` (the body), `report` (the worker's last report), `report_claims` (the list it came with, as kept: "What they ran" below; absent without one, and once the worker works on), `answers` (the lead's answers and escalations, the fallbacks to the person and their overrules, in order: `{by ("lead" \| "you" \| "Cortland"), kind ("answer" \| "escalate" \| "fallback" \| "overrule" \| "lead_moved"), text, question?, question_at? (which question: when it was asked, from the task log, ISO with ms), reply? (an escalation's proposed reply), overrules?, drafted_by? (on your answer sent with an agent's draft), at}`, from `.cortland/queue/reports/<id>.answers.json`; a retry starts it over), `draft` while it's blocked on a question that's yours and an agent was asked to draft its answer (`queue_ask_agent`) for that question: `{by ("lead", or the worker command's short name), state ("asking" \| "in" \| "gone": its pane closed without a draft), asked_at, text?, why?, yours?, at?, earlier? (the drafts of this question before it: `[{by, text?, why?, yours?, at}]`)}`, `question_at` while it's blocked on a question (which one: the same words asked again have another), `lead_advice` while that question is yours and the lead escalated this very one: `{text (whole), background? (what followed a line "Background:"), reply? (what it proposes you send; not sent), at}`, and in review, while its verdict is yours and the lead escalated it: `{text, reply? (the feedback it proposes), at}`, `reviews` (every agent review of this run, in order: `{round, verdict, label, text (whole), said? (the reviewer's own words, when Cortland added to them in `text`), by, mode, action ("accepted" \| "sent_back" \| "for_lead" (its lead has it) \| "for_you" \| "stopped"; or, in an entry of the lead's own, `by` "lead" with an empty `verdict`: "lead_sent_back" \| "lead_accepted" \| "lead_escalated"), reply? (the feedback an escalating lead proposed), review_model? (the reviewer's model), why? (for you: why), followups?, readied?, claims?, not_shown? (the list it came with, "What they ran" below), at}`), `evidence` when its evidence folder (`.cortland/queue/reports/<id>/`) has files: `[{path (absolute), name (relative to the folder), kind ("image" \| "video" \| "text" \| "file"), size (bytes)}]`, by name, regular files only (no links), its subfolders too, at most 200, `check_attempts` (every run of its checks this item had, oldest first, from `.cortland/queue/reports/<id>.attempts.jsonl`: `{n, at, outcome ("pass" \| "fail" (a regression went to the worker) \| "not_new" (failures, none new against the base) \| "unknown" (failures the base couldn't be compared for) \| "intermittent" \| "waited" \| "stale" \| "couldnt_run" \| "none"), report, branch, base, base_commit, worktree, wait_ms, evidence?, reused?, error?, baseline?, checks}`, each check as `verify_run` gives it with `output_tail` cut to its last 16 KiB, `output_cut: true` then; `baseline` when checks failed in a way the worker could fix (docs/queue.md, "The base"): `{state ("compared" \| "reused" \| "unknown"), commit (the pinned base), why? (unknown: why), failures: [{check, test?, class ("regression" \| "baseline" \| "intermittent" \| "environment" \| "unknown"), why}], base? ({status, passed, failed, checks, evidence}: the base's result)}`; never rewritten, the oldest after the first dropped past 200), `question` while it's blocked on the worker's question (`blocked_kind` `question`, or `sandbox` when the worker asked about a denial): the whole latest question from the task log, where `reason` keeps it cut to 500 characters at a word with an ellipsis, and, while it's blocked on something in its pane (`blocked_kind` other than `question`), `screen`: the pane's last lines, such as the prompt it waits at. For a sandboxed worker, and not on the sandbox socket, `network_mode`, `refused_hosts?` and `refused_dropped?` as in `pane_sandbox_info` (§3.12a), and `denied_host?` while it's blocked on a host its sandbox refused (`reason` is "sandbox denied: <host>"; `refused_hosts` then has that host even once the pane is gone). |
+| `queue_show` | `id`, `refresh` | `{item}`: the Item plus `integration?` (its stack's, or its loose item's, the same object `queue_list` gives for that unit), `lead_pane?` (when it has a lead: the same object as a Stack's, for this item), `head?` (the full commit id the item's branch is at now, for an item in review whose branch exists; pass it back as `queue_accept`'s `expect_commit`; not in `queue_list`), `timeline?` (its steps in order, each with how long it took, once it started or while it waits for the item it's after; docs/queue.md, "The timeline"): `{headline ("Fixing what the reviewer found · round 3 · 2h 19m so far", "Accepted · 3 rounds · 2h 18m in all"), round, began?, ended?, total_ms?, now? (as `step`), steps: [{key (the same from one look to the next), state ("done" \| "failed" (sent back, failed or stopped) \| "wait" \| "now" \| "next"), text, ms? (absent when it wasn't recorded, and on "now" and "next"), at?, since? and less_ms? (on "now", as in `step`), worker? (true on "now" when its worker is at it), doing? (then: `{text ("Running tests"), since}`, what the worker is doing, absent when its agent doesn't say, §7.7; "Running the checks" while its own `verify` runs, whatever its agent says), tests_ms? (how much of a worker's turn it ran tests, absent under a minute or when it isn't known), reason? (why, in one line), body? (the whole feedback, report, or question and answer, Markdown), checks? ([{name, state, ms?}]), who? ("lead" \| "you", who answered)}, or earlier ones folded: {key, state: "fold", text ("2 earlier rounds"), ms?, steps}]}`; an unknown `state` is to be shown as its `text`. `spec` (the body), `report` (the worker's last report), `report_claims` (the list it came with, as kept: "What they ran" below; absent without one, and once the worker works on), `answers` (the lead's answers and escalations, the fallbacks to the person and their overrules, in order: `{by ("lead" \| "you" \| "Cortland"), kind ("answer" \| "escalate" \| "fallback" \| "overrule" \| "lead_moved"), text, question?, question_at? (which question: when it was asked, from the task log, ISO with ms), reply? (an escalation's proposed reply), overrules?, drafted_by? (on your answer sent with an agent's draft), at}`, from `.cortland/queue/reports/<id>.answers.json`; a retry starts it over), `draft` while it's blocked on a question that's yours and an agent was asked to draft its answer (`queue_ask_agent`) for that question: `{by ("lead", or the worker command's short name), state ("asking" \| "in" \| "gone": its pane closed without a draft), asked_at, text?, why?, yours?, at?, earlier? (the drafts of this question before it: `[{by, text?, why?, yours?, at}]`)}`, `question_at` while it's blocked on a question (which one: the same words asked again have another), `lead_advice` while that question is yours and the lead escalated this very one: `{text (whole), background? (what followed a line "Background:"), reply? (what it proposes you send; not sent), at}`, and in review, while its verdict is yours and the lead escalated it: `{text, reply? (the feedback it proposes), at}`, `reviews` (every agent review of this run, in order: `{round, verdict, label, text (whole), said? (the reviewer's own words, when Cortland added to them in `text`), by, mode, action ("accepted" \| "sent_back" \| "for_lead" (its lead has it) \| "for_you" \| "stopped"; or, in an entry of the lead's own, `by` "lead" with an empty `verdict`: "lead_sent_back" \| "lead_accepted" \| "lead_escalated"), reply? (the feedback an escalating lead proposed), review_model? (the reviewer's model), why? (for you: why), followups?, readied?, claims?, not_shown? (the list it came with, "What they ran" below), at}`), `evidence` when its evidence folder (`.cortland/queue/reports/<id>/`) has files: `[{path (absolute), name (relative to the folder), kind ("image" \| "video" \| "text" \| "file"), size (bytes)}]`, by name, regular files only (no links), its subfolders too, at most 200, `check_attempts` (every run of its checks this item had, oldest first, from `.cortland/queue/reports/<id>.attempts.jsonl`: `{n, at, outcome ("pass" \| "fail" (a regression went to the worker) \| "not_new" (failures, none new against the base) \| "unknown" (failures the base couldn't be compared for) \| "intermittent" \| "waited" \| "stale" \| "couldnt_run" \| "none"), report, branch, base, base_commit, worktree, wait_ms, evidence?, reused?, error?, baseline?, checks}`, each check as `verify_run` gives it with `output_tail` cut to its last 16 KiB, `output_cut: true` then; `baseline` when checks failed in a way the worker could fix (docs/queue.md, "The base"): `{state ("compared" \| "reused" \| "unknown"), commit (the pinned base), why? (unknown: why), failures: [{check, test?, class ("regression" \| "baseline" \| "intermittent" \| "environment" \| "unknown"), why}], base? ({status, passed, failed, checks, evidence}: the base's result)}`; never rewritten, the oldest after the first dropped past 200), `question` while it's blocked on the worker's question (`blocked_kind` `question`, or `sandbox` when the worker asked about a denial): the whole latest question from the task log, where `reason` keeps it cut to 500 characters at a word with an ellipsis, and, while it's blocked on something in its pane (`blocked_kind` other than `question`), `screen`: the pane's last lines, such as the prompt it waits at. For a sandboxed worker, and not on the sandbox socket, `network_mode`, `refused_hosts?` and `refused_dropped?` as in `pane_sandbox_info` (§3.12a), and `denied_host?` while it's blocked on a host its sandbox refused (`reason` is "sandbox denied: <host>"; `refused_hosts` then has that host even once the pane is gone). |
 | `queue_item_diff` | `id`, `path?` (one file of `files`) | The item's own changes, for a client reviewing it without the desktop: from where its branch left its base (`base...branch`, the range of the Item's `diff`) to the branch's commit. `{commit, base, files: [{path, old_path?, status, added, deleted, binary}], patch, truncated, files_total?}`. `commit` is the full commit id the diff was made from (compare it with `queue_show`'s `head`; pass it to `queue_accept` as `expect_commit`); `base` is the base branch's name, the Item's `base`. `status` is `added`, `modified`, `deleted`, `renamed` (with `old_path`) or `type_changed` (a file that became a link, say); a copied file is `added`; a `binary` file's `added` and `deleted` are 0. `patch` is git's unified diff (`a/`, `b/`), at most 512 KiB, cut after a whole line with `truncated: true`. `path` limits `patch` to that file, by its exact name (a renamed file by its new one); `files` is still the whole list. Only for a very large change is `files` cut (5000 files, or 1 MiB of paths): then `files_total` says how many there are, and `path` may still name any of them. Fails when the item has no branch, its branch or base is gone, or `path` isn't a file it changes. Read-only: no checkout, worktree or fetch, and no external diff or textconv program is run. Not from an agent's pane. |
 | `queue_evidence_read` | `id`, `name` (an entry's `name` in `queue_show`'s `evidence`) | One file the item's worker saved to show its work: `{name, kind, size, mime, data}`, `data` in base64 and `size` its bytes before that. Only kinds `image` and `text`, at most 8 MiB. `mime` is `image/png`, `image/jpeg`, `image/gif`, `image/webp` or `text/plain`, by the file's extension; SVG and HTML are kind `text`, given as `text/plain`. An agent wrote the file: show it as that type and nothing else. A name that isn't listed, a path, a link (even one put in the file's place after it was listed), another kind or a larger file fails. Not from an agent's pane. |
 | `queue_ready` | `id` (item or stack) | draft → ready (a stack: each draft in it). Replies `{ready: [ids]}`. |
@@ -3275,7 +3458,7 @@ follows it to its new name. Each of these also goes to `events` subscribers
 (§4.3) as `{type: "queue", root, repo, needs?, at}`, without `renamed`, so a
 follower such as cortland-api's `GET /v1/events` hears queue changes and
 needs-you notices without a window.
-When what an item's worker is doing changes (§7.6), attached windows get
+When what an item's worker is doing changes (§7.7), attached windows get
 `{kind: "queue_activity", root, id, doing: {text, since} | {}}`, at most every
 200 ms; the drawer shows it without refreshing. `{}`: it no longer says, so the
 line goes. While its own `cortland-ctl verify` runs, `doing` is that run

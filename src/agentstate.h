@@ -89,6 +89,7 @@ private:
     QString m_recent;
     QByteArray m_promptTail;    // watchPromptBeforeHooks
     bool m_promptReady = false; // ready at a prompt from before the hooks
+    bool m_promptTakesY = false; // and that prompt is Grok's, which y answers too
     QTimer m_quiet;
     QTimer m_gatedPoll;
     bool m_gated = false;       // the last turn's watch: resumes once a prompt it found is answered

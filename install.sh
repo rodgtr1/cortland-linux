@@ -174,6 +174,7 @@ agent_hooks_found() {
     grep -qs 'cortland-agent-status' "$HOME/.codex/config.toml" && say "    Codex: ~/.codex/config.toml"
     [ -f "$HOME/.pi/agent/extensions/cortland-status.ts" ] && say "    Pi: ~/.pi/agent/extensions/cortland-status.ts"
     grep -qs '"cortland"' "$HOME/.gemini/config/hooks.json" && say "    Antigravity (Gemini): ~/.gemini/config/hooks.json"
+    grep -qs 'cortland-agent-status' "$HOME/.grok/hooks/cortland.json" && say "    Grok: ~/.grok/hooks/cortland.json"
     return 0
 }
 
@@ -423,7 +424,7 @@ agent_hooks_left() {
     say "Cortland's agent hooks stay in:"
     say "$found"
     say "Delete the entries that run cortland-agent-status or cortland-telemetry (Antigravity: the \"cortland\""
-    say "hook set; Pi: that file), or reinstall Cortland and use Preferences → Agents → Remove."
+    say "hook set; Pi and Grok: that file), or reinstall Cortland and use Preferences → Agents → Remove."
 }
 
 # --------------------------------------------------------------- macOS ---

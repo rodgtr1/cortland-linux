@@ -50,6 +50,7 @@
 #include <unistd.h>
 
 #include "agenthooks.h"
+#include "grokgate.h"
 #include "agentinstaller.h"
 #include "portableruntime.h"
 #include "agentquestion.h"
@@ -4920,6 +4921,7 @@ private slots:
         QCOMPARE(keptproof::agentName("/home/a/.codex/sessions/2026/x.jsonl", "claude", {}), QStringLiteral("codex"));
         QCOMPARE(keptproof::agentName({}, "pi", {"claude"}), QStringLiteral("pi"));
         QCOMPARE(keptproof::agentName({}, "bash", {"/usr/bin/antigravity"}), QStringLiteral("agy"));
+        QCOMPARE(keptproof::agentName({}, "grok", {}), QStringLiteral("grok"));
         QCOMPARE(keptproof::agentName({}, "bash", {}), QString());
     }
 
@@ -11601,6 +11603,58 @@ private slots:
         QVERIFY(AgentStateDetector::isTrustPrompt("do you trust the contents of this project?"));
     }
 
+    // Ctrl+C with a card waiting: the end of the turn can be reported before
+    // the card is withdrawn, which mustn't leave the pane busy.
+    void agentTurnOverBeforeItsCardIsGone() {
+        for (const char* end : {"done", "idle"}) {
+            AgentStateDetector d;
+            d.handleToken("busy");
+            d.approvalParked(true);
+            QCOMPARE(d.state(), AgentStateDetector::Ready);
+            d.handleToken(end);
+            const AgentStateDetector::State over = d.state();
+            d.approvalParked(false);
+            QCOMPARE(d.state(), over);
+            d.handleToken("busy");
+            QCOMPARE(d.state(), AgentStateDetector::Working);
+        }
+        // The other order, and a card that is answered: busy, until the end is reported.
+        AgentStateDetector d;
+        d.handleToken("busy");
+        d.approvalParked(true);
+        d.approvalParked(false);
+        QCOMPARE(d.state(), AgentStateDetector::Working);
+        d.handleToken("done");
+        QCOMPARE(d.state(), AgentStateDetector::Done);
+    }
+
+    // Grok's folder-trust question as 1.0.116 draws it: Enter or y answers it.
+    void agentGrokTrustPrompt() {
+        const QByteArray drawn = "\x1b[14;34H\x1b[38;2;120;120;120mDo you trust the contents of this directory?\x1b[15;34H/home/me/app"
+                                 "\x1b[17;28HGrok Build may run or modify contents in this directory,\x1b[18;45Hposing security risks."
+                                 "\x1b[20;41HYes, proceed\x1b[20;70Hy\x1b[21;41HNo, quit\x1b[21;70Hn";
+        const QString text = StreamScanner::transcript(QString::fromUtf8(drawn));
+        QVERIFY(AgentStateDetector::isTrustPrompt(text.toLower()));
+        for (const bool paneless : {false, true})
+            for (const char* answer : {"y", "\r"}) {
+                AgentStateDetector d;
+                if (paneless) d.watchPromptBeforeHooks(drawn);
+                else d.handleOutput(text);
+                QCOMPARE(d.state(), AgentStateDetector::Ready);
+                QVERIFY(d.heuristicReady());
+                d.handleInput("x");
+                d.handleInput("\x1b[B");
+                QCOMPARE(d.state(), AgentStateDetector::Ready);
+                d.handleInput(answer);
+                QCOMPARE(d.state(), AgentStateDetector::Idle);
+            }
+        // y answers no other agent's.
+        AgentStateDetector claude;
+        claude.handleOutput("Do you trust the files in this folder?");
+        claude.handleInput("y");
+        QCOMPARE(claude.state(), AgentStateDetector::Ready);
+    }
+
     // --- agent installer ----------------------------------------------------------------------
 
     void installerManagesThePanesSkill() {
@@ -11661,7 +11715,7 @@ private slots:
         const QString piDir = home + "/.pi/agent/skills/delegate";
         const QString agyDir = home + "/.gemini/config/skills/delegate";
 
-        // Opted out: installing all four agents installs cortland-panes, never delegate.
+        // Opted out: installing every agent installs cortland-panes, never delegate.
         AgentInstaller installer(home, helpers);
         QVERIFY(installer.delegateSkillEnabled());
         installer.setDelegateSkillEnabled(false);
@@ -11973,6 +12027,268 @@ private slots:
         QVERIFY(!installer.lastError().isEmpty());
     }
 
+    void installerWritesGrokHooks() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
+        fakeHelpers(helpers);
+        QDir().mkpath(home);
+        AgentInstaller installer(home, helpers);
+        QVERIFY(!installer.detected("grok"));
+        write(home + "/.grok/config.toml", "[cli]\n");
+        QVERIFY(installer.detected("grok"));
+        QVERIFY(!installer.installed("grok"));
+        installer.refresh();  // a launch never makes one
+        QVERIFY(!QFileInfo::exists(home + "/.grok/hooks"));
+        QVERIFY(installer.install("grok"));
+        QVERIFY(installer.installed("grok"));
+
+        const QString path = home + "/.grok/hooks/cortland.json", status = home + "/.local/bin/cortland-agent-status ";
+        const QMap<QString, QString> want{{"UserPromptSubmit", "busy"}, {"PreToolUse", "busy"}, {"PostToolUse", "busy"},
+                                          {"PostToolUseFailure", "busy"}, {"Notification", "ready"}, {"Stop", "done"},
+                                          {"StopCancelled", "done"}, {"StopFailure", "done"}, {"SessionEnd", "idle"}, {"SessionStart", ""}};
+        const QJsonObject group{{"hooks", QJsonArray{QJsonObject{{"type", "command"}, {"command", home + "/.local/bin/cortland-telemetry grok"}}}}};
+        const QJsonObject hooks = QJsonDocument::fromJson(slurp(path)).object().value("hooks").toObject();
+        QCOMPARE(hooks.keys(), want.keys());
+        for (const QString& event : want.keys()) {
+            QJsonArray groups;
+            if (!want[event].isEmpty())
+                groups << QJsonObject{{"hooks", QJsonArray{QJsonObject{{"type", "command"}, {"command", status + want[event] + " grok"}}}}};
+            if (event == "Stop" || event == "SessionStart") groups << group;
+            if (event == "PreToolUse")
+                groups << QJsonObject{{"matcher", "Edit|Write|Delete"},
+                                      {"hooks", QJsonArray{QJsonObject{{"type", "command"}, {"command", status + "edit-gate grok"},
+                                                                       {"timeout", 600}, {"failClosed", true}}}}};
+            QCOMPARE(hooks.value(event).toArray(), groups);
+        }
+        // Only that file and the skills.
+        QCOMPARE(QDir(home + "/.grok").entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot, QDir::Name),
+                 (QStringList{"config.toml", "hooks", "skills"}));
+        QCOMPARE(slurp(home + "/.grok/config.toml"), QByteArray("[cli]\n"));
+        for (const char* skill : {"cortland-panes", "cortland-queue", "delegate", "second-opinion"})
+            QVERIFY2(QFileInfo::exists(home + "/.grok/skills/" + skill + "/SKILL.md"), skill);
+
+        // Again, and at a launch, nothing changes. A hook that's missing comes
+        // back, and one someone added stays.
+        const QDateTime before = QFileInfo(path).lastModified();
+        QTest::qWait(20);
+        QVERIFY(installer.install("grok"));
+        installer.refresh();
+        QCOMPARE(QFileInfo(path).lastModified(), before);
+        QJsonObject edited = hooks;
+        edited.remove("StopCancelled");
+        edited["PreCompact"] = QJsonArray{QJsonObject{{"hooks", QJsonArray{QJsonObject{{"type", "command"}, {"command", "echo mine"}}}}}};
+        write(path, QJsonDocument(QJsonObject{{"hooks", edited}}).toJson());
+        installer.refresh();
+        const QJsonObject after = QJsonDocument::fromJson(slurp(path)).object().value("hooks").toObject();
+        QCOMPARE(after.value("StopCancelled"), hooks.value("StopCancelled"));
+        QCOMPARE(after.value("PreCompact"), edited.value("PreCompact"));
+
+        // One from before Grok's usage was read gains its hooks at a launch.
+        QJsonObject older = hooks;
+        older.remove("SessionStart");
+        older["Stop"] = QJsonArray{hooks.value("Stop").toArray().first()};
+        write(path, QJsonDocument(QJsonObject{{"hooks", older}}).toJson());
+        installer.refresh();
+        QCOMPARE(QJsonDocument::fromJson(slurp(path)).object().value("hooks").toObject(), hooks);
+
+        // One from before the edit gate gains it at a launch, and an edited one
+        // is put right, with someone's own hook beside it kept.
+        QJsonArray edits = hooks.value("PreToolUse").toArray();
+        const QJsonObject gate = edits.takeAt(1).toObject();
+        older = hooks;
+        older["PreToolUse"] = edits;
+        write(path, QJsonDocument(QJsonObject{{"hooks", older}}).toJson());
+        installer.refresh();
+        QCOMPARE(QJsonDocument::fromJson(slurp(path)).object().value("hooks").toObject(), hooks);
+        QJsonObject narrowed = gate;
+        narrowed["matcher"] = "Edit";
+        const QJsonObject mine{{"matcher", "Edit"}, {"hooks", QJsonArray{QJsonObject{{"type", "command"}, {"command", "echo mine"}}}}};
+        older["PreToolUse"] = QJsonArray{edits.first(), narrowed, mine};
+        write(path, QJsonDocument(QJsonObject{{"hooks", older}}).toJson());
+        installer.refresh();
+        QCOMPARE(QJsonDocument::fromJson(slurp(path)).object().value("hooks").toObject().value("PreToolUse").toArray(),
+                 (QJsonArray{edits.first(), mine, gate}));
+
+        write(path, "[1, 2");
+        QVERIFY(!installer.install("grok"));
+        QVERIFY(installer.lastError().contains("cortland.json"));
+        QCOMPARE(slurp(path), QByteArray("[1, 2"));
+    }
+
+    // Whether the launchers may turn Grok's own prompt for edits off.
+    void grokGateInstalled() {
+        QTemporaryDir dir;
+        const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers", etc = dir.path() + "/etc";
+        fakeHelpers(helpers);
+        QVERIFY(QDir().mkpath(home + "/.grok") && QDir().mkpath(etc + "/grok") && QDir().mkpath(etc + "/claude-code"));
+        const QByteArray before = qgetenv("GROK_HOME");
+        const bool had = qEnvironmentVariableIsSet("GROK_HOME");
+        const auto restore = qScopeGuard([&] { had ? qputenv("GROK_HOME", before) : qunsetenv("GROK_HOME"); });
+        qunsetenv("GROK_HOME");
+        QVERIFY(!grokgate::installed(home, etc));
+        AgentInstaller installer(home, helpers);
+        QVERIFY(installer.install("grok"));
+        QVERIFY(grokgate::installed(home, etc));
+
+        qputenv("GROK_HOME", (home + "/.grok").toUtf8());
+        QVERIFY(grokgate::installed(home, etc));
+        qputenv("GROK_HOME", dir.path().toUtf8());
+        QVERIFY(!grokgate::installed(home, etc));
+        qunsetenv("GROK_HOME");
+
+        const QString helper = home + "/.local/bin/cortland-agent-status";
+        const auto mode = QFile::permissions(helper);
+        QVERIFY(QFile::setPermissions(helper, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+        QVERIFY(!grokgate::installed(home, etc));
+        QVERIFY(QFile::setPermissions(helper, mode));
+        QVERIFY(grokgate::installed(home, etc));
+
+        // Turned off in Grok, or by an organization; another hook's being off is nothing.
+        const QString off = home + "/.grok/disabled-hooks";
+        QVERIFY(!QFileInfo::exists(off));  // as it usually is
+        write(off, "global/mine:pre_tool_use[0].hooks[0]\n");
+        QVERIFY(grokgate::installed(home, etc));
+        write(off, "global/cortland:pre_tool_use[1].hooks[0]\n");
+        QVERIFY(!grokgate::installed(home, etc));
+        if (::geteuid() != 0) {  // nothing is unreadable to root
+            write(off, "global/mine:pre_tool_use[0].hooks[0]\n");
+            QVERIFY(QFile::setPermissions(off, QFileDevice::Permissions()));
+            QVERIFY(!grokgate::installed(home, etc));
+        }
+        QFile::remove(off);
+        for (const QString& policy : {etc + "/grok/requirements.toml", etc + "/grok/managed_config.toml", home + "/.grok/requirements.toml",
+                                      home + "/.grok/managed_config.toml", etc + "/claude-code/managed-settings.json"}) {
+            write(policy, "[models]\n");
+            QVERIFY2(grokgate::installed(home, etc), qPrintable(policy));
+            write(policy, policy.endsWith("json") ? "{\"allowManagedHooksOnly\": true}" : "allow_managed_hooks_only = true\n");
+            QVERIFY2(!grokgate::installed(home, etc), qPrintable(policy));
+            write(policy, "allow_managed_hooks_only = false\n");  // any mention
+            QVERIFY(!grokgate::installed(home, etc));
+            if (::geteuid() != 0) {
+                write(policy, "[models]\n");
+                QVERIFY(QFile::setPermissions(policy, QFileDevice::Permissions()));
+                QVERIFY2(!grokgate::installed(home, etc), qPrintable(policy));
+            }
+            QFile::remove(policy);
+        }
+
+        // Only the group as Cortland writes it.
+        const QString path = home + "/.grok/hooks/cortland.json";
+        const QJsonObject file = QJsonDocument::fromJson(slurp(path)).object();
+        const auto with = [&](const std::function<void(QJsonObject&, QJsonObject&)>& change) {
+            QJsonObject hooks = file.value("hooks").toObject();
+            QJsonObject group = hooks.value("PreToolUse").toArray().last().toObject();
+            QJsonObject hook = group.value("hooks").toArray().first().toObject();
+            change(group, hook);
+            group["hooks"] = QJsonArray{hook};
+            hooks["PreToolUse"] = QJsonArray{group};
+            write(path, QJsonDocument(QJsonObject{{"hooks", hooks}}).toJson());
+            return grokgate::installed(home, etc);
+        };
+        QVERIFY(with([](QJsonObject&, QJsonObject&) {}));
+        QVERIFY(!with([](QJsonObject& g, QJsonObject&) { g["matcher"] = "Edit"; }));
+        QVERIFY(!with([](QJsonObject&, QJsonObject& h) { h.remove("failClosed"); }));
+        QVERIFY(!with([](QJsonObject&, QJsonObject& h) { h["if"] = "Edit(src/**)"; }));
+        QVERIFY(!with([](QJsonObject&, QJsonObject& h) { h["command"] = "true edit-gate grok"; }));
+        write(path, "{");
+        QVERIFY(!grokgate::installed(home, etc));
+    }
+
+    // What `grok` is started with, by the shell's wrapper and by the shims.
+    void grokLaunchArguments() {
+        QTemporaryDir tmp;
+        const QString bin = tmp.path() + "/bin", home = tmp.path() + "/a home", mode = tmp.path() + "/mode";
+        QVERIFY(QDir().mkpath(bin) && QDir().mkpath(home + "/.grok"));
+        const auto exe = QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner;
+        write(bin + "/grok", "#!/bin/sh\nprintf '%s\\n' \"gate=$CORTLAND_GROK_EDIT_GATE\" \"$@\"\n");
+        QVERIFY(QFile::setPermissions(bin + "/grok", exe));
+        const QString helpers = tmp.path() + "/helpers", helper = home + "/.local/bin/cortland-agent-status";
+        fakeHelpers(helpers);
+        AgentInstaller installer(home, helpers);
+        QVERIFY(installer.install("grok"));
+        // daemon_tests asks the real one.
+        const auto answers = [&](const char* code) {
+            QFile::remove(helper);
+            write(helper, QByteArray("#!/bin/sh\n[ \"$*\" = 'gate-installed grok' ] || exit 2\nexit ") + code + "\n");
+            QFile::setPermissions(helper, exe);
+        };
+        const auto restore = qScopeGuard([] {
+            shellintegration::setRemoteManagedMode(false);
+            shellintegration::setBaseDirectory({});
+        });
+        QStringList shims;
+        for (const bool remote : {false, true}) {
+            shellintegration::setRemoteManagedMode(remote);
+            shellintegration::setBaseDirectory(tmp.path() + (remote ? "/remote" : "/local"));
+            shellintegration::install();
+            shims << shellintegration::shimDirectory();
+        }
+        shellintegration::setRemoteManagedMode(false);
+        write(tmp.path() + "/i.bash", shellintegration::bashScript().toUtf8());
+        write(tmp.path() + "/i.zsh", shellintegration::zshScript().toUtf8());
+        const auto run = [&](const QString& how, const QStringList& args) {
+            QProcess p;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("HOME", home);
+            env.insert("TERM_PROGRAM", "Cortland");
+            env.remove("CORTLAND_SHELL_INTEGRATION_ACTIVE");
+            env.insert("CORTLAND_APPROVAL_MODE_FILE", mode);
+            env.insert("CORTLAND_GROK_EDIT_GATE", "outer");  // as in another Grok
+            env.insert("PATH", bin + ":/usr/bin:/bin");
+            p.setProcessEnvironment(env);
+            const QString source = "source \"$1\"; shift; grok \"$@\"";
+            if (how == "bash") p.start("bash", QStringList{"--norc", "-c", source, "-", tmp.path() + "/i.bash"} + args);
+            else if (how == "zsh") p.start("zsh", QStringList{"-f", "-c", source, "-", tmp.path() + "/i.zsh"} + args);
+            else p.start(how + "/grok", args);
+            p.waitForFinished(5000);
+            return QString::fromUtf8(p.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+        };
+        QStringList hows = QStringList{"bash"} + shims;
+        if (!QStandardPaths::findExecutable("zsh").isEmpty()) hows << "zsh";
+        const QStringList asks{"gate=ask", "--permission-mode", "default", "--allow", "Edit", "a b"};
+        const QStringList alone{"gate=", "--permission-mode", "default", "a b"};
+        for (const QString& how : hows) {
+            answers("0");
+            write(mode, "ask\n");
+            QCOMPARE(run(how, {"a b"}), asks);
+            write(mode, "auto\n");
+            QCOMPARE(run(how, {"a b"}), (QStringList{"gate=", "--permission-mode", "default", "--allow", "Edit", "a b"}));
+            write(mode, "review\n");
+            QCOMPARE(run(how, {"a b"}), (QStringList{"gate=", "--permission-mode", "auto", "a b"}));
+            write(mode, "bypass\n");
+            QCOMPARE(run(how, {"a b"}), (QStringList{"gate=", "--always-approve", "a b"}));
+
+            // The caller's own flags, and Grok's subcommands.
+            for (const char* m : {"ask", "bypass"}) {
+                write(mode, m);
+                for (const QStringList& args : {QStringList{"hi", "--permission-mode", "plan"}, QStringList{"--permission-mode=plan"},
+                                                QStringList{"--always-approve", "hi"}, QStringList{"--yolo"}})
+                    QCOMPARE(run(how, args), QStringList{"gate=outer"} + args);
+                for (const QString& sub : QStringLiteral("agent clone completions dashboard doctor du disk-usage export help inspect "
+                                                         "leader login logout mcp memory models plugin sessions setup trace update "
+                                                         "usage version v worker worktree wrap").split(' '))
+                    QCOMPARE(run(how, {sub, "x"}), (QStringList{"gate=outer", sub, "x"}));
+            }
+
+            // No gate: Grok asks by itself. The helper says no, is too old to
+            // know, or is gone; the hook isn't there.
+            write(mode, "ask\n");
+            for (const char* code : {"1", "2"}) {
+                answers(code);
+                QCOMPARE(run(how, {"a b"}), alone);
+            }
+            answers("0");
+            QVERIFY(QFile::setPermissions(helper, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+            QCOMPARE(run(how, {"a b"}), alone);
+            answers("0");
+            const QString hooks = home + "/.grok/hooks/cortland.json";
+            QVERIFY(QFile::rename(hooks, hooks + ".off"));
+            QCOMPARE(run(how, {"a b"}), alone);
+            QVERIFY(QFile::rename(hooks + ".off", hooks));
+            QCOMPARE(run(how, {"a b"}), asks);
+        }
+    }
+
     void installerLeavesBrokenSettingsAlone() {
         QTemporaryDir dir;
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
@@ -12027,7 +12343,7 @@ private slots:
             write(helpers + "/" + h, "#!/bin/sh\n");
         // A fake of each CLI that leaves a mark if anything runs it.
         const QString ran = bin.path() + "/ran";
-        for (const char* name : {"claude", "codex", "pi", "agy"}) {
+        for (const char* name : {"claude", "codex", "pi", "agy", "grok"}) {
             const QString path = bin.path() + "/" + name;
             write(path, QStringLiteral("#!/bin/sh\necho %1 >> '%2'\n").arg(name, ran).toUtf8());
             QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
@@ -12056,7 +12372,7 @@ private slots:
         AgentInstaller installer(home, helpers);
         QVariantList agents = installer.agents();
         QCOMPARE(agents.size(), AgentInstaller::agentIds().size());
-        const QStringList names{"Claude Code", "Codex", "Pi", "Antigravity (Gemini)"};
+        const QStringList names{"Claude Code", "Codex", "Pi", "Antigravity (Gemini)", "Grok"};
         for (int i = 0; i < agents.size(); ++i) {
             QCOMPARE(row(agents, i).value("id").toString(), AgentInstaller::agentIds()[i]);
             QCOMPARE(row(agents, i).value("name").toString(), names[i]);
@@ -12072,6 +12388,7 @@ private slots:
         QDir().mkpath(home + "/.pi");
         QDir().mkpath(home + "/.gemini/antigravity-cli");
         write(home + "/.gemini/config/hooks.json", R"({"mine": {}})");
+        QDir().mkpath(home + "/.grok");
         const QStringList before = snapshot();
         QTest::qWait(20);
 
@@ -12108,6 +12425,7 @@ private slots:
         };
         for (auto it = theirs.begin(); it != theirs.end(); ++it) write(it.key(), it.value());
         QDir().mkpath(home + "/.gemini/antigravity-cli");
+        QDir().mkpath(home + "/.grok");
         auto read = [](const QString& p) {
             QFile f(p);
             return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
@@ -12193,7 +12511,7 @@ private slots:
         for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
             write(helpers + "/" + h, "#!/bin/sh\n");
         const QString ran = dir.path() + "/ran";
-        for (const char* name : {"claude", "codex", "pi", "agy"}) {
+        for (const char* name : {"claude", "codex", "pi", "agy", "grok"}) {
             const QString path = bin + "/" + name;
             write(path, QStringLiteral("#!/bin/sh\necho %1 >> '%2'\n").arg(name, ran).toUtf8());
             QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
@@ -12276,7 +12594,7 @@ private slots:
         QCOMPARE(installer.status("agy"), QString("stale"));
         QVERIFY(installer.guidance("agy").contains("no agy command on PATH"));
         // Every agent at once: each row has its own command and folder.
-        const QStringList dirs{"~/.claude", "~/.codex", "~/.pi", "~/.gemini/antigravity-cli"};
+        const QStringList dirs{"~/.claude", "~/.codex", "~/.pi", "~/.gemini/antigravity-cli", "~/.grok"};
         const QVariantList agents = installer.agents();
         for (int i = 0; i < agents.size(); ++i) {
             const QVariantMap a = agents[i].toMap();
@@ -12394,7 +12712,7 @@ private slots:
                      QString("No pi on PATH  ·  ~/.pi found  ·  No hooks"));
             QCOMPARE(item(prefs, "agentFacts-agy")->property("text").toString(),
                      QString("No agy on PATH  ·  No ~/.gemini/antigravity-cli  ·  No hooks"));
-            for (const char* id : {"claude", "codex", "pi", "agy"}) {
+            for (const char* id : {"claude", "codex", "pi", "agy", "grok"}) {
                 QQuickItem* g = item(prefs, QStringLiteral("agentGuidance-%1").arg(id));
                 QVERIFY(g && g->isVisible());
                 QCOMPARE(g->property("text").toString(), installer.guidance(id));
@@ -12547,6 +12865,8 @@ private slots:
         const QByteArray agyBefore =
             "{\n  \"mine\": {\n    \"Stop\": [{\"type\": \"command\", \"command\": \"echo bye\"}]\n  }\n}\n";
         write(home + "/.gemini/config/hooks.json", agyBefore);
+        write(home + "/.grok/hooks/mine.json", "{\"hooks\": {}}\n");
+        write(home + "/.grok/config.toml", "[cli]\n");
 
         AgentInstaller installer(home, helpers);
         for (const QString& a : AgentInstaller::agentIds()) {
@@ -12595,13 +12915,16 @@ private slots:
         QCOMPARE(slurp(home + "/.pi/agent/extensions/mine.ts"), QByteArray("// mine\n"));
         QCOMPARE(QJsonDocument::fromJson(slurp(home + "/.gemini/config/hooks.json")).object(),
                  QJsonDocument::fromJson(agyBefore).object());
-        for (const QString& root : {"/.claude/skills", "/.codex/skills", "/.pi/agent/skills", "/.gemini/config/skills"}) {
+        for (const QString& root : {"/.claude/skills", "/.codex/skills", "/.pi/agent/skills", "/.gemini/config/skills", "/.grok/skills"}) {
             QVERIFY2(!QFileInfo::exists(home + root + "/cortland-panes"), qPrintable(root));
         }
         QVERIFY(!QFileInfo::exists(home + "/.claude/skills/delegate"));
         QCOMPARE(slurp(home + "/.claude/skills/my-skill/SKILL.md"), QByteArray("mine"));
         QVERIFY(QFileInfo(home + "/.codex/skills/delegate").isSymLink());
         QCOMPARE(slurp(home + "/.gemini/config/skills/cortland-queue/notes.md"), QByteArray("my notes"));
+        QVERIFY(!QFileInfo::exists(home + "/.grok/hooks/cortland.json"));
+        QCOMPARE(slurp(home + "/.grok/hooks/mine.json"), QByteArray("{\"hooks\": {}}\n"));
+        QCOMPARE(slurp(home + "/.grok/config.toml"), QByteArray("[cli]\n"));
         // Shared helpers stay.
         for (const char* h : {"cortland-agent-status", "cortland-telemetry", "cortland-ctl"})
             QVERIFY(QFileInfo(home + "/.local/bin/" + h).isExecutable());
@@ -12665,7 +12988,7 @@ private slots:
         QVERIFY(dir.isValid());
         const QString home = dir.path() + "/home", helpers = dir.path() + "/helpers";
         fakeHelpers(helpers);
-        for (const char* d : {"/.claude", "/.codex", "/.pi", "/.gemini/antigravity-cli"}) QDir().mkpath(home + d);
+        for (const char* d : {"/.claude", "/.codex", "/.pi", "/.gemini/antigravity-cli", "/.grok"}) QDir().mkpath(home + d);
         AgentInstaller installer(home, helpers);
         for (const QString& a : AgentInstaller::agentIds()) QVERIFY(installer.install(a));
 
@@ -12750,6 +13073,39 @@ private slots:
         a["mine"] = QJsonObject{{"Stop", QJsonArray{QJsonObject{{"type", "command"}, {"command", "cortland-telemetry agy"}}}}};
         write(agy, QJsonDocument(a).toJson());
         QCOMPARE(refuses("agy", "The mine hook set"), QString());
+
+        // Grok: broken, then with something of someone's own in the file, then a link.
+        const QString grok = home + "/.grok/hooks/cortland.json";
+        const QByteArray grokInstalled = slurp(grok);
+        write(grok, grokInstalled + "x");
+        QCOMPARE(refuses("grok", "isn't a valid JSON object"), QString());
+        const QJsonObject g = QJsonDocument::fromJson(grokInstalled).object();
+        const auto withStop = [&](const QJsonObject& group) {
+            QJsonObject file = g, events = g.value("hooks").toObject();
+            QJsonArray groups = events.value("Stop").toArray();
+            groups.append(group);
+            events["Stop"] = groups;
+            file["hooks"] = events;
+            return QJsonDocument(file).toJson();
+        };
+        const auto handler = [](const QString& command) { return QJsonObject{{"type", "command"}, {"command", command}}; };
+        const QString theirs = "something in it that Cortland didn't write", status = home + "/.local/bin/cortland-agent-status";
+        for (const QJsonObject& group : {QJsonObject{{"hooks", QJsonArray{handler("echo mine")}}},
+                                         QJsonObject{{"hooks", QJsonArray{handler(status + " busy grok")}}},  // not under Stop
+                                         QJsonObject{{"matcher", "x"}, {"hooks", QJsonArray{handler(status + " done grok")}}}}) {
+            write(grok, withStop(group));
+            QCOMPARE(refuses("grok", theirs), QString());
+        }
+        QJsonObject noted = g;
+        noted["note"] = "mine";
+        write(grok, QJsonDocument(noted).toJson());
+        QCOMPARE(refuses("grok", theirs), QString());
+        QFile::remove(grok);
+        write(dir.path() + "/dotfiles/cortland.json", grokInstalled);
+        QVERIFY(QFile::link(dir.path() + "/dotfiles/cortland.json", grok));
+        QCOMPARE(refuses("grok", "is a link to"), QString());
+        QFile::remove(grok);
+        write(grok, grokInstalled);
 
         // Put right, each one removes.
         write(claude, claudeInstalled);
@@ -16539,6 +16895,48 @@ private slots:
         QCOMPARE(autoEvent.value("decision").toString(), QString("accepted"));
         QVERIFY(!autoEvent.contains("id"));
         QCOMPARE(autoEvent.value("approval_pane_id").toString(), paneB);
+
+        // Cortland closes with requests waiting: accepted, or rejected on an
+        // always_ask path, unless marked must_review. That's an error, and the
+        // event says withdrawn. The mark changes nothing for an answered one.
+        p.global = approval::Global::Ask;
+        desk.setPolicy(p);
+        const auto park = [&](const QString& name, bool marked) {
+            QJsonObject req{{"action", "show_diff"}, {"pane_id", paneA}, {"path", dir.path() + "/" + name}, {"old", ""}, {"new", "x\n"}};
+            if (marked) req["must_review"] = true;
+            const int fd = connectTo(server.path());
+            const QByteArray line = QJsonDocument(req).toJson(QJsonDocument::Compact) + "\n";
+            return fd >= 0 && ::send(fd, line.constData(), size_t(line.size()), MSG_NOSIGNAL) == line.size() ? fd : -1;
+        };
+        const auto reply = [&](int fd) {
+            const QJsonObject said = QJsonDocument::fromJson(drain(fd, 5000).trimmed()).object();
+            ::close(fd);
+            return said;
+        };
+        const int answered = park("answered.txt", true);
+        QTRY_COMPARE(desk.count(), 1);
+        desk.resolveFirst(true);
+        QCOMPARE(reply(answered), (QJsonObject{{"ok", true}, {"accepted", true}}));
+        const int plain = park("plain.txt", false), marked = park("marked.txt", true);
+        const int secret = park("plain.env", false), markedSecret = park("marked.env", true);
+        QTRY_COMPARE(desk.count(), 4);
+        diffEvents += readEvents(diffSub, diffBuf);
+        diffEvents.clear();
+        desk.drainAll();
+        QCOMPARE(desk.count(), 0);
+        QCOMPARE(reply(plain), (QJsonObject{{"ok", true}, {"accepted", true}}));
+        QCOMPARE(reply(secret), (QJsonObject{{"ok", true}, {"accepted", false}}));
+        for (const int fd : {marked, markedSecret}) {
+            const QJsonObject said = reply(fd);
+            QCOMPARE(said.value("ok"), QJsonValue(false));
+            QVERIFY(!said.value("error").toString().isEmpty() && !said.contains("accepted"));
+        }
+        QTRY_VERIFY((diffEvents += readEvents(diffSub, diffBuf), diffEvents.size() >= 4));
+        QMap<QString, QString> closing;
+        for (const QJsonObject& e : std::as_const(diffEvents))
+            closing[QFileInfo(e.value("path").toString()).fileName()] = e.value("decision").toString();
+        QCOMPARE(closing, (QMap<QString, QString>{{"marked.env", "withdrawn"}, {"marked.txt", "withdrawn"},
+                                                  {"plain.env", "rejected"}, {"plain.txt", "accepted"}}));
 
         ::close(diffSub);
         ::close(paneSub);
@@ -28271,7 +28669,7 @@ private slots:
         QTemporaryDir dir(QStringLiteral("/tmp/cd-doctor-XXXXXX"));
         QVERIFY(dir.isValid());
         const QString home = dir.filePath("home"), run = dir.filePath("run");
-        for (const char* d : {".claude", ".codex", ".pi", ".gemini/antigravity-cli"})
+        for (const char* d : {".claude", ".codex", ".pi", ".gemini/antigravity-cli", ".grok"})
             QVERIFY(QDir().mkpath(home + "/" + d));
         QVERIFY(QDir().mkpath(run));
         QProcessEnvironment env;
@@ -28297,7 +28695,7 @@ private slots:
             return c ? *c : doctor::Check();
         };
         const QHash<QString, QString> roots{{"claude", home + "/.claude/skills"}, {"codex", home + "/.codex/skills"},
-                                            {"pi", home + "/.pi/agent/skills"}, {"agy", home + "/.gemini/config/skills"}};
+                                            {"pi", home + "/.pi/agent/skills"}, {"agy", home + "/.gemini/config/skills"}, {"grok", home + "/.grok/skills"}};
         const QString all = "Cortland's hooks installed", some = all + ", skills missing (%1)";
         QVERIFY(install());
         for (const QString& id : AgentInstaller::agentIds()) {

@@ -57,6 +57,7 @@ HEADERS += \
     ../src/sandboxsessions.h ../src/codexsandbox.h ../src/agysandbox.h ../src/privatefiles.h \
     ../src/sessionstore.h \
     ../src/agenthooks.h \
+    ../src/grokgate.h \
     ../src/shellintegration.h \
     ../src/singleinstance.h \
     ../src/sshhosts.h \

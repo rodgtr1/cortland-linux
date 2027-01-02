@@ -105,6 +105,7 @@ QString agentName(const QString& id) {
     if (id == QLatin1String("codex")) return QStringLiteral("Codex");
     if (id == QLatin1String("pi")) return QStringLiteral("Pi");
     if (id == QLatin1String("agy")) return QStringLiteral("Antigravity");
+    if (id == QLatin1String("grok")) return QStringLiteral("Grok");
     return QStringLiteral("agent");
 }
 

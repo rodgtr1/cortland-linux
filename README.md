@@ -40,11 +40,12 @@ and building from source.
   pane you aren't looking at joins the same cycle. What each closed tab's
   agents cost is kept in `~/.config/cortland/session-costs.jsonl`.
 - **Review agent edits.** Choose to approve each edit, review them in the
-  changes pane, or let them through (Preferences → Approvals). A pending
-  approval can also be answered from outside the window with `cortland-ctl
-  approval list | accept <id> | reject <id>`, over SSH or the remote API
-  (below), but never from a sandboxed pane. After a turn that changed files,
-  the changes pane opens with the turn's diff: review it with the keyboard
+  changes pane, or let them through (Preferences → Approvals). Claude Code, Pi,
+  Antigravity and Grok show their edits as cards; Codex asks in its own pane.
+  A pending approval can also be answered from outside the window with
+  `cortland-ctl approval list | accept <id> | reject <id>`, over SSH or the
+  remote API (below), but never from a sandboxed pane. After a turn that changed
+  files, the changes pane opens with the turn's diff: review it with the keyboard
   (`j`/`k`, `v` Viewed, `s` stage, `c` comment), send comments back to the
   agent, or rewind the turn. Merge conflicts get Accept Current / Incoming /
   Both per conflict.
@@ -1046,7 +1047,7 @@ Run each agent once to create its settings folder. In first-run setup or
 **Preferences → Agents** (`Ctrl+,`), check the command, settings folder and
 hook status separately. Choose the agents to connect, or run
 `cortland --install-agent-hooks` for all supported agents with settings
-folders (Claude Code, Codex, Pi and Antigravity).
+folders (Claude Code, Codex, Pi, Antigravity and Grok).
 
 Connecting installs status hooks and the [shipped skills](#shipped-skills).
 Cortland refreshes installed hooks and skills at startup. Use
