@@ -859,7 +859,8 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
 
     // Claude Code's and Pi's conversations: the folder with every project's is
     // covered, and the workspace's own mounted back over that.
-    const QList<sandboxsessions::Store> sessions = sandboxsessions::stores(sessionWorkspace(opts));
+    const QList<sandboxsessions::Store> sessions =
+        opts.agents ? sandboxsessions::stores(sessionWorkspace(opts)) : QList<sandboxsessions::Store>();
     for (const sandboxsessions::Store& store : sessions) {
         const QFileInfo parent(store.parent);
         // bwrap can't mount over a link: cover what it leads to.
@@ -874,6 +875,14 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         const QString copy = sandboxsessions::historyCopy(opts.sessionsDir);
         const bool copied = !opts.sessionsDir.isEmpty() && QFileInfo(copy).isFile();
         m.cover(copied ? copy : QStringLiteral("/dev/null"), history, copied);
+    }
+
+    // Before the workspace and the extras, which may be inside one of these.
+    if (!opts.agents) {
+        QStringList folders{home + '/' + QLatin1String(kCodex)};
+        for (const char* rel : kHomeReadWrite) folders << home + '/' + QLatin1String(rel);
+        for (const QString& folder : std::as_const(folders))
+            m.binds.removeIf([&](const auto& bind) { return within(bind.key(), folder); });
     }
 
     // The workspace, unless it is home itself or holds it: that would hand

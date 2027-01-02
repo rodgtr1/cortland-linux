@@ -9,6 +9,12 @@
 // uses (Prettier, rustfmt, gofmt, ruff or black, swift-format), run from the
 // file's folder so it finds the project's own config. Blocking functions;
 // the editor calls them off the main thread.
+//
+// A project decides part of what a formatter runs (a prettier.config.js, a
+// plugin, its own Prettier), so each one runs in a bwrap sandbox (sandbox.h):
+// no network, nothing of the person's writable, and of their files only the
+// repository the file is in and the config files above it. Without bwrap
+// nothing is formatted.
 namespace formatter {
 
 struct Tool {
@@ -28,15 +34,17 @@ struct Outcome {
 // The formatters to try for an extension (lowercased), in order; empty
 // when the editor has none for that file type.
 QList<Tool> tools(const QString& extension);
-// Where `tool` lives for the file at `filePath`: on `searchPath` (absolute
-// entries only), never inside the project, not even Prettier in its
-// node_modules/.bin: a cloned repository could otherwise ship its own
-// formatter and have it run on Format.
+// Where `tool` is for the file at `filePath`. For Prettier, first the
+// project's own, as projects pin a version: node_modules/.bin in the file's
+// folder or one above it, up to the top of the repository, unless it's a link
+// that leads out of the repository. Then, and for every other tool only,
+// `searchPath` (absolute entries). Safe only because it then runs confined.
 QString executable(const Tool& tool, const QString& filePath, const QString& searchPath);
-// Runs the file's formatter over `text`.
+// Runs the file's formatter over `text`, in its sandbox.
 Outcome format(const QString& text, const QString& filePath, const QString& searchPath);
 // Whether Prettier would use only its built-in defaults for the file (no
-// config anywhere above it). False when Prettier isn't the formatter.
+// config anywhere above it), asked of it in the same sandbox. False when
+// Prettier isn't the formatter.
 bool prettierConfigMissing(const QString& filePath, const QString& searchPath);
 // The PATH a login shell has, asked of $SHELL once; the app's own PATH when
 // that fails. An app started from the launcher may lack ~/.cargo/bin and

@@ -122,6 +122,9 @@ struct Options {
     // bwrap locks while the sandbox runs.
     QString agyDir;
     QString agyLock;
+    // False for a program that's no agent (a formatter): none of the agents'
+    // folders, which hold logins and are writable, and none of their state.
+    bool agents = true;
     // The home directory to rebuild; QDir::homePath() when empty. (Tests
     // point it at a scratch home.)
     QString homeDir;
