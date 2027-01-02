@@ -13,8 +13,9 @@
 // A project decides part of what a formatter runs (a prettier.config.js, a
 // plugin, its own Prettier), so each one runs in a bwrap sandbox (sandbox.h):
 // no network, nothing of the person's writable, and of their files only the
-// repository the file is in and the config files above it. Without bwrap
-// nothing is formatted.
+// repository the file is in and the config files above it, besides
+// where a formatter on the search path is installed. Without bwrap nothing is
+// formatted.
 namespace formatter {
 
 struct Tool {

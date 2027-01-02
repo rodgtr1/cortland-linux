@@ -1245,6 +1245,77 @@ print 'tcp: ', (IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port
         QCOMPARE(rig.formatted(rig.proj + "/a.py"), QString("text\n"));
     }
 
+    // A pipx or uv tool runs its venv's Python, which is installed elsewhere.
+    void pythonFormattersGetTheirVenv() {
+        REQUIRE_BWRAP();
+        FormatRig rig;
+        const QString uv = rig.home + "/.local/share/uv", venv = uv + "/tools/black", links = rig.home + "/links";
+        for (const QString& d : {venv + "/bin", venv + "/lib", uv + "/python/3.12.5/bin", links}) QDir().mkpath(d);
+        writeFile(venv + "/pyvenv.cfg", "");
+        writeFile(venv + "/lib/black", "venv ");
+        writeFile(uv + "/python/3.12.5/std", "python ");
+        writeFile(uv + "/secret", "secret ");
+        QVERIFY(QFile::link("3.12.5", uv + "/python/3.12"));
+        QVERIFY(QFile::link(uv + "/python/3.12/bin/python3", venv + "/bin/python"));
+        const QByteArray at = uv.toUtf8();
+        writeTool(uv + "/python/3.12.5/bin", "python3",
+                  "cat " + at + "/tools/black/lib/black " + at + "/python/3.12/std " + at + "/secret 2>/dev/null; cat");
+        writeTool(venv + "/bin", "black", "");
+        writeFile(venv + "/bin/black", "#!" + venv.toUtf8() + "/bin/python\n");
+        QVERIFY(QFile::link(venv + "/bin/black", links + "/black"));
+        rig.searchPath = links + ":/usr/bin:/bin";
+        QCOMPARE(rig.formatted(rig.proj + "/a.py"), QString("venv python text\n"));
+
+        // Not when the project's link leads there: in a folder of its own on
+        // the search path, or behind the person's link.
+        const auto isLeftOut = [&] {
+            const QString why = rig.formatted(rig.proj + "/a.py");
+            return why.startsWith("Cortland couldn't start the formatter in its sandbox: bwrap: execvp");
+        };
+        QDir().mkpath(rig.proj + "/tools");
+        QVERIFY(QFile::link(venv + "/bin/black", rig.proj + "/tools/black"));
+        rig.searchPath = rig.proj + "/tools:/usr/bin:/bin";
+        QVERIFY(isLeftOut());
+        QVERIFY(QFile::remove(links + "/black"));
+        QVERIFY(QFile::link(rig.proj + "/tools/black", links + "/black"));
+        rig.searchPath = links + ":/usr/bin:/bin";
+        QVERIFY(isLeftOut());
+        // Nor through a folder that is the project's link.
+        QVERIFY(QFile::link(venv + "/bin", rig.proj + "/bin"));
+        rig.searchPath = rig.proj + "/bin:/usr/bin:/bin";
+        QVERIFY(isLeftOut());
+        // Nor when the project is opened by another path than the search path's.
+        QVERIFY(QFile::link(rig.proj, rig.home + "/linked"));
+        rig.searchPath = rig.proj + "/tools:/usr/bin:/bin";
+        QVERIFY(rig.formatted(rig.home + "/linked/a.py").startsWith("Cortland couldn't start"));
+    }
+
+    // A Prettier on the search path gets the node_modules its package is in.
+    void prettierGetsItsPackage() {
+        REQUIRE_BWRAP();
+        FormatRig rig;
+        const QString brew = rig.home + "/brew", cellar = brew + "/Cellar/prettier";
+        const QString package = cellar + "/lib/node_modules/prettier";
+        for (const QString& d : {brew + "/bin", cellar + "/bin", package + "/bin"}) QDir().mkpath(d);
+        writeFile(package + "/index", "package ");
+        writeFile(package + "/../dependency", "dependency ");
+        writeFile(brew + "/secret", "secret ");
+        const QByteArray at = package.toUtf8();
+        writeTool(package + "/bin", "cli", "cat " + at + "/index " + at + "/../dependency " + brew.toUtf8() + "/secret 2>/dev/null; cat");
+        QVERIFY(QFile::link("../lib/node_modules/prettier/bin/cli", cellar + "/bin/prettier"));
+        QVERIFY(QFile::link("../Cellar/prettier/bin/prettier", brew + "/bin/prettier"));
+        rig.searchPath = brew + "/bin:/usr/bin:/bin";
+        QCOMPARE(rig.formatted(rig.file), QString("package dependency text\n"));
+        // The project's link to it isn't followed, for its own Prettier or the
+        // search path's.
+        QDir().mkpath(rig.home + "/links");
+        QVERIFY(QFile::link(package + "/bin/cli", rig.proj + "/node_modules/.bin/prettier"));
+        QVERIFY(QFile::link(rig.proj + "/node_modules/.bin/prettier", rig.home + "/links/prettier"));
+        rig.searchPath = rig.home + "/links:/usr/bin:/bin";
+        const QString why = rig.formatted(rig.file);
+        QVERIFY2(why.startsWith("Cortland couldn't start the formatter in its sandbox: bwrap: execvp"), qPrintable(why));
+    }
+
     // Never unconfined instead.
     void formattingNeedsTheSandbox() {
         FormatRig rig;

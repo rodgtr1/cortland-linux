@@ -172,6 +172,72 @@ QStringList configFilesAbove(const Place& place, const View& common) {
     }
 }
 
+// Where a path leads, link by link.
+struct Route {
+    QStringList steps;  // the path, then the one that each link on it gives
+    // A link on the way is the project's, or it ends there: the project says
+    // where it leads, so nothing more may be mounted for it.
+    bool viaProject = false;
+    QString end() const { return steps.last(); }
+};
+
+Route follow(const QString& path, const QString& projectRoot) {
+    Route route{{QDir::cleanPath(path)}};
+    const QString project = projectRoot.isEmpty() ? QString() : realPath(projectRoot);
+    while (route.steps.size() <= 40) {
+        const QString current = route.end();
+        QString next;
+        for (qsizetype slash = current.indexOf('/', 1);; slash = current.indexOf('/', slash + 1)) {
+            const QString part = current.left(slash);  // all of it for -1
+            if (const QFileInfo f(part); f.isSymLink()) {
+                route.viaProject = route.viaProject || pathutil::isWithin(part, project);
+                next = QDir::cleanPath(f.symLinkTarget() + current.mid(part.size()));
+                break;
+            }
+            if (slash < 0) break;
+        }
+        if (next.isEmpty()) break;
+        route.steps << next;
+    }
+    // Not where the system says it ends (".." after a link, say): trust none of it.
+    if (pathutil::isWithin(route.end(), project) || route.end() != realPath(path)) route.viaProject = true;
+    return route;
+}
+
+// What a formatter on the search path needs besides its own folder: for a
+// Python one its venv and that one's Python, for Prettier the node_modules it's
+// in. `file` is the formatter's real file. Empty when it isn't laid out so.
+QStringList installationOf(const Tool& tool, const QString& file, const QString& projectRoot, const View& common) {
+    QStringList out;
+    const auto add = [&](const QString& folder) {
+        if (!common.shows(folder) && canShowWhole(folder)) out << folder;
+    };
+    const auto nearestAbove = [&](const auto& matches) {
+        for (QString d = folderOf(file); d != folderOf(d); d = folderOf(d))
+            if (matches(QFileInfo(d))) return d;
+        return QString();
+    };
+    if (tool.name == QLatin1String("prettier")) {
+        const QString modules =
+            nearestAbove([](const QFileInfo& d) { return d.fileName() == QLatin1String("node_modules"); });
+        if (!modules.isEmpty()) add(modules);
+    } else if (tool.name == QLatin1String("ruff") || tool.name == QLatin1String("black")) {
+        const QString venv =
+            nearestAbove([](const QFileInfo& d) { return QFileInfo(d.filePath() + "/pyvenv.cfg").isFile(); });
+        if (venv.isEmpty()) return out;
+        add(venv);
+        const Route python = follow(venv + "/bin/python", projectRoot);
+        if (python.viaProject || !isExecutable(python.end())) return out;
+        // Its bin/ is in the installation. uv reaches one through a link named
+        // for the minor version, which has to be there too.
+        const QString installation = folderOf(folderOf(python.end()));
+        for (const QString& step : python.steps)
+            if (folderOf(step).endsWith(QLatin1String("/bin")) && realPath(folderOf(folderOf(step))) == installation)
+                add(folderOf(folderOf(step)));
+    }
+    return out;
+}
+
 } // namespace
 
 QString executable(const Tool& tool, const QString& filePath, const QString& searchPath) {
@@ -273,10 +339,10 @@ static RunResult run(const QString& program, QStringList args, const QString& in
     return r;
 }
 
-// Runs the formatter at `exe` for a file, in its sandbox. "{file}" in `args`
+// Runs `tool`, which is at `exe`, for a file, in its sandbox. "{file}" in `args`
 // is the file's path. When it doesn't start, startError is the whole message.
-static RunResult runConfined(QString exe, const QStringList& args, const QString& input, const QString& filePath,
-                             const QString& searchPath) {
+static RunResult runConfined(const Tool& tool, QString exe, const QStringList& args, const QString& input,
+                             const QString& filePath, const QString& searchPath) {
     RunResult r;
     const QString bwrap = Sandbox::bwrapPath();
     if (bwrap.isEmpty()) {
@@ -290,18 +356,28 @@ static RunResult runConfined(QString exe, const QStringList& args, const QString
     Sandbox::Options o = sandboxOptions();
     o.extraReadOnly = configs;
     if (!place.root.isEmpty()) o.extraReadOnly << place.root;
-    if (place.root.isEmpty() || !pathutil::isWithin(exe, place.root)) {
-        // The folder it's in, or only the file when that folder can't be shown.
-        const auto show = [&](const QString& file) {
-            if (common.shows(file)) return;
-            o.extraReadOnly << (canShowWhole(folderOf(file)) ? folderOf(file) : file);
-        };
+    // Nothing for the project's own Prettier, nor where one of its links leads.
+    if (!follow(folderOf(exe), place.root).viaProject) {
         // Through a link to its folder (fnm has one for each shell), by the
         // folder's own path, which may be mounted.
         if (!common.shows(exe)) exe = realPath(folderOf(exe)) + '/' + QFileInfo(exe).fileName();
+        const Route route = follow(exe, place.root);
+        // The folder it's in, or only the file when that folder can't be shown.
+        const auto show = [&](const QString& file) {
+            if (common.shows(file)) return;
+            if (canShowWhole(folderOf(file))) o.extraReadOnly << folderOf(file);
+            else if (!route.viaProject) o.extraReadOnly << file;
+        };
         show(exe);
         // uv, say, puts a link in ~/.local/bin to where the formatter is.
-        show(realPath(exe));
+        if (!route.viaProject) {
+            show(route.end());
+            o.extraReadOnly += installationOf(tool, route.end(), place.root, common);
+            // Homebrew's leads through a folder that isn't mounted.
+            const View view(Sandbox::buildArgs({}, {}, o));
+            if (!std::all_of(route.steps.cbegin(), route.steps.cend(), [&](const QString& s) { return view.shows(s); }))
+                exe = route.end();
+        }
     }
     const View view(Sandbox::buildArgs({}, {}, o));
     // In the file's folder, where rustfmt starts looking for its config. When
@@ -331,7 +407,7 @@ Outcome format(const QString& text, const QString& filePath, const QString& sear
     for (const Tool& tool : candidates) {
         const QString exe = executable(tool, filePath, searchPath);
         if (exe.isEmpty()) continue;
-        const RunResult r = runConfined(exe, tool.arguments, text, filePath, searchPath);
+        const RunResult r = runConfined(tool, exe, tool.arguments, text, filePath, searchPath);
         if (!r.started) return {Outcome::Failed, r.startError, {}};
         if (r.status != 0) {
             const QString message = r.err.trimmed();
@@ -355,7 +431,7 @@ bool prettierConfigMissing(const QString& filePath, const QString& searchPath) {
     const QString exe = executable(t.first(), filePath, searchPath);
     if (exe.isEmpty()) return false;
     // Prints the config's path and exits 0, or exits non-zero when there is none.
-    const RunResult r = runConfined(exe, {"--find-config-path", "{file}"}, {}, filePath, searchPath);
+    const RunResult r = runConfined(t.first(), exe, {"--find-config-path", "{file}"}, {}, filePath, searchPath);
     return r.started && r.status != 0;
 }
 
