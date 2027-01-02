@@ -25,6 +25,9 @@ void setRemoteManagedMode(bool on, const QString& helperDir = {});
 QString directory();       // <baseDirectory>/shell-integration
 QString shimDirectory();   // <baseDirectory>/shims
 QString agentsDirectory(); // <baseDirectory>/agents
+// In directory(): what sandboxed panes run in place of xdg-open and a browser,
+// which can't work there. It has Cortland open web links, and nothing else.
+QString linkOpener();
 
 // Writes (or refreshes) the scripts and worker shims; called at launch so
 // they always match the running app.

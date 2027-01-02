@@ -928,9 +928,9 @@ QStringList withoutVanishedProtects(const QStringList& args) {
     QStringList out;
     for (qsizetype i = 0; i < args.size(); ++i) {
         // The cover over a credential file (Sandbox::buildArgs) that was removed
-        // or logged out of since: nothing to cover, and nowhere to put it.
-        if (args[i] == QLatin1String("--ro-bind-try") && i + 2 < args.size() &&
-            args[i + 1] == QLatin1String("/dev/null") && !QFileInfo::exists(args[i + 2])) {
+        // or logged out of since, or over an xdg-open uninstalled since: nothing
+        // to cover, and nowhere to put it.
+        if (args[i] == QLatin1String("--ro-bind-try") && i + 2 < args.size() && !QFileInfo::exists(args[i + 2])) {
             i += 2;
             continue;
         }

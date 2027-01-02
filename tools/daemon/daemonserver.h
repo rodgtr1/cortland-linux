@@ -338,6 +338,8 @@ public:
                             const QString& kind, const QString& stamp = {}) {
         deliverMail(paneId, envelope, {root, item, kind, stamp});
     }
+    // The pane's agent reports `token`, by a clock that says `at`.
+    void agentTokenAtForTest(const QString& paneId, const QString& token, const QDateTime& at);
     int queueReviewSnapsForTest() const { return m_queueReviewSnaps; }
     // As if a pane were opening the queue tab `tab` (queueTabKey) of root's
     // queue (on), or had opened it (off).
@@ -1819,6 +1821,7 @@ private:
         // before and after, so the agent's reports say what changed.
         bool whileWaiting = false;
         quint64 reportsAt = 0;  // DaemonSession::reports then
+        quint64 changesAt = 0;  // AgentStateDetector::changes when it was typed
         QJsonObject event;      // a worker's news: the lead's next wait takes it instead, until it's typed
     };
     QHash<QString, QList<OutMail>> m_outbox;

@@ -8,8 +8,10 @@
 #include <QSet>
 #include <QTimer>
 #include <QStringList>
+#include <QUrl>
 #include <QVariantMap>
 #include <functional>
+#include <optional>
 
 #include "agentinbox.h"
 #include "keptproof.h"
@@ -17,6 +19,7 @@
 #include "prooffiles.h"
 #include "panenames.h"
 #include "proof.h"
+#include "sandbox.h"
 #include "taskboard.h"
 #include "telemetrycore.h"
 
@@ -156,6 +159,12 @@ public:
     void setSiteRunner(SiteRunner runner) { m_runSite = std::move(runner); }
     // Why a checkout's [proof] serve may not start yet (VerifyModel::siteRefusal).
     void setSiteRefusal(std::function<QString(const QString& root)> refusal) { m_siteRefusal = std::move(refusal); }
+    // Opens a web link in the person's browser (open_url); false when the
+    // desktop can't. Without one, no link opens.
+    void setLinkOpener(std::function<bool(const QUrl&)> open) { m_openLink = std::move(open); }
+    // This window shows panes on another machine (`--remote`), named `host`:
+    // its programs don't get to open pages on this one.
+    void setRemoteHost(const QString& host) { m_remoteHost = host; }
     // Run again, from the proof card, in a window with no cortlandd
     // (proofagain.h); without it, it's refused.
     void setProofAgain(VerifyModel* verify);
@@ -389,6 +398,10 @@ private:
     // sandboxed pane they come from, or null when it can't be found, and then
     // nothing that touches a pane is allowed.
     TerminalView* sandboxCaller(IpcConnection* c) const;
+    // The sandbox a restricted request comes from: its pane's here, or that of
+    // the headless session cortlandd found it in. nullopt when neither is known.
+    std::optional<Sandbox::Confinement> callerConfinement(IpcConnection* c) const;
+    void openUrl(IpcConnection* c, const QJsonObject& r);
     // Whether a request may type into, read, rename, focus or close `target`:
     // always on the main socket; on the sandbox socket, its own pane and
     // panes confined at least as tightly (Sandbox::mayDrive).
@@ -502,6 +515,8 @@ private:
     SiteRunner m_runSite;
     ProofAgain* m_proofAgain = nullptr;
     std::function<QString(const QString& root)> m_siteRefusal;
+    std::function<bool(const QUrl&)> m_openLink;
+    QString m_remoteHost;
     // Stores a proof that arrived, and starts its commands; the reply's
     // {commands, skipped, maxCommands}.
     QJsonObject takeProof(const QString& caller, proof::Proof p, const QJsonObject& request);

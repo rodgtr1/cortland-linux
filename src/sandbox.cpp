@@ -877,7 +877,8 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
 
     // Claude Code's and Pi's conversations: the folder with every project's is
     // covered, and the workspace's own mounted back over that.
-    const QList<sandboxsessions::Store> sessions = sandboxsessions::stores(sessionWorkspace(opts));
+    const QList<sandboxsessions::Store> sessions =
+        opts.agents ? sandboxsessions::stores(sessionWorkspace(opts)) : QList<sandboxsessions::Store>();
     for (const sandboxsessions::Store& store : sessions) {
         const QFileInfo parent(store.parent);
         // bwrap can't mount over a link: cover what it leads to.
@@ -892,6 +893,14 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         const QString copy = sandboxsessions::historyCopy(opts.sessionsDir);
         const bool copied = !opts.sessionsDir.isEmpty() && QFileInfo(copy).isFile();
         m.cover(copied ? copy : QStringLiteral("/dev/null"), history, copied);
+    }
+
+    // Before the workspace and the extras, which may be inside one of these.
+    if (!opts.agents) {
+        QStringList folders{home + '/' + QLatin1String(kCodex), grok};
+        for (const char* rel : kHomeReadWrite) folders << home + '/' + QLatin1String(rel);
+        for (const QString& folder : std::as_const(folders))
+            m.binds.removeIf([&](const auto& bind) { return within(bind.key(), folder); });
     }
 
     // The workspace, unless it is home itself or holds it: that would hand
@@ -996,6 +1005,9 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         }
     }
 
+    // Already there with its folder, but on a managed remote host.
+    if (!opts.linkOpener.isEmpty() && !m.enclosed(opts.linkOpener)) m.add(opts.linkOpener, false);
+
     // The cortlandd PTY daemon socket must never be reachable from a sandboxed
     // pane, even if its parent directory is exposed via extra_rw/extra_ro.
     if (!opts.daemonSocketPath.isEmpty() && QFileInfo::exists(opts.daemonSocketPath))
@@ -1012,8 +1024,15 @@ QStringList buildArgs(const QString& program, const QStringList& args, const Opt
         if (mount.flag == QLatin1String("--tmpfs")) out << mount.flag << mount.destination;
         else out << mount.flag << mount.source << mount.destination;
     }
-    // Over everything mounted above, so nothing uncovers one. The -try only
-    // tells these from the sockets' covers (withoutVanishedProtects).
+    // bwrap can't mount over a link, and a file outside the system's folders
+    // isn't there to mount over. With -try, a check in this sandbox starts
+    // without the script too.
+    const QString xdgOpen = opts.linkOpener.isEmpty() ? QString() : QFileInfo(opts.xdgOpen).canonicalFilePath();
+    if (QFileInfo::exists(opts.linkOpener) && QFileInfo(xdgOpen).isFile() &&
+        std::any_of(systemMounts.cbegin(), systemMounts.cend(), [&](const Mount& s) { return within(xdgOpen, s.destination); }))
+        out << "--ro-bind-try" << opts.linkOpener << xdgOpen;
+    // Over everything mounted above, so nothing uncovers one. The -try tells
+    // these from the sockets' covers (withoutVanishedProtects).
     for (const QString& path : exposures(systemMounts + mounts, hidden)) out << "--ro-bind-try" << "/dev/null" << path;
     for (const QString& path : std::as_const(foreign)) out << "--ro-bind-try" << "/dev/null" << path;
     // Nor the other sandboxes' proxies, which may allow more hosts than this one's.

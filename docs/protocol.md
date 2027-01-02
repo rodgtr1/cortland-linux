@@ -80,6 +80,7 @@ Every request on the sandbox socket is **restricted**, whatever it claims:
 | Worktrees | `worktree_list` only for its own repository, listed from its workspace root, and only when that repository's git config is mounted read-only in the caller; `worktree_remove` and `worktree_prune` always fail. |
 | Diffs | `show_diff` needs a `pane_id` the caller may drive (an unscoped request is refused), and its `path` must be inside the caller's workspace, whether it asks for an approval or only opens the file. |
 | Tasks | A sandboxed pane manages only tasks it leads; it never counts as the person. Tasks it neither leads nor works on don't exist for it (`task_note`, `task_status` say `No task ...`). |
+| Web links (`open_url`) | Only where the caller's own network goes: none from an offline pane, and from one limited to listed hosts only links to those, by host and port. Fails when the caller's pane isn't found, as for a check running in a sandbox (§13.10). |
 | Other | `focus_attention` fails. `show_diff` with empty `old` and `new` (open a file to read) works only for a file inside the caller's workspace. |
 
 The same rule holds in the window: a split of a sandboxed pane, a sandboxed
@@ -188,7 +189,7 @@ ignored. `null` counts as absent.
 | Key | JSON type | Used by |
 |---|---|---|
 | `action` | string, **required** | all |
-| `path` | string | `show_diff`, `extension_validate` |
+| `path` | string | `show_diff` |
 | `old` | string | `show_diff` |
 | `new` | string | `show_diff` |
 | `cwd` | string | `new_tab`, `pane_split`, `worktree_*` |
@@ -215,6 +216,7 @@ ignored. `null` counts as absent.
 | `exec` | string | `new_tab` (Linux only) |
 | `raise` | bool | `new_tab` (Linux only) |
 | `force` | bool | `worktree_remove` |
+| `url` | string | `open_url` (Linux only) |
 | `type` | string | `events` |
 | `backlog` | bool | `events` |
 | `telemetry` | string (a JSON document *encoded as a string*) | `report_telemetry` |
@@ -222,8 +224,6 @@ ignored. `null` counts as absent.
 | `agent` | string | `report_telemetry`, `reset_telemetry` (Linux only) |
 | `age_ms` | integer | `report_telemetry`, `reset_telemetry` (Linux only) |
 | `protocol_version` | integer | `agent_status` |
-| `url` | string | `extension_install` |
-| `id` | string | `extension_update` |
 
 **Type strictness.** Swift's `JSONDecoder` is strict. If *any* listed key has
 the wrong JSON type, the whole request is rejected with
@@ -233,7 +233,8 @@ Bools must be JSON `true` or `false`, not `0` or `1`. **[ambiguous]** It is
 unclear whether an integer key accepts a number with a fractional part such as
 `10.0`; that depends on the Foundation version. The helpers always send plain
 integers. Accept integers only, or accept integral floats, but reject
-non-integral values.
+non-integral values. On Linux a `url` of the wrong type gets
+`"Invalid arguments for command: open_url"` instead.
 
 ### 2.2 Response object (`IPCResponse`)
 
@@ -263,15 +264,12 @@ dictionary. Swift's encoder escapes `/` as `\/`, and both forms are valid JSON.
 | `panes` | array of PaneInfo (§9.2) | `pane_list` |
 | `pane` | PaneInfo | `pane_current`, `pane_split`, `pane_focus` |
 | `agents` | array of AgentInfo (§3.10) | `agent_list` |
-| `text` | string | `pane_read` (text formats), `worktree_prune`, `extension_update` |
+| `text` | string | `pane_read` (text formats), `worktree_prune` |
 | `matched` | bool | `wait_agent_status`, `wait_output` |
 | `commands` | array of CommandRecord (§3.18) | `pane_read` with `format:"json"` |
 | `worktrees` | array of WorktreeInfo (§3.21) | `worktree_list` |
 | `cursor` | string | `pane_read` with `source:"recent"` |
 | `truncated` | bool, only ever `true` | `pane_read` with `source:"recent"` |
-| `validation` | object | `extension_validate` |
-| `installation` | object | `extension_install` |
-| `update` | object | `extension_update` |
 
 ### 2.3 Errors that apply to every action
 
@@ -334,9 +332,6 @@ Quick reference:
 | 23 | `worktree_prune` | yes (git) | none | `result.text` |
 | 24 | `report_telemetry` | no | `pane_id`, `telemetry` | `{"ok":true}` |
 | 25 | `reset_telemetry` | no | `pane_id` | `{"ok":true}` |
-| 26 | `extension_validate` | yes (runs the extension) | `path` | `result.validation` |
-| 27 | `extension_install` | yes (git clone) | `url` | `result.installation` |
-| 28 | `extension_update` | yes (git pull) | `id` | `result.update` (plus `text`) |
 | — | `events` | stream | none | JSONL stream (§4) |
 
 Pane lookup rules used below:
@@ -942,52 +937,6 @@ finishing, and the pane closing all end the pane's session, and its title
 with it. Anything else in these fields is ignored, never an error. Servers
 that don't know the fields ignore them.
 
-### 3.26 `extension_validate`
-
-`path` (string) is required and checked with validatedExtensionFolder. The
-server runs the extension's `panel` command once, off the main thread.
-
-```json
-{"ok":true,"result":{"validation":{"valid":false,"errors":["…"],"warnings":[],
-  "manifest":{"id":"x","name":"X","version":"1.0.0","api_version":1,"panel_title":"X","palette":["Do thing"]},
-  "panel":{"sections":1,"rows":3,"actions":1,"message":"…"}}}}
-```
-
-`manifest` and `panel` are omitted when nil, and so are `panel_title` and
-`panel.message`. This command always replies `ok:true` once the arguments are
-valid. `cortland-ctl extension validate` exits 1 when `valid` is not true.
-The extension format itself is out of scope here; see
-`~/Repos/cortland/docs/extensions.md`.
-
-### 3.27 `extension_install`
-
-`url` (string) is required. It is trimmed; it must not be empty, must not
-start with `-`, and must contain no scalar below `0x20` and no `0x7F`. The
-server runs `git clone --depth 1 -- <url> <staging>` and installs the result
-to `~/.config/cortland/extensions/<id>`, **disabled**.
-
-```json
-{"ok":true,"result":{"installation":{"id":"x","name":"X","version":"1.0.0","enabled":false}}}
-```
-
-Errors are human-readable descriptions of the failure, such as git missing,
-the clone failing, a missing or invalid manifest, or the extension already
-being installed. The exact wording is in `ExtensionInstaller.swift`.
-
-### 3.28 `extension_update`
-
-`id` (string) is required. It must be non-empty, must not contain `/`, and
-must not be `.` or `..`. The server runs a `git pull` in that extension. An
-enabled extension whose code changed is **disabled**.
-
-```json
-{"ok":true,"result":{"text":"x was updated and has been disabled. Re-enable it in Cortland (Settings > Extensions) to run the new version.",
-  "update":{"id":"x","updated":true,"version_before":"1.0.0","version_after":"1.1.0","disabled":true}}}
-```
-
-`text` is present only when `disabled` is `true`. `version_before`,
-`version_after`, `invalid`, and `disabled` are each omitted when nil.
-
 ---
 
 ## 4. Event stream (`events`)
@@ -1273,7 +1222,9 @@ events, `pane_list`, and waits.
   `done` sets it to `working`. Marker lists are in `AgentStateDetector.swift`.
 - **Parked edits** (§6). When a pane's first parked `show_diff` arrives, the
   server applies `ready`. When the last one resolves or is withdrawn, it
-  applies `working`. Both go through the same authoritative path as a report.
+  applies `working`, unless the pane is `done` or `idle` by then (**[linux]**):
+  an interrupted agent can report the end of its turn before its hook hangs
+  up. Both go through the same authoritative path as a report.
 
 ### 5.6 `agent_status` and the two state stores
 
@@ -1950,6 +1901,7 @@ terminal library's default environment:
 | `CORTLAND_APPROVAL_MODE_FILE` | `$HOME/.config/cortland/approval-mode`, a file holding one word (`ask`, `auto`, `review`, `bypass`), mode `0600` | Shell wrappers and shims read it every time an agent starts. |
 | `CORTLAND_SHIM_DIR` | `$HOME/.config/cortland/shims` (holds `claude`, `codex`, `agy`, and `grok` shims, mode `0755`) | The worker launch script prepends it to `PATH`. |
 | `CORTLAND_PROOF_DIR` | **[linux]** The pane's proof folder, `$XDG_RUNTIME_DIR/cortland/proof/<pane id>` (else under the cache folder, or on a managed remote host `~/.local/share/cortland/remote/shell/proof/`; `/tmp/cortland-proof-<uid>/` if that's inside a repository), mode `0700`, made before the pane starts and mounted at the same path in a sandboxed pane. Empty if it can't be made. `cortlandd` deletes one unused for a week. | Agents building proof; the `codex` wrapper and shims |
+| `BROWSER` | **[linux]** In a sandboxed pane only: `$HOME/.config/cortland/shell-integration/xdg-open`, a script that sends web links to `open_url` (§13.10). Not set when `[sandbox] env` passes the person's own in. | Programs that open a web page |
 | `CORTLAND_ACTIVE_APPROVAL_REVIEWER` | `auto_review` or `user`. Set **only** for a `command` worker whose program is `codex` and whose argv Cortland injects approval flags into (§8.3). | `cortland-agent-status` (`ready` becomes `gated`) |
 
 Inherited from the terminal library's defaults (**[mac]**, from SwiftTerm's
@@ -2232,7 +2184,7 @@ telemetry, and the edit gate working without changes:
 
 **Optional** (only `cortland-ctl` subcommands use these)
 
-- [ ] `show_diff` open-file mode, the legacy `agent_ready`/`agent_busy`/`agent_done`/`agent_idle` verbs (set the tab badge and reply `{"ok":true}`), and `extension_validate`/`extension_install`/`extension_update`.
+- [ ] `show_diff` open-file mode and the legacy `agent_ready`/`agent_busy`/`agent_done`/`agent_idle` verbs (set the tab badge and reply `{"ok":true}`).
 
 ---
 
@@ -3674,3 +3626,38 @@ ms, base 36), no `needs`, the station's status "Waiting for the lead to decide" 
 or `lead_timeout` passes, it's the person's with a `needs` event of `kind`
 `review` and `lead_note` saying why. Accepting, sending back, dropping or
 retrying the item clears `lead_asked`.
+
+### 13.10 Web links (`open_url`)
+
+Opens a link in the person's browser. `cortland-ctl open-url <url>`.
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `url` | string | yes | the link |
+
+Replies `{"ok":true}` once the desktop has been asked to open it. Only `http` and
+`https` links (in any case) with `://` and a host, at most 8192 bytes of UTF-8.
+Refused: a user name or password (any `@` before the first `/`, `?` or `#`), a
+`\` in that part, control characters (C0, DEL, C1), and a port above 65535.
+
+An ordinary pane, or a program outside Cortland, may open any such link. For a
+sandboxed pane the link may only go where its own network does, as a link can
+carry data out. `cortlandd` decides this from the pane's own sandbox, and the
+window decides again before it opens the link.
+
+| When | `error` |
+|---|---|
+| `url` missing or not a string | `Invalid arguments for command: open_url` |
+| Not such a link | `Only web links can be opened: http or https with a host, no user name or password, no control characters, and at most 8192 bytes` |
+| From an offline pane | `Not allowed from an offline pane: open_url` |
+| From a pane limited to listed hosts, to another host or port (80 for `http` and 443 for `https` when the link has none) | `Not allowed from this pane: its sandbox reaches only the hosts in allow_hosts, and <host>:<port> isn't one` |
+| On the sandbox socket, from no pane Cortland finds | `Not allowed from a sandboxed pane Cortland can't find: open_url` |
+| No window is open | `Couldn't open the link: Cortland has no window open.` (with `no_window`) |
+| The desktop can't open it | `Couldn't open the link: <why>` |
+| The window is a remote one (`--remote`) | `Not available in remote windows: the link is from a program on <host>.` |
+
+Programs in a sandboxed pane get here without knowing about it. A script,
+`~/.config/cortland/shell-integration/xdg-open`, is their `BROWSER`, and is mounted
+read-only over the system's `/usr/bin/xdg-open` (or the file that links to) when
+there is one. Given one `http` or `https` link it runs `cortland-ctl open-url`;
+given anything else it says so and exits 1.

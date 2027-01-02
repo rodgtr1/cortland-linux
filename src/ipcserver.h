@@ -52,6 +52,10 @@ public:
     // The connecting process, from SO_PEERCRED; 0 when unknown.
     qint64 peerPid() const { return m_peerPid; }
     void setPeerPid(qint64 pid) { m_peerPid = pid; }
+    // For a request cortlandd forwarded: the pane cortlandd found it came from,
+    // never what the request says. Empty for any other.
+    QString forwardedPane() const { return m_forwardedPane; }
+    void setForwardedPane(const QString& paneId) { m_forwardedPane = paneId; }
     // Whether it came in on the sandbox socket: from inside a sandboxed pane,
     // whatever it claims (Automation limits what it may do).
     bool restricted() const { return m_restricted; }
@@ -79,6 +83,7 @@ private:
     int m_fd = -1;
     std::function<void(const QJsonObject&)> m_replyCallback;
     qint64 m_peerPid = 0;
+    QString m_forwardedPane;
     bool m_restricted = false;
     QSocketNotifier* m_notifier = nullptr;
     QByteArray m_buffer;

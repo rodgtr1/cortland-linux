@@ -17,12 +17,14 @@ HEADERS += \
     ../src/agentmail.h \
     ../src/agytrust.h \
     ../src/allowedhosts.h \
+    ../src/weblink.h \
     ../src/sandboxnet.h \
     ../src/agentstate.h \
     ../src/approvals.h \
     ../src/config.h \
     ../src/daemoncontrolclient.h \
     ../src/multiwindow.h \
+    ../src/buildid.h \
     ../src/daemonprotocol.h \
     ../src/daemonpty.h \
     ../src/portableruntime.h \
@@ -87,12 +89,14 @@ HEADERS += \
     ../tools/daemon/headlessvt.h
 
 SOURCES += \
+    ../src/buildid.cpp \
     ../src/sandboxproxy.cpp \
     ../src/streamscanner.cpp \
     daemon_tests.cpp \
     ../src/agentmail.cpp \
     ../src/agytrust.cpp \
     ../src/allowedhosts.cpp \
+    ../src/weblink.cpp \
     ../src/agentstate.cpp \
     ../src/approvals.cpp \
     ../src/config.cpp \

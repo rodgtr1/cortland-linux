@@ -111,6 +111,8 @@ and building from source.
     servers and Ollama. `allow_network = false` stops all of this, but a
     cloud agent then can't work. `allow_hosts` is the way between: only the
     hosts you list (see [Only the hosts you list](#only-the-hosts-you-list)).
+    Web links open in your browser through Cortland, except from an offline
+    pane. A pane limited to listed hosts can open only links to those.
   - **Secrets in shell and tool settings.** Shell startup files are readable,
     so secrets exported in them are too. So are tools' settings files, such as
     `~/.config/git/config` and `~/.cargo/config.toml`, with any token written
@@ -309,7 +311,8 @@ and building from source.
   `$EDITOR` in a new tab. With `[editor] file_open_mode = "builtin"` they open
   in a pane with tree-sitter highlighting, live reload while an agent edits
   them, Format Document, Send Selection to Agent (`Ctrl+Shift+L`), and a
-  Markdown reader. Unsaved edits to local files survive a crash: open the file
+  Markdown reader. Formatters run in a sandbox with no network, and can't
+  change files. Unsaved edits to local files survive a crash: open the file
   again to recover or discard them.
 - **Session Recall** (`Ctrl+Shift+S`): search past Claude, Codex, Pi,
   Antigravity, and Grok sessions, most recently used first. Each shows the last thing
@@ -1165,8 +1168,9 @@ paths, names, keys or logs, and nothing is sent anywhere.
   is off", so the skill can plan but not propose.
 
 Optional extras: `ripgrep` (faster Search), `fd` (faster quick open),
-`bubblewrap` (sandboxed panes), `qt6-svg` and `qt6-imageformats` (more image
-types in diffs), and Prettier, ruff, gofmt, or rustfmt for Format Document.
+`bubblewrap` (sandboxed panes, and Format Document, which needs it), `qt6-svg`
+and `qt6-imageformats` (more image types in diffs), and Prettier, ruff, gofmt,
+or rustfmt for Format Document.
 
 ### Building without installing
 

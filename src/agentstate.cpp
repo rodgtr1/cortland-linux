@@ -178,6 +178,7 @@ void AgentStateDetector::restoreState(State s, const QDateTime& changedAt, bool 
     m_gated = false;
     m_explicit = authoritative;
     const bool changed = (s != m_state);
+    if (changed) ++m_changes;
     m_state = s;
     if (changedAt.isValid()) m_changedAt = changedAt;
     if (changed) emit stateChanged(s);
@@ -187,6 +188,7 @@ void AgentStateDetector::apply(State s, bool authoritative) {
     if (authoritative) m_explicit = true;
     if (s == m_state) return;
     m_state = s;
+    ++m_changes;
     m_changedAt = QDateTime::currentDateTimeUtc();
     emit stateChanged(s);
 }
@@ -334,4 +336,10 @@ void AgentStateDetector::processExited(bool worker) {
     }
 }
 
-void AgentStateDetector::approvalParked(bool parked) { apply(parked ? Ready : Working, true); }
+void AgentStateDetector::approvalParked(bool parked) {
+    // The turn may be over before its card is gone: Grok's hook for Ctrl+C can
+    // report done before the gate it stops hangs up. No report would follow to
+    // put a pane made busy here right again.
+    if (!parked && (m_state == Done || m_state == Idle)) return;
+    apply(parked ? Ready : Working, true);
+}

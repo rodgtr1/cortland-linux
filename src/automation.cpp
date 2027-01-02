@@ -19,6 +19,7 @@
 #include "sessionrecall.h"
 #include "taskboard.h"
 #include "telemetrycore.h"
+#include "weblink.h"
 #include "worktrees.h"
 
 #include <QFutureWatcher>
@@ -62,7 +63,7 @@ bool isUuid(const QString& s) {
 bool typesValid(const QJsonObject& r) {
     static const QStringList strings = {"action", "path", "old", "new", "cwd", "pane_id", "direction", "text",
                                         "key", "source", "since", "status", "match", "format", "worktree",
-                                        "type", "telemetry", "url", "name", "task", "role", "part",
+                                        "type", "telemetry", "name", "task", "role", "part",
                                         "done_when", "exec", "log_path", "agent", "remember", "new_tab_title",
                                         "replaces", "spawn_token"};
     static const QStringList bools = {"focus", "force", "backlog", "report", "brief", "sandbox", "sandbox_network",
@@ -2594,6 +2595,31 @@ TerminalView* Automation::sandboxCaller(IpcConnection* c) const {
     return v && v->sandboxed() ? v : nullptr;
 }
 
+std::optional<Sandbox::Confinement> Automation::callerConfinement(IpcConnection* c) const {
+    if (const TerminalView* v = sandboxCaller(c)) return confinementOf(v);
+    const auto h = m_headless.constFind(c->forwardedPane());
+    if (h == m_headless.cend() || !h->meta.value("sandbox").toBool()) return std::nullopt;
+    Sandbox::Confinement out;
+    out.sandboxed = true;
+    out.root = h->meta.value("sandboxRoot").toString();
+    out.network = h->meta.value("sandboxAllowNetwork").toBool(true);
+    if (h->meta.contains("sandboxHosts")) out.hosts = h->meta.value("sandboxHosts").toVariant().toStringList();
+    return out;
+}
+
+// Linux addition: a web link for the person's browser, for programs in
+// sandboxed panes, which have none (weblink.h, shellintegration::linkOpener).
+void Automation::openUrl(IpcConnection* c, const QJsonObject& r) {
+    if (!r.value("url").isString()) return c->reply(fail("Invalid arguments for command: open_url"));
+    if (!m_remoteHost.isEmpty()) return c->reply(fail(weblink::remoteWindow(m_remoteHost)));
+    const weblink::Decision link = weblink::decide(r.value("url").toString(), c->restricted(),
+                                                   c->restricted() ? callerConfinement(c) : std::nullopt);
+    if (!link.error.isEmpty()) return c->reply(fail(link.error));
+    if (!m_openLink || !m_openLink(link.url))
+        return c->reply(fail(weblink::cantOpen(QStringLiteral("no web browser could be started."))));
+    c->reply(ok());
+}
+
 bool Automation::mayDriveFrom(const TerminalView* caller, const TerminalView* target) const {
     if (!caller || !target) return false;
     if (caller == target) return true;
@@ -2980,6 +3006,8 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
                             {"failed", int(m_failedAt.size())}, {"approvals", approvals},
                             {"attention", ready + approvals}, {"agents", agents}}));
     }
+
+    if (action == "open_url") return openUrl(c, r);
 
     if (action == "focus_attention") {
         const int approvals = m_desk ? m_desk->count() : 0;
@@ -3577,9 +3605,6 @@ void Automation::handle(IpcConnection* c, const QByteArray& line) {
         });
         return;
     }
-
-    if (action == "extension_validate" || action == "extension_install" || action == "extension_update")
-        return c->reply(fail("Extensions aren't supported in Cortland for Linux yet"));
 
     c->reply(fail("Unknown command: " + action));
 }

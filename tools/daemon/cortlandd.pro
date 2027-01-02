@@ -26,9 +26,11 @@ HEADERS += \
     ../../src/agentmail.h \
     ../../src/agytrust.h \
     ../../src/allowedhosts.h \
+    ../../src/weblink.h \
     ../../src/agentstate.h \
     ../../src/approvals.h \
     ../../src/config.h \
+    ../../src/buildid.h \
     ../../src/daemonprotocol.h \
     ../../src/droppaths.h \
     ../../src/gitbranch.h \
@@ -68,6 +70,7 @@ HEADERS += \
     ../telemetrycore.h
 
 SOURCES += \
+    ../../src/buildid.cpp \
     ../../src/sandboxproxy.cpp \
     ../../src/streamscanner.cpp \
     main.cpp \
@@ -101,6 +104,7 @@ SOURCES += \
     ../../src/agentmail.cpp \
     ../../src/agytrust.cpp \
     ../../src/allowedhosts.cpp \
+    ../../src/weblink.cpp \
     ../../src/agentstate.cpp \
     ../../src/approvals.cpp \
     ../../src/config.cpp \

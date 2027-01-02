@@ -1,4 +1,4 @@
-QT += core gui qml quick testlib concurrent
+QT += core gui qml quick testlib concurrent network
 CONFIG += c++20 testcase
 # Tests build structs from just the fields a case is about.
 QMAKE_CXXFLAGS += -Wno-missing-field-initializers
@@ -17,6 +17,8 @@ HEADERS += \
     ../src/editor/editordocument.h \
     ../src/editor/recovery.h \
     ../src/pathutil.h ../src/privatefiles.h \
+    bwraptest.h ../src/allowedhosts.h ../src/sandboxnet.h \
+    ../src/sandbox.h ../src/sandboxsessions.h ../src/codexsandbox.h ../src/agysandbox.h ../src/groksandbox.h \
     ../src/gitbranch.h \
     ../src/gitdiff.h \
     ../src/imagepreview.h \
@@ -35,7 +37,8 @@ SOURCES += \
     ../src/editor/markdownreader.cpp \
     ../src/editor/editordocument.cpp \
     ../src/editor/recovery.cpp \
-    ../src/privatefiles.cpp \
+    ../src/privatefiles.cpp ../src/allowedhosts.cpp \
+    ../src/sandbox.cpp ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/agysandbox.cpp ../src/groksandbox.cpp \
     ../src/gitbranch.cpp \
     ../src/gitdiff.cpp \
     ../src/imagepreview.cpp \

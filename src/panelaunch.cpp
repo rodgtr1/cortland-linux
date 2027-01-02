@@ -288,6 +288,15 @@ Result prepare(const Spec& spec) {
         QStringList keep = spec.sandboxEnv + (profile ? profile->env : QStringList{});
         keep += envKeys(env);
         opts.unsetEnv = Sandbox::envToUnset(names, keep);
+        // A program inside that opens a web page has Cortland open it. Not in
+        // place of a BROWSER the person passes in, or the pane's own.
+        if (const QString opener = shellintegration::linkOpener(); QFileInfo(opener).isExecutable()) {
+            opts.linkOpener = opener;
+            const QString browser = QStringLiteral("BROWSER");
+            const bool theirs = (keep.contains(browser) && !envLookup(baseEnv, browser).isEmpty()) ||
+                                envKeys(opts.setEnv).contains(browser);
+            if (!theirs) opts.setEnv << browser + QLatin1Char('=') + opener;
+        }
         // An outer sandbox's, if Cortland itself runs in one.
         if (names.contains(QLatin1String(kSandboxHostsVariable))) opts.unsetEnv << QLatin1String(kSandboxHostsVariable);
 

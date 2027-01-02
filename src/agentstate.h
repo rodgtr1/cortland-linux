@@ -26,6 +26,9 @@ public:
     QString stateName() const { return name(m_state); }
     QDateTime changedAt() const { return m_changedAt; }
     bool hookAuthoritative() const { return m_explicit; }
+    // Counts the state's changes: changedAt can't tell one from something
+    // else in the same millisecond.
+    quint64 changes() const { return m_changes; }
 
     static QString name(State s);
     static bool stateFromName(const QString& name, State& out);
@@ -81,6 +84,7 @@ private:
 
     State m_state = Idle;
     QDateTime m_changedAt = QDateTime::currentDateTimeUtc();
+    quint64 m_changes = 0;
     bool m_explicit = false;
     QString m_recent;
     QByteArray m_promptTail;    // watchPromptBeforeHooks

@@ -20,6 +20,7 @@ LIBS += $$PWD/third_party/tree-sitter-grammars/libgrammars.a -ltree-sitter
 
 HEADERS += \
     src/allowedhosts.h \
+    src/weblink.h \
     src/sandboxnet.h \
     src/sandboxproxy.h \
     tools/daemon/egressproxy.h \
@@ -105,6 +106,7 @@ HEADERS += \
     src/scriptrunner.h \
     src/ptybackend.h \
     src/ptyprocess.h \
+    src/buildid.h \
     src/daemonprotocol.h \
     src/daemonpty.h \
     src/portableruntime.h \
@@ -134,7 +136,9 @@ HEADERS += \
     tools/telemetrycore.h
 
 SOURCES += \
+    src/buildid.cpp \
     src/allowedhosts.cpp \
+    src/weblink.cpp \
     src/sandboxproxy.cpp \
     tools/daemon/egressproxy.cpp \
     src/singleinstance.cpp \
