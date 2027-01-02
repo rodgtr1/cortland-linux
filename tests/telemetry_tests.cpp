@@ -3,12 +3,15 @@
 // and TranscriptStreamingTests, plus the wire-format and cost-rule cases that
 // protocol.md §3.24 pins down.
 
+#include "grokturn.h"
 #include "telemetrycore.h"
 
 #include <QFile>
 #include <QJsonDocument>
+#include <QElapsedTimer>
 #include <QTemporaryDir>
 #include <QtTest>
+#include <thread>
 
 using namespace telemetry;
 
@@ -79,6 +82,28 @@ const QByteArray kStreamCodex = R"({"type":"turn_context","payload":{"model":"gp
 {"type":"event_msg","payload":{"type":"user_message","message":"hi"}}
 {"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5000,"cached_input_tokens":4000,"output_tokens":500},"last_token_usage":{"input_tokens":900}}}})";
 
+// Lines of a Grok updates.jsonl, as Grok 1.0.116 writes them.
+QByteArray grokPrompt(int index, const char* text = "hi") {
+    return "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"user_message_chunk\","
+           "\"content\":{\"type\":\"text\",\"text\":\"" + QByteArray(text) + "\"},\"_meta\":{\"modelId\":\"grok-4.7\",\"promptIndex\":" +
+           QByteArray::number(index) + "}}}}\n";
+}
+QByteArray grokAnswer(int contextTokens) {
+    return "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\","
+           "\"content\":{\"type\":\"text\",\"text\":\"ok\"}},\"_meta\":{\"totalTokens\":" + QByteArray::number(contextTokens) + "}}}\n";
+}
+QByteArray grokTurn(const char* prompt, int input, int cached, int output, int calls, qint64 ticks) {
+    return "{\"method\":\"_x.ai/session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"turn_completed\","
+           "\"prompt_id\":\"" + QByteArray(prompt) + "\",\"stop_reason\":\"end_turn\",\"usage\":{\"inputTokens\":" + QByteArray::number(input) +
+           ",\"outputTokens\":" + QByteArray::number(output) + ",\"totalTokens\":" + QByteArray::number(input + output) +
+           ",\"cachedReadTokens\":" + QByteArray::number(cached) + ",\"cacheCreationTokens\":0,\"reasoningTokens\":1,\"modelCalls\":" +
+           QByteArray::number(calls) + ",\"costUsdTicks\":" + QByteArray::number(ticks) +
+           ",\"modelUsage\":{\"grok-4.7-build\":{}},\"numTurns\":" + QByteArray::number(calls) + "}}}}\n";
+}
+QByteArray grokSignalsJson(int used) {
+    return "{\"contextTokensUsed\":" + QByteArray::number(used) + ",\"contextWindowTokens\":256000,\"primaryModelId\":\"grok-4.7\"}";
+}
+
 TranscriptUsage usageWith(std::optional<QString> model, qint64 contextTokens,
                           std::optional<qint64> reportedWindow = std::nullopt) {
     TranscriptUsage u;
@@ -108,6 +133,20 @@ class TelemetryTests : public QObject {
         if (!f.open(QIODevice::WriteOnly)) qFatal("cannot write %s", qPrintable(path));
         f.write(contents);
         return path;
+    }
+
+    // A Grok session's folder, with what's in it; the transcript's path.
+    QString grokSession(const QByteArray& lines, const QByteArray& signalsJson) {
+        const QString dir = m_dir.filePath(QStringLiteral("grok-%1").arg(++m_files));
+        QDir().mkpath(dir);
+        put(dir + "/updates.jsonl", lines);
+        if (!signalsJson.isEmpty()) put(dir + "/signals.json", signalsJson);
+        return dir + "/updates.jsonl";
+    }
+    static void put(const QString& path, const QByteArray& data, QIODevice::OpenMode mode = QIODevice::WriteOnly) {
+        QFile f(path);
+        if (!f.open(mode)) qFatal("cannot write %s", qPrintable(path));
+        f.write(data);
     }
 
 private slots:
@@ -401,9 +440,114 @@ private slots:
         QCOMPARE(agentFromName("codex"), Agent::Codex);
         QCOMPARE(agentFromName("pi"), Agent::Pi);
         QCOMPARE(agentFromName("agy"), Agent::Agy);
+        QCOMPARE(agentFromName("grok"), Agent::Grok);
         QCOMPARE(agentFromName("claude"), Agent::Claude);
         QCOMPARE(agentFromName(""), Agent::Claude);
         QCOMPARE(agentFromName("Codex"), Agent::Claude); // case-sensitive, as on the Mac
+    }
+
+    // ---- Grok ------------------------------------------------------------------
+
+    void grokSumsItsTurns() {
+        const QByteArray log = grokPrompt(0) + grokPrompt(0, "the same one") + grokAnswer(18000) +
+                               grokTurn("p1", 95152, 84480, 359, 5, 657380000) + grokPrompt(1) + "not json\n" +
+                               grokTurn("p2", 20000, 19000, 41, 2, 42620000);
+        const TranscriptUsage u = *aggregateFile(Agent::Grok, grokSession(log, grokSignalsJson(19195)));
+        QCOMPARE(u.model, std::optional<QString>("grok-4.7"));
+        QCOMPARE(u.userPrompts, 2);  // one came in two chunks
+        QCOMPARE(u.assistantResponses, 7);
+        QCOMPARE(u.inputTokens, (95152 - 84480) + 1000);  // without the cached part
+        QCOMPARE(u.cacheReadTokens, 84480 + 19000);
+        QCOMPARE(u.totalInputTokens(), 95152 + 20000);
+        QCOMPARE(u.outputTokens, 400);
+        QVERIFY(near(u.reportedCostUSD, 0.07));
+        QVERIFY(!rateForModel(u.model, defaultRates()));  // Grok's own cost is the one shown
+        QVERIFY(near(estimatedCostUSD(u), 0.07));
+        QCOMPARE(u.contextWindow(), 256000);
+    }
+
+    void grokPromptIndexUsedAgainIsAnotherPrompt() {
+        const QByteArray log = grokPrompt(0) + grokTurn("p1", 10, 0, 1, 1, 1) + grokPrompt(0) + grokTurn("p2", 10, 0, 1, 1, 1);
+        QCOMPARE(aggregate(Agent::Grok, log).userPrompts, 2);
+    }
+
+    void grokContextSize() {
+        const auto context = [&](const QByteArray& lines, int used) {
+            return aggregateFile(Agent::Grok, grokSession(lines, used ? grokSignalsJson(used) : QByteArray()))->contextTokens;
+        };
+        const QByteArray many = grokTurn("p", 95152, 84480, 359, 5, 1), one = grokTurn("p", 20000, 0, 30, 1, 1);
+        // One call: the turn's own total, whatever signals.json says.
+        QCOMPARE(context(grokAnswer(300) + one, 1274), 20030);
+        // Several: the larger of the two sizes, never the sum of the calls.
+        QCOMPARE(context(grokAnswer(18000) + many, 19195), 19195);
+        QCOMPARE(context(grokAnswer(21000) + many, 19195), 21000);
+        QCOMPARE(context(grokAnswer(90000) + grokAnswer(21000) + many, 0), 21000);  // the last, as after a compaction
+        // Only the last turn decides.
+        QCOMPARE(context(many + one, 1274), 20030);
+        QCOMPARE(context(one + many, 19195), 19195);
+    }
+
+    void grokHalfWrittenLastLine() {
+        const QByteArray turn = grokTurn("p1", 100, 40, 7, 2, 5), next = grokTurn("p2", 100, 40, 7, 2, 5);
+        const QByteArray log = grokPrompt(0) + grokAnswer(900) + turn;
+        const TranscriptUsage whole = aggregate(Agent::Grok, log);
+        QCOMPARE(aggregate(Agent::Grok, log + next.chopped(20)), whole);
+        QCOMPARE(aggregate(Agent::Grok, log + grokAnswer(950).chopped(20)), whole);
+        QCOMPARE(aggregate(Agent::Grok, log + next.chopped(1)).outputTokens, 14);  // only its newline is missing
+    }
+
+    // The turn's line and then signals.json come after the wait began, the line
+    // in two pieces.
+    void grokWaitsForTheTurnAndThenTheSignals() {
+        const QString path = grokSession(grokPrompt(0), grokSignalsJson(5));
+        const QString signalsPath = QFileInfo(path).path() + "/signals.json";
+        const grokturn::SignalsFile before = grokturn::signalsFile(path);
+        const QByteArray turn = grokTurn("p1", 95152, 84480, 359, 5, 657380000);
+        std::thread grok([&] {
+            QThread::msleep(100);
+            put(path, turn.first(60), QIODevice::Append);
+            QThread::msleep(100);
+            put(path, turn.sliced(60), QIODevice::Append);
+            QThread::msleep(200);
+            put(signalsPath, grokSignalsJson(19195));
+        });
+        QElapsedTimer t;
+        t.start();
+        const auto u = grokturn::await(path, "p1", before, 20000);
+        const qint64 took = t.elapsed();
+        grok.join();
+        QVERIFY(u);
+        QCOMPARE(u->outputTokens, 359);
+        QCOMPARE(u->contextTokens, 19195);
+        QVERIFY2(took >= 380 && took < 10000, qPrintable(QString::number(took)));
+    }
+
+    void grokTurnAlreadyThereNeedsNoWait() {
+        const QString path = grokSession(grokPrompt(0), grokSignalsJson(5));
+        const grokturn::SignalsFile before = grokturn::signalsFile(path);
+        put(path, grokTurn("p1", 100, 40, 7, 2, 5), QIODevice::Append);
+        QThread::msleep(20);
+        put(QFileInfo(path).path() + "/signals.json", grokSignalsJson(19195));
+        QElapsedTimer t;
+        t.start();
+        QCOMPARE(grokturn::await(path, "p1", before, 20000)->contextTokens, 19195);
+        QVERIFY(t.elapsed() < 5000);
+    }
+
+    // What's there is the answer when the turn, or signals.json, never comes.
+    void grokTurnThatNeverComes() {
+        const QString path = grokSession(grokPrompt(0) + grokTurn("p1", 100, 40, 7, 2, 5) + grokPrompt(1), grokSignalsJson(50));
+        const grokturn::SignalsFile before = grokturn::signalsFile(path);
+        for (const char* prompt : {"p2", "p1"}) {
+            QElapsedTimer t;
+            t.start();
+            const auto u = grokturn::await(path, prompt, before, 300);
+            QVERIFY(u);
+            QVERIFY(t.elapsed() >= 300 && t.elapsed() < 3000);
+            QCOMPARE(u->outputTokens, 7);
+            QCOMPARE(u->contextTokens, 50);
+        }
+        QVERIFY(!grokturn::await(m_dir.filePath("none/updates.jsonl"), "p1", {}, 50));
     }
 
     // ---- Context window -------------------------------------------------------

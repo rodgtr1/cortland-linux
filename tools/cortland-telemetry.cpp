@@ -10,19 +10,27 @@
 // reported, and otherwise the pane's meter is blanked so the previous
 // session's context bar doesn't stay on screen.
 //
+// Grok writes a turn's usage only once its Stop hooks have returned, so there a
+// detached copy of this process waits for it and reports (§7.6).
+//
 // A hook must never disrupt the agent: every failure exits 0 silently.
 
 #include "../src/grokpayload.h"
 #include "agentancestry.h"
+#include "grokturn.h"
 #include "ipcclient.h"
 #include "telemetrycore.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <csignal>
+#include <fcntl.h>
 #include <optional>
 #include <pwd.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 namespace {
@@ -65,9 +73,44 @@ std::optional<QString> transcriptPath(const QJsonObject& payload) {
     return expandTilde(value.toString());
 }
 
+// The detached copy's whole life, and how much of it goes to waiting: the rest
+// is for the report.
+constexpr int kCopySeconds = 5;
+constexpr int kWaitMs = 4700;
+
+// Goes on in a copy of this process that the agent doesn't wait for and can't
+// stop with the hook: in a session of its own, with none of the hook's files
+// open. True in the copy. The process itself returns false, as when it can't
+// be copied.
+bool continueDetached() {
+    if (fork() != 0) return false;
+    // Whatever it gets stuck on, it ends.
+    signal(SIGALRM, SIG_DFL);
+    sigset_t alarmSet;
+    sigemptyset(&alarmSet);
+    sigaddset(&alarmSet, SIGALRM);
+    sigprocmask(SIG_UNBLOCK, &alarmSet, nullptr);
+    alarm(kCopySeconds);
+    setsid();
+    const int null = open("/dev/null", O_RDWR);
+    for (int fd = 0; fd < 3; ++fd) {
+        if (null >= 0) dup2(null, fd);
+        else close(fd);
+    }
+    bool closed = false;
+#ifdef SYS_close_range
+    closed = syscall(SYS_close_range, 3u, ~0u, 0u) == 0;
+#endif
+    if (!closed)
+        for (int fd = 3, end = int(sysconf(_SC_OPEN_MAX)); fd < end; ++fd) close(fd);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    QElapsedTimer sinceHook;
+    sinceHook.start();
     // Outside a Cortland pane there is nobody to report to.
     const QString pane = qEnvironmentVariable("CORTLAND_PANE_ID");
     if (pane.isEmpty()) return 0;
@@ -92,7 +135,21 @@ int main(int argc, char** argv) {
 
     std::optional<telemetry::TranscriptUsage> usage;
     const auto path = transcriptPath(*payload);
-    if (path) usage = telemetry::aggregateFile(agent, *path);
+    bool late = false;
+    if (forGrok && grokpayload::fromSubagent(*payload)) return 0;
+    if (forGrok && !isSessionStart) {
+        // As Grok exits it runs one more Stop, with another reason.
+        const QString prompt = payload->value("promptId").toString();
+        if (event.toString() != QLatin1StringView("Stop") ||
+            payload->value("reason").toString() != QLatin1StringView("end_turn") || !path || prompt.isEmpty())
+            return 0;
+        const grokturn::SignalsFile before = grokturn::signalsFile(*path);
+        if (!continueDetached()) return 0;
+        late = true;
+        usage = grokturn::await(*path, prompt, before, kWaitMs);
+    } else if (path) {
+        usage = telemetry::aggregateFile(agent, *path);
+    }
 
     // The transcript and the agent that writes it ride along, so Cortland can
     // tell when a pane moves to a new session and title the one it's in
@@ -102,6 +159,8 @@ int main(int argc, char** argv) {
             message["log_path"] = QDir::cleanPath(*path);
             message["agent"] = argc > 1 ? QString::fromLocal8Bit(argv[1]) : QStringLiteral("claude");
         }
+        // Cortland leaves it out if the pane has moved on since the hook ran.
+        if (late) message["age_ms"] = sinceHook.elapsed();
         return message;
     };
     if (usage && usage->assistantResponses > 0) {

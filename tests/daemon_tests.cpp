@@ -20236,6 +20236,112 @@ private slots:
         QVERIFY(n.states.isEmpty());
     }
 
+    // Grok writes a turn's usage once its Stop hooks have returned: the helper
+    // leaves a copy of itself behind that waits for it and reports.
+    void grokUsageComesAfterTheStopHook() {
+        if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
+        NestRig n;
+        wire(n.m.r.q.rig);
+        QVERIFY(n.ready());
+        QVERIFY(n.outer(QStringLiteral("grok")));
+        QDir().mkpath(n.path(QStringLiteral("g")));
+        const QByteArray log = n.path(QStringLiteral("g/updates.jsonl")).toUtf8();
+        n.m.r.q.rig.write(QStringLiteral("g/updates.jsonl"),
+                          "{\"params\":{\"update\":{\"sessionUpdate\":\"user_message_chunk\",\"_meta\":{\"modelId\":\"grok-4.7\",\"promptIndex\":0}}}}\n");
+        const auto turn = [&](const char* name, const char* prompt, int output) {
+            n.m.r.q.rig.write(QString::fromLatin1(name),
+                              "{\"params\":{\"update\":{\"sessionUpdate\":\"turn_completed\",\"prompt_id\":\"" + QByteArray(prompt) +
+                                  "\",\"usage\":{\"inputTokens\":95152,\"outputTokens\":" + QByteArray::number(output) +
+                                  ",\"totalTokens\":95511,\"cachedReadTokens\":84480,\"modelCalls\":5,\"costUsdTicks\":657380000}}}}\n");
+        };
+        turn("turn1", "p1", 359);
+        turn("turn2", "p2", 41);
+        n.m.r.q.rig.write(QStringLiteral("signals"), "{\"contextTokensUsed\":19195,\"contextWindowTokens\":256000,\"primaryModelId\":\"grok-4.7\"}");
+        // $T grok with a payload; the copy it leaves must not hold its output.
+        const auto hook = [&](const char* event, const char* name, const QByteArray& rest, bool path = true) {
+            return "printf '%s' '{\"hookEventName\":\"" + QByteArray(event) + "\",\"hook_event_name\":\"" + name + "\"" +
+                   (path ? ",\"transcript_path\":\"" + log + "\"" : QByteArray()) + rest + "}' | \"$T\" grok | cat; echo \"[$?]\"\n";
+        };
+        const auto stop = [&](const char* prompt, const char* reason = "end_turn", const char* rest = "") {
+            return hook("stop", "Stop", ",\"reason\":\"" + QByteArray(reason) + "\",\"promptId\":\"" + prompt + "\"" + rest);
+        };
+        const auto copies = [&] {  // still running for this pane
+            int count = 0;
+            for (const QString& pid : QDir(QStringLiteral("/proc")).entryList({QStringLiteral("[0-9]*")}, QDir::Dirs)) {
+                QFile env(QStringLiteral("/proc/%1/environ").arg(pid));
+                if (QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(pid)) == NestRig::helper("cortland-telemetry") &&
+                    env.open(QIODevice::ReadOnly) && env.readAll().contains(n.pane.toUtf8()))
+                    ++count;
+            }
+            return count;
+        };
+        const auto last = [&] { return n.telemetry.last().value(QStringLiteral("telemetry")).toObject(); };
+
+        // A new session is blank; its first turn's line comes after the hook.
+        QCOMPARE(n.tool(hook("session_start", "SessionStart", ",\"source\":\"new\"", false)), QByteArray("[0]\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 0, 5000);
+        n.telemetry.clear();
+        QElapsedTimer t;
+        t.start();
+        QCOMPARE(n.tool(stop("p1")), QByteArray("[0]\n"));
+        QVERIFY2(t.elapsed() < 4000, "the hook waited");
+        QCOMPARE(copies(), 1);
+        QVERIFY(n.telemetry.isEmpty());
+        n.tool("cat \"$d/turn1\" >> \"$d/g/updates.jsonl\"; cat \"$d/signals\" > \"$d/g/signals.json\"");
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 359, 5000);
+        QCOMPARE(last().value(QStringLiteral("inputTokens")).toInt(), 95152 - 84480);
+        QCOMPARE(last().value(QStringLiteral("reportedCostUSD")).toDouble(), 0.065738);
+        QCOMPARE(last().value(QStringLiteral("contextTokens")).toInt(), 19195);
+        QCOMPARE(last().value(QStringLiteral("model")).toString(), QStringLiteral("grok-4.7"));
+        QCOMPARE(n.telemetry.last().value(QStringLiteral("logPath")).toString().toUtf8(), log);
+        QTRY_COMPARE_WITH_TIMEOUT(copies(), 0, 2000);
+
+        // Not the end of a turn of this session: nothing waits or reports.
+        n.telemetry.clear();
+        n.tool(stop("p2", "shutdown") + stop("p2", "end_turn", ",\"subagentType\":\"explore\"") +
+               hook("session_start", "SessionStart", ",\"subagentType\":\"explore\"", false) +
+               hook("stop", "Stop", ",\"reason\":\"end_turn\""));
+        QCOMPARE(copies(), 0);
+        QTest::qWait(300);
+        QVERIFY(n.telemetry.isEmpty());
+
+        // The line never comes: what's there, and no copy left after 5 s.
+        t.start();
+        n.tool(stop("p2"));
+        QTRY_COMPARE_WITH_TIMEOUT(copies(), 0, 7000);
+        QVERIFY2(t.elapsed() < 6500, qPrintable(QString::number(t.elapsed())));
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 359, 2000);
+
+        // The pane begins a new session while the copy waits: it stays blank.
+        n.telemetry.clear();
+        n.tool(stop("p2") + hook("session_start", "SessionStart", ",\"source\":\"new\"", false));
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 0, 5000);
+        n.tool("cat \"$d/turn2\" >> \"$d/g/updates.jsonl\"; cat \"$d/signals\" > \"$d/g/signals.json\"");
+        QTRY_COMPARE_WITH_TIMEOUT(copies(), 0, 7000);
+        QTest::qWait(300);
+        QCOMPARE(n.telemetry.size(), 1);
+
+        // Resumed: reported at once, both turns.
+        n.tool(hook("session_start", "SessionStart", ",\"source\":\"load\""));
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 400, 5000);
+
+        // A late report from before the one the pane has doesn't count.
+        const auto late = [&](int tokens, int ageMs) {
+            return n.m.r.q.rig.ipc({{QStringLiteral("action"), QStringLiteral("report_telemetry")}, {QStringLiteral("pane_id"), n.pane},
+                                    {QStringLiteral("log_path"), QString::fromUtf8(log)}, {QStringLiteral("agent"), QStringLiteral("grok")},
+                                    {QStringLiteral("age_ms"), ageMs},
+                                    {QStringLiteral("telemetry"), QStringLiteral("{\"inputTokens\":1,\"outputTokens\":%1,\"cacheReadTokens\":0,"
+                                                                                 "\"cacheCreation5mTokens\":0,\"cacheCreation1hTokens\":0,\"assistantResponses\":1,"
+                                                                                 "\"userPrompts\":1,\"contextTokens\":1}").arg(tokens)}})
+                .value(QStringLiteral("ok")).toBool();
+        };
+        QVERIFY(late(500, 0));
+        QTRY_COMPARE_WITH_TIMEOUT(n.tokens(), 500, 5000);
+        QVERIFY(late(450, 4000));
+        QTest::qWait(300);
+        QCOMPARE(n.tokens(), 500);
+    }
+
     void grokInAnotherAgentsPaneIsNested() {
         if (!NestRig::built()) QSKIP("the agent helpers aren't built in build/tools");
         NestRig n;

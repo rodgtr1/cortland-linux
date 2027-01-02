@@ -425,7 +425,7 @@ bool AgentInstaller::installGrok() {
     }
     // Hooks someone added to the file stay.
     QJsonObject hooks = file.value("hooks").toObject();
-    agenthooks::addGrokHooks(hooks, helper("cortland-agent-status"));
+    agenthooks::addGrokHooks(hooks, helper("cortland-agent-status"), helper("cortland-telemetry"));
     file["hooks"] = hooks;
     if (!raw.trimmed().isEmpty() && QJsonDocument::fromJson(raw).object() == file) return true;
     return writeIfChanged(path, agenthooks::twoSpaceJson(file));
@@ -617,6 +617,7 @@ QString helperSignature(const QString& command) {
 QSet<QString> ownedHooks(const QString& agent) {
     QSet<QString> out;
     if (agent == QLatin1String("grok")) {
+        out << QStringLiteral("Stop\tcortland-telemetry grok") << QStringLiteral("SessionStart\tcortland-telemetry grok");
         for (const agenthooks::StatusHook& h : agenthooks::grokStatusHooks())
             out << QStringLiteral("%1\tcortland-agent-status %2 grok").arg(QLatin1String(h.event), QLatin1String(h.state));
         return out;

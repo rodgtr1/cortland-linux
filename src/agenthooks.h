@@ -40,7 +40,7 @@ QString tomlString(QString value);
 void addClaudeHooks(QJsonObject& hooks, const QString& statusBin, const QString& telemetryBin);
 
 // The same for Grok, whose hook files have the same shape.
-void addGrokHooks(QJsonObject& hooks, const QString& statusBin);
+void addGrokHooks(QJsonObject& hooks, const QString& statusBin, const QString& telemetryBin);
 
 // Builds a standalone Claude Code `--settings` JSON document containing all
 // Cortland hooks pointing at helpers in `helperDir`.

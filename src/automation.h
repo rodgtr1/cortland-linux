@@ -479,6 +479,7 @@ private:
     // cortlandd's `agent_work` by pane: what its agent is doing, and for what.
     QHash<QString, QJsonObject> m_agentWork;
     QHash<QString, QVariantMap> m_telemetry;
+    QHash<QString, qint64> m_telemetryAt;  // telemetry::askedAtMs of each pane's latest
     telemetry::RateCard m_rates;
     QHash<QString, QString> m_tabTitles;
     QSet<QString> m_customTitledTabs;

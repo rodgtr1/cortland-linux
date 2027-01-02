@@ -1021,7 +1021,10 @@ void DaemonServer::handleWindowUpdate(DaemonClient* client, const QByteArray& pa
         DaemonSession* s = !sid.isEmpty() ? m_sessions.value(sid, nullptr) : findSessionByPaneId(pid);
         // The agent session it was in is over. Its status is left to the hooks
         // and heuristic_state: waits, checks and the queue follow that.
-        if (s) s->logPath.clear();
+        if (s) {
+            s->logPath.clear();
+            s->commandOverAtMs = telemetry::askedAtMs({});
+        }
         return;
     }
 
@@ -1832,11 +1835,21 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             const auto parsed = telemetry::TranscriptUsage::fromJsonString(r.value(QStringLiteral("telemetry")).toString().toUtf8());
             if (!parsed) return invalid();
             usage = parsed->toJson().toVariantMap();
-            if (s) s->telemetry = usage;
-        } else {
-            if (s) s->telemetry.clear();
+        }
+        // Sent late (Grok's are), it says nothing once the pane has a newer
+        // one, from a later turn or another session.
+        const qint64 askedAt = telemetry::askedAtMs(r);
+        if (s && askedAt < s->telemetryAtMs) {
+            conn->reply(ipcOk());
+            return;
         }
         QString logPath = r.value(QStringLiteral("log_path")).toString();
+        if (s) {
+            s->telemetryAtMs = askedAt;
+            s->telemetry = usage;
+            // The agent has exited since: it's in no session any more.
+            if (askedAt < s->commandOverAtMs) logPath.clear();
+        }
         // As it is in the sandbox; agy's folder there is another one here.
         if (s && s->isSandboxed() && logPath.size() <= 4096)
             logPath = agysandbox::outsidePath(panelaunch::sandboxAgentsBase(), {QDir::homePath(), s->sandboxRoot()}, logPath);

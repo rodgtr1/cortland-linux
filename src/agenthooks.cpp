@@ -119,10 +119,13 @@ void addClaudeHooks(QJsonObject& hooks, const QString& statusBin, const QString&
                   QStringLiteral("Edit|Write"), 600);
 }
 
-void addGrokHooks(QJsonObject& hooks, const QString& statusBin) {
+void addGrokHooks(QJsonObject& hooks, const QString& statusBin, const QString& telemetryBin) {
     const QString status = shellQuotedIfNeeded(statusBin);
     for (const StatusHook& h : grokStatusHooks())
         addClaudeHook(hooks, QString::fromLatin1(h.event), status + QLatin1Char(' ') + QString::fromLatin1(h.state) + QStringLiteral(" grok"));
+    const QString telemetry = shellQuotedIfNeeded(telemetryBin) + QStringLiteral(" grok");
+    addClaudeHook(hooks, QStringLiteral("Stop"), telemetry);
+    addClaudeHook(hooks, QStringLiteral("SessionStart"), telemetry);
 }
 
 QByteArray claudeSettingsJson(const QString& helperDir) {

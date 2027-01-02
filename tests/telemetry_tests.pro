@@ -9,5 +9,5 @@ TARGET = telemetry_tests
 TEMPLATE = app
 
 INCLUDEPATH += ../tools
-HEADERS += ../tools/telemetrycore.h
-SOURCES += telemetry_tests.cpp ../tools/telemetrycore.cpp
+HEADERS += ../tools/telemetrycore.h ../tools/grokturn.h
+SOURCES += telemetry_tests.cpp ../tools/telemetrycore.cpp ../tools/grokturn.cpp

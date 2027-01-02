@@ -12019,12 +12019,17 @@ private slots:
         const QString path = home + "/.grok/hooks/cortland.json", status = home + "/.local/bin/cortland-agent-status ";
         const QMap<QString, QString> want{{"UserPromptSubmit", "busy"}, {"PreToolUse", "busy"}, {"PostToolUse", "busy"},
                                           {"PostToolUseFailure", "busy"}, {"Notification", "ready"}, {"Stop", "done"},
-                                          {"StopCancelled", "done"}, {"StopFailure", "done"}, {"SessionEnd", "idle"}};
+                                          {"StopCancelled", "done"}, {"StopFailure", "done"}, {"SessionEnd", "idle"}, {"SessionStart", ""}};
+        const QJsonObject group{{"hooks", QJsonArray{QJsonObject{{"type", "command"}, {"command", home + "/.local/bin/cortland-telemetry grok"}}}}};
         const QJsonObject hooks = QJsonDocument::fromJson(slurp(path)).object().value("hooks").toObject();
         QCOMPARE(hooks.keys(), want.keys());
-        for (const QString& event : want.keys())
-            QCOMPARE(hooks.value(event).toArray(),
-                     (QJsonArray{QJsonObject{{"hooks", QJsonArray{QJsonObject{{"type", "command"}, {"command", status + want[event] + " grok"}}}}}}));
+        for (const QString& event : want.keys()) {
+            QJsonArray groups;
+            if (!want[event].isEmpty())
+                groups << QJsonObject{{"hooks", QJsonArray{QJsonObject{{"type", "command"}, {"command", status + want[event] + " grok"}}}}};
+            if (event == "Stop" || event == "SessionStart") groups << group;
+            QCOMPARE(hooks.value(event).toArray(), groups);
+        }
         // Only that file and the skills.
         QCOMPARE(QDir(home + "/.grok").entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot, QDir::Name),
                  (QStringList{"config.toml", "hooks", "skills"}));
@@ -12047,6 +12052,14 @@ private slots:
         const QJsonObject after = QJsonDocument::fromJson(slurp(path)).object().value("hooks").toObject();
         QCOMPARE(after.value("StopCancelled"), hooks.value("StopCancelled"));
         QCOMPARE(after.value("PreCompact"), edited.value("PreCompact"));
+
+        // One from before Grok's usage was read gains its hooks at a launch.
+        QJsonObject older = hooks;
+        older.remove("SessionStart");
+        older["Stop"] = QJsonArray{hooks.value("Stop").toArray().first()};
+        write(path, QJsonDocument(QJsonObject{{"hooks", older}}).toJson());
+        installer.refresh();
+        QCOMPARE(QJsonDocument::fromJson(slurp(path)).object().value("hooks").toObject(), hooks);
 
         write(path, "[1, 2");
         QVERIFY(!installer.install("grok"));

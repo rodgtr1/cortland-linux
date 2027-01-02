@@ -79,8 +79,7 @@ These are two separate steps, and neither one does the other.
   or `grok` in a pane and follow its own login. Cortland never sees or stores your
   credentials.
 - **Hooks** are lines Cortland adds to the agent's own settings, so the agent
-  can report its state, context usage and cost live (Grok's only its state so
-  far). With hooks, Claude Code's
+  can report its state, context usage and cost live. With hooks, Claude Code's
   and agy's file edits can also go through Cortland's approvals and changes
   pane. Installing hooks also installs the `cortland-panes`, `cortland-queue`
   and (unless you turn them off) `delegate` and `second-opinion` skills, and copies `cortland-ctl`

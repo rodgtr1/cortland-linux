@@ -6,5 +6,5 @@ TEMPLATE = app
 DESTDIR = $$OUT_PWD
 OBJECTS_DIR = obj/telemetry
 MOC_DIR = moc/telemetry
-HEADERS += ipcclient.h agentancestry.h telemetrycore.h ../src/grokpayload.h
-SOURCES += cortland-telemetry.cpp telemetrycore.cpp ipcclient.cpp agentancestry.cpp
+HEADERS += ipcclient.h agentancestry.h telemetrycore.h grokturn.h ../src/grokpayload.h
+SOURCES += cortland-telemetry.cpp telemetrycore.cpp grokturn.cpp ipcclient.cpp agentancestry.cpp

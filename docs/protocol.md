@@ -220,6 +220,7 @@ ignored. `null` counts as absent.
 | `telemetry` | string (a JSON document *encoded as a string*) | `report_telemetry` |
 | `log_path` | string | `report_telemetry`, `reset_telemetry` (Linux only) |
 | `agent` | string | `report_telemetry`, `reset_telemetry` (Linux only) |
+| `age_ms` | integer | `report_telemetry`, `reset_telemetry` (Linux only) |
 | `protocol_version` | integer | `agent_status` |
 | `url` | string | `extension_install` |
 | `id` | string | `extension_update` |
@@ -864,7 +865,8 @@ stdout, trimmed:
 | `pane_id` | string | **yes** | UUID. **The pane does not have to exist**, because it may still be starting up. |
 | `telemetry` | string | **yes** | A **JSON document encoded as a string**, containing a `TranscriptUsage` object. If it doesn't decode, the request is invalid. |
 | `log_path` | string | no | Linux only. The transcript the usage came from: the agent session the pane is in. |
-| `agent` | string | no | Linux only. `claude`, `codex` or `agy`: whose transcript `log_path` is. |
+| `agent` | string | no | Linux only. `claude`, `codex`, `agy` or `grok`: whose transcript `log_path` is. |
+| `age_ms` | integer | no | Linux only. How long ago the hook behind the report ran, for one sent late (Grok's, §7.6); 0 without it, at most 60000. A report older than the pane's latest report or reset gets `{"ok":true}` and changes nothing. One from before the pane's shell command finished keeps its usage and not its `log_path`. |
 
 `TranscriptUsage` uses Swift's default Codable form with **camelCase keys**.
 The `Int` keys are **required** when decoding, and the optional keys are
@@ -1546,7 +1548,7 @@ installer installs it. Before its own confirmation dialog for a dangerous
   agent inside another one (§5.3).
 - argv[1] selects the transcript parser (default `claude`). **[linux]** A Grok
   payload without `grok`, or `grok` with another agent's, exits silently
-  (§7.6). Grok has no parser yet, and no hook runs this for it.
+  (§7.6).
 - stdin (read only if it isn't a TTY) is the hook payload JSON. The transcript
   path is `transcript_path`, else `agent_transcript_path`, else agy's
   `transcriptPath`, with `~` expanded. If `hook_event_name` (agy:
@@ -1555,6 +1557,8 @@ installer installs it. Before its own confirmation dialog for a dangerous
   `{"action":"report_telemetry","pane_id":…,"telemetry":"<TranscriptUsage JSON>"}`.
   Otherwise, at SessionStart, it sends
   `{"action":"reset_telemetry","pane_id":…}`. Both are fire-and-forget.
+- **[linux]** For Grok's `Stop` it exits at once and a detached copy of it
+  reports, with `age_ms` (§7.6).
 
 ### 7.5 agy, Antigravity CLI (`~/.gemini/config/hooks.json`)
 
@@ -1668,7 +1672,34 @@ matcher or timeout:
 | `StopFailure` | `<bin>/cortland-agent-status done grok` | `done`, as for Claude Code |
 | `SessionEnd` | `<bin>/cortland-agent-status idle grok` | `idle` |
 
-There is no telemetry hook and no edit gate yet.
+`Stop` and `SessionStart` also run `<bin>/cortland-telemetry grok` (below).
+There is no edit gate yet.
+
+**Usage.** The transcript in the payload is the session's `updates.jsonl`, a
+JSON object per line at `params.update`, with `signals.json` beside it:
+
+- `sessionUpdate` `turn_completed` has one turn's `usage`, and the turns are
+  summed. `inputTokens` includes `cachedReadTokens`, and `outputTokens` the
+  reasoning. `costUsdTicks` is the cost, 10,000,000,000 to the dollar, sent as
+  `reportedCostUSD`.
+- `user_message_chunk` is a typed prompt, counted once for the chunks that share
+  a `_meta.promptIndex`. Its `_meta.modelId` is the model.
+- `signals.json` has the window, `contextWindowTokens`. The context's size is the
+  last turn's `totalTokens` if it took one model call (`modelCalls`), as
+  `contextTokensUsed` is wrong then. After several calls it's the larger of
+  `contextTokensUsed` and the latest `params._meta.totalTokens`.
+
+Grok writes the turn's line, and then `signals.json`, only after its `Stop` hooks
+have returned. So on a `Stop` whose `reason` is `end_turn` the helper exits at
+once and leaves a copy of itself, in a session of its own and with no file of the
+hook's open. The copy waits for the `turn_completed` whose `prompt_id` is the
+payload's `promptId`, then for a newer `signals.json`, and reports what is there
+once they've come, or just before it is 5 s old, when it ends whatever happens.
+Its report carries `age_ms`, so Cortland drops it when the pane has since had a
+later turn's or another session's (§3.24). Any other `reason`, and a subagent's
+`Stop` or `SessionStart`, report nothing. `SessionStart` reports at once: the
+transcript of a resumed session (`source` `load`), or a reset for a new one,
+whose payload names none.
 
 **Which hook speaks.** Grok also runs the hooks in `~/.claude/settings.json`, so
 someone with both integrations has two Cortland hooks for each event. Only the
