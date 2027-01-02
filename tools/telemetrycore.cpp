@@ -156,9 +156,8 @@ void TranscriptAggregator::addLine(QByteArrayView line) {
     if (m_agent == Agent::Grok) {
         // Most lines are pieces of an answer, which count for nothing, so only
         // those that can matter are parsed.
-        const bool turn = line.contains("\"turn_completed\"");  // has a totalTokens of its own
-        if (!turn && line.contains("\"totalTokens\"") && line.trimmed().endsWith('}')) m_grokSizeLine = line.toByteArray();
-        if (!turn && !line.contains("\"user_message_chunk\"")) return;
+        if (!line.contains("\"totalTokens\"") && !line.contains("\"turn_completed\"") && !line.contains("\"user_message_chunk\""))
+            return;
     }
     // A live transcript is appended to while it is read, so a half-written or
     // malformed line is skipped rather than failing the whole parse.
@@ -341,7 +340,12 @@ void TranscriptAggregator::addAgy(const QJsonObject& object) {
 }
 
 void TranscriptAggregator::addGrok(const QJsonObject& object) {
-    const QJsonObject update = object.value("params").toObject().value("update").toObject();
+    const QJsonObject params = object.value("params").toObject();
+    // Any line can say how full the context is. A totalTokens elsewhere in one
+    // is something else: a turn's sum, a tool's output.
+    if (const QJsonValue size = params.value("_meta").toObject().value("totalTokens"); size.isDouble())
+        m_grokContext = toCount(size);
+    const QJsonObject update = params.value("update").toObject();
     const QString kind = update.value("sessionUpdate").toString();
     if (kind == QLatin1StringView("user_message_chunk")) {
         const QJsonObject meta = update.value("_meta").toObject();
@@ -356,8 +360,6 @@ void TranscriptAggregator::addGrok(const QJsonObject& object) {
     }
     if (kind != QLatin1StringView("turn_completed")) return;
     m_grokPrompt.reset();
-    if (object.value("params").toObject().value("_meta").toObject().contains("totalTokens"))
-        m_grokSizeLine = QJsonDocument(object).toJson(QJsonDocument::Compact);
     if (const auto id = stringValue(update.value("prompt_id"))) m_grokTurns.insert(*id);
     if (!update.value("usage").isObject()) return;
     // One turn's usage, however many model calls it took. inputTokens includes
@@ -417,10 +419,7 @@ TranscriptUsage TranscriptAggregator::result() const {
         if (m_grokLastCalls == 1) {
             result.contextTokens = m_grokLastTotal;
         } else {
-            const QJsonObject line = QJsonDocument::fromJson(m_grokSizeLine).object();
-            result.contextTokens =
-                std::max(toCount(m_grokSignals.value("contextTokensUsed")),
-                         toCount(line.value("params").toObject().value("_meta").toObject().value("totalTokens")));
+            result.contextTokens = std::max(toCount(m_grokSignals.value("contextTokensUsed")), m_grokContext);
         }
         break;
     }

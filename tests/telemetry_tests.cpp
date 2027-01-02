@@ -482,6 +482,11 @@ private slots:
         QCOMPARE(context(grokAnswer(18000) + many, 19195), 19195);
         QCOMPARE(context(grokAnswer(21000) + many, 19195), 21000);
         QCOMPARE(context(grokAnswer(90000) + grokAnswer(21000) + many, 0), 21000);  // the last, as after a compaction
+        // A totalTokens that isn't the line's own context size.
+        const QByteArray tool = "{\"params\":{\"update\":{\"sessionUpdate\":\"tool_call_update\",\"_meta\":{\"totalTokens\":5},"
+                                "\"rawOutput\":{\"totalTokens\":99999}}}}\n";
+        QCOMPARE(context(grokAnswer(21000) + tool + many, 19195), 21000);
+        QCOMPARE(context(grokAnswer(21000) + many + tool, 0), 21000);
         // Only the last turn decides.
         QCOMPARE(context(many + one, 1274), 20030);
         QCOMPARE(context(one + many, 19195), 19195);
@@ -492,7 +497,10 @@ private slots:
         const QByteArray log = grokPrompt(0) + grokAnswer(900) + turn;
         const TranscriptUsage whole = aggregate(Agent::Grok, log);
         QCOMPARE(aggregate(Agent::Grok, log + next.chopped(20)), whole);
-        QCOMPARE(aggregate(Agent::Grok, log + grokAnswer(950).chopped(20)), whole);
+        QCOMPARE(whole.contextTokens, 900);
+        for (int cut : {2, 3, 20})  // the first two still end in a brace
+            QCOMPARE(aggregate(Agent::Grok, log + grokAnswer(950).chopped(cut)), whole);
+        QCOMPARE(aggregate(Agent::Grok, log + grokAnswer(950).chopped(1)).contextTokens, 950);
         QCOMPARE(aggregate(Agent::Grok, log + next.chopped(1)).outputTokens, 14);  // only its newline is missing
     }
 

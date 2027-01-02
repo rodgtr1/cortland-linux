@@ -130,14 +130,14 @@ private:
     QHash<qint64, AgyStepUsage> m_agyStepUsage;
     // Grok: the prompts whose turns were counted, the prompt being read (one
     // can come in several chunks), the turns' cost, the last turn's calls and
-    // tokens, and the last line that has a context size.
+    // tokens, and the latest context size a line gave.
     QSet<QString> m_grokTurns;
     std::optional<qint64> m_grokPrompt;
     double m_grokTicks = 0;
     bool m_grokSawCost = false;
     qint64 m_grokLastCalls = 0;
     qint64 m_grokLastTotal = 0;
-    QByteArray m_grokSizeLine;
+    qint64 m_grokContext = 0;
     QJsonObject m_grokSignals;
 };
 
