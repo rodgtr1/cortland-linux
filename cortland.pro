@@ -98,7 +98,7 @@ HEADERS += \
     src/markdowntext.h \
     src/sessionstore.h \
     src/sandbox.h \
-    src/sandboxsessions.h src/codexsandbox.h src/agysandbox.h src/privatefiles.h \
+    src/sandboxsessions.h src/codexsandbox.h src/agysandbox.h src/groksandbox.h src/privatefiles.h \
     src/shellintegration.h \
     src/keymap.h \
     src/notifier.h \
@@ -210,7 +210,7 @@ SOURCES += \
     src/markdowntext.cpp \
     src/sessionstore.cpp \
     src/sandbox.cpp \
-    src/sandboxsessions.cpp src/codexsandbox.cpp src/agysandbox.cpp src/privatefiles.cpp \
+    src/sandboxsessions.cpp src/codexsandbox.cpp src/agysandbox.cpp src/groksandbox.cpp src/privatefiles.cpp \
     src/shellintegration.cpp \
     src/keymap.cpp \
     src/notifier.cpp \

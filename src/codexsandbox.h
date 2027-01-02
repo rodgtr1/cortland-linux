@@ -42,6 +42,12 @@ struct MountPoint {
 QString workspaceFolder(const QString& base, const QString& root);
 QString codexFolder(const QString& base, const QString& root);
 
+// Whose folder that is, from the note Cortland keeps beside what a sandbox can write.
+std::optional<Workspace> workspaceOf(const QString& folder);
+// A file of the person's own, as a login; a link is followed. `gone` is set only
+// when it surely isn't there.
+QByteArray readOwnFile(const QString& path, bool* gone = nullptr);
+
 // Moves what a sandbox put where a mount in `inside` goes, and that can't take
 // it, out of the way, into `folder`: a link, or a file for a folder. bwrap
 // wouldn't start.

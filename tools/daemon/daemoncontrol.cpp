@@ -2,6 +2,7 @@
 #include "daemonqueue_p.h"
 #include "proof.h"
 #include "agysandbox.h"
+#include "groksandbox.h"
 #include "keptproof.h"
 
 #include "riskalarm.h"
@@ -1850,9 +1851,12 @@ void DaemonServer::handleControlRequest(IpcConnection* conn, const QByteArray& l
             // The agent has exited since: it's in no session any more.
             if (askedAt < s->commandOverAtMs) logPath.clear();
         }
-        // As it is in the sandbox; agy's folder there is another one here.
-        if (s && s->isSandboxed() && logPath.size() <= 4096)
-            logPath = agysandbox::outsidePath(panelaunch::sandboxAgentsBase(), {QDir::homePath(), s->sandboxRoot()}, logPath);
+        // As it is in the sandbox; agy's and Grok's folders there are others here.
+        if (s && s->isSandboxed() && logPath.size() <= 4096) {
+            const codexsandbox::Workspace w{QDir::homePath(), s->sandboxRoot()};
+            logPath = agysandbox::outsidePath(panelaunch::sandboxAgentsBase(), w, logPath);
+            logPath = groksandbox::outsidePath(panelaunch::sandboxAgentsBase(), w, logPath);
+        }
         if (s) {
             if (!logPath.isEmpty() && logPath.size() <= 4096) s->logPath = logPath;
             else if (action == QLatin1String("reset_telemetry")) s->logPath.clear();

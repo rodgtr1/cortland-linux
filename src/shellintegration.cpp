@@ -37,6 +37,26 @@ __cortland_agy_elsewhere() {
 }
 )SH";
 
+// The same for a Grok conversation, which never has a link outside
+// (groksandbox.h).
+const char* kGrokElsewhere = R"SH(
+__cortland_grok_elsewhere() {
+    local arg prev="" id="" states log root
+    for arg in "$@"; do
+        case "$prev" in --resume|-r) id="$arg" ;; esac
+        case "$arg" in --resume=*) id="${arg#*=}" ;; esac
+        prev="$arg"
+    done
+    case "$id" in ""|*[!0-9a-f-]*) return 1 ;; esac
+    states="$HOME/.local/state/cortland/sandbox-agents"
+    log="$(command find "$states" -mindepth 7 -maxdepth 7 -type f -path "*/grok/.grok/sessions/*/$id/updates.jsonl" 2>/dev/null | command head -n 1)"
+    [ -n "$log" ] || return 1
+    [ -z "$(command find "$HOME/.grok/sessions" -mindepth 2 -maxdepth 2 -name "$id" 2>/dev/null)" ] || return 1
+    root="$(command sed -n 's/^ *"root": "\(.*\)",\{0,1\}$/\1/p' "${log%/grok/.grok/*}/workspace.json" 2>/dev/null)"
+    printf '%s\n' "This Grok conversation was begun in a sandboxed pane of ${root:-another workspace}, and can only be resumed in one. Open a sandboxed pane there and run this again." >&2
+}
+)SH";
+
 // Whether Cortland's edit gate will ask in Grok's place (grokgate.h). The helper
 // that Grok's hook names is the one that says so; one that's gone, or too old to
 // know the question, doesn't.
@@ -168,6 +188,7 @@ agy() {
 # inside another Grok. Keep the list of subcommands the same in kGrokShim.
 grok() {
     local arg mode
+    __cortland_grok_elsewhere "$@" && return 1
     case "${1-}" in
         agent|clone|completions|dashboard|doctor|du|disk-usage|export|help|inspect|leader|login|logout|mcp|memory|models|plugin|sessions|setup|trace|update|usage|version|v|worker|worktree|wrap)
             command grok "$@"; return ;;
@@ -459,6 +480,7 @@ esac
 
 // The same rules as the grok() wrapper's (kWrappers).
 const char* kGrokShim = R"SH(
+__cortland_grok_elsewhere "$@" && exit 1
 case "${1-}" in
     agent|clone|completions|dashboard|doctor|du|disk-usage|export|help|inspect|leader|login|logout|mcp|memory|models|plugin|sessions|setup|trace|update|usage|version|v|worker|worktree|wrap)
         exec grok "$@" ;;
@@ -670,15 +692,15 @@ QString shimDirectory() { return baseDirectory() + QStringLiteral("/shims"); }
 QString agentsDirectory() { return baseDirectory() + QStringLiteral("/agents"); }
 
 QString bashScript() {
-    QString out = QString::fromUtf8(kBash) + QString::fromUtf8(kAgyElsewhere) + QString::fromUtf8(kGrokGate) +
-                  QString::fromUtf8(kWrappers);
+    QString out = QString::fromUtf8(kBash) + QString::fromUtf8(kAgyElsewhere) + QString::fromUtf8(kGrokElsewhere) +
+                  QString::fromUtf8(kGrokGate) + QString::fromUtf8(kWrappers);
     if (g_remoteManagedMode) out += QString::fromUtf8(kRemotePathPrepend);
     return out;
 }
 
 QString zshScript() {
-    QString out = QString::fromUtf8(kZsh) + QString::fromUtf8(kAgyElsewhere) + QString::fromUtf8(kGrokGate) +
-                  QString::fromUtf8(kWrappers);
+    QString out = QString::fromUtf8(kZsh) + QString::fromUtf8(kAgyElsewhere) + QString::fromUtf8(kGrokElsewhere) +
+                  QString::fromUtf8(kGrokGate) + QString::fromUtf8(kWrappers);
     if (g_remoteManagedMode) out += QString::fromUtf8(kRemotePathPrepend);
     return out;
 }
@@ -695,7 +717,7 @@ void install() {
     writeFile(shimDirectory() + "/codex", shim("codex", g_remoteManagedMode ? QByteArray(kCodexProof) + kCodexRemoteShim
                                                                : QByteArray(kCodexShim) + kCodexProof + kCodexShimRun), true);
     writeFile(shimDirectory() + "/agy", shim("agy", QByteArray(kAgyElsewhere) + kAgyShim), true);
-    writeFile(shimDirectory() + "/grok", shim("grok", QByteArray(kGrokGate) + kGrokShim), true);
+    writeFile(shimDirectory() + "/grok", shim("grok", QByteArray(kGrokElsewhere) + kGrokGate + kGrokShim), true);
     if (g_remoteManagedMode && !g_remoteHelperDir.isEmpty()) {
         QDir().mkpath(agentsDirectory());
         writeFile(agentsDirectory() + QStringLiteral("/claude-settings.json"),

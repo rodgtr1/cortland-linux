@@ -669,7 +669,6 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
     // (queue::privilegedTrusted): the file may have come with a pull.
     QString refused = sandboxAllowError(item);
     if (refused.isEmpty()) queue::privilegedTrusted(queue::TrustStore(), root, item, &refused);
-    if (refused.isEmpty()) refused = queueSandboxAgentError(item);
     if (!refused.isEmpty()) {
         QueueRunner& run = m_queues[root];
         run.starting.remove(item.id);
@@ -773,8 +772,6 @@ void DaemonServer::queueStart(const QString& root, const queue::Item& item, cons
             const bool opensTab = splitFrom.isEmpty();
             const QStringList argv = queue::workerArgv(item, m_config->queueWorker());
             if (argv.isEmpty()) return giveUp(QStringLiteral("no worker command (set worker: or [queue] worker)"));
-            // Again: [queue] worker may have changed while it was starting.
-            if (const QString why = queue::sandboxAgentError(item.sandbox, {argv}); !why.isEmpty()) return giveUp(why);
 
             queue::Item planned = item;
             planned.branch = branch;
@@ -2103,10 +2100,12 @@ QString DaemonServer::queueResumeError(const QString& root, const queue::Item& i
     if (const QString why = queue::resumeBlocker(judged, !it.worktree.isEmpty() && QFileInfo(it.worktree).isDir());
         !why.isEmpty())
         return why;
-    // The agent it was, whatever its worker command is now.
-    if (const QString why = queue::sandboxAgentError(it.sandbox, {queue::resumeArgv({}, it.workerConversation, {})});
-        !why.isEmpty())
-        return QStringLiteral("%1's worker can't be resumed: %2").arg(it.id, why);
+    // Grok's are where they were begun, in a sandbox or not (groksandbox.h).
+    if (it.workerConversation.startsWith(QLatin1String("grok:")) && it.sandbox == it.workerWorkspace.isEmpty())
+        return it.sandbox ? QStringLiteral("%1's worker can't be resumed: its Grok conversation was begun without a sandbox, and isn't "
+                                           "there inside one. Turn off this item's sandbox, or retry it").arg(it.id)
+                          : QStringLiteral("%1's worker can't be resumed: its Grok conversation was begun in a sandboxed pane, and can only "
+                                           "be resumed in one. Turn on this item's sandbox, or retry it").arg(it.id);
     if (m_tasks.contains(it.task)) {
         if (m_tasks.value(it.task).done) return QStringLiteral("%1's task %2 is finished: retry it instead").arg(it.id, it.task);
     } else if (!QFileInfo::exists(QDir(taskboard::tasksDir(root, root)).filePath(it.task + QStringLiteral(".md")))) {

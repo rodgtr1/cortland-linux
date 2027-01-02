@@ -14,6 +14,7 @@
 #include "queuecandidate.h"
 #include "riskalarm.h"
 #include "agysandbox.h"
+#include "groksandbox.h"
 #include "codexsandbox.h"
 #include "sandboxsessions.h"
 #include "turncoordinator.h"
@@ -595,20 +596,25 @@ DaemonServer::DaemonServer(const QString& socketPath, int idleTimeoutMs, qsizety
     });
     m_proofDirTimer.start();
     // Of the panes that ended while no cortlandd ran, and the login's copies.
-    m_codexLogin = new CodexLogin(panelaunch::sandboxAgentsBase(), QDir::homePath(),
-        [this] {
-            return std::any_of(m_sessions.cbegin(), m_sessions.cend(), [](const DaemonSession* s) {
-                return s->isSandboxed() && !s->exited && codexsandbox::used(panelaunch::sandboxAgentsBase(), s->sandboxRoot());
+    // Whether a sandbox runs that an agent was used in, by codexsandbox::used or the like.
+    const auto neededBy = [this](bool (*used)(const QString&, const QString&)) {
+        return [this, used] {
+            return std::any_of(m_sessions.cbegin(), m_sessions.cend(), [used](const DaemonSession* s) {
+                return s->isSandboxed() && !s->exited && used(panelaunch::sandboxAgentsBase(), s->sandboxRoot());
             });
-        },
-        [this] {
-            if (m_windowEnv.isEmpty()) return QProcessEnvironment::systemEnvironment();
-            QProcessEnvironment env;
-            for (const QString& e : std::as_const(m_windowEnv))
-                env.insert(e.section(QLatin1Char('='), 0, 0), e.section(QLatin1Char('='), 1));
-            return env;
-        }, this);
-    connect(m_codexLogin, &CodexLogin::log, this, [](const QString& m) { logMessage(QStringLiteral("cortlandd"), m); });
+        };
+    };
+    const auto windowEnvironment = [this] {
+        if (m_windowEnv.isEmpty()) return QProcessEnvironment::systemEnvironment();
+        QProcessEnvironment env;
+        for (const QString& e : std::as_const(m_windowEnv))
+            env.insert(e.section(QLatin1Char('='), 0, 0), e.section(QLatin1Char('='), 1));
+        return env;
+    };
+    m_codexLogin = new CodexLogin(panelaunch::sandboxAgentsBase(), QDir::homePath(), neededBy(&codexsandbox::used), windowEnvironment, this);
+    m_grokLogin = new GrokLogin(panelaunch::sandboxAgentsBase(), QDir::homePath(), neededBy(&groksandbox::used), windowEnvironment, this);
+    for (LoginRenewal* login : std::initializer_list<LoginRenewal*>{m_codexLogin, m_grokLogin})
+        connect(login, &LoginRenewal::log, this, [](const QString& m) { logMessage(QStringLiteral("cortlandd"), m); });
     // agy's: at once, for what a crash left; then the login when its folder
     // changes, and both every minute.
     const auto refreshAgy = [this] {
@@ -1998,6 +2004,7 @@ void DaemonServer::tidyProofDirs() {
     for (const DaemonSession* s : std::as_const(m_sessions))
         if (s->isSandboxed() && !s->exited) roots << s->sandboxRoot();
     codexsandbox::tidy(panelaunch::sandboxAgentsBase(), roots);
+    groksandbox::tidy(panelaunch::sandboxAgentsBase(), roots);
 }
 
 void DaemonServer::publishConversations(const DaemonSession* s, bool closing) {

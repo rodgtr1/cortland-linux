@@ -369,6 +369,29 @@ namespace {
 // Grok's log, in the session's own folder.
 const QString kGrokLog = QStringLiteral("/updates.jsonl");
 
+// The part of `path` that is the sessions folder of a workspace's sandboxed
+// Grok, <sandboxes>/<workspace>/grok/.grok/sessions (groksandbox.h); empty for
+// any other.
+QString sandboxGrokRoot(const QString& path) {
+    static const QRegularExpression root(QStringLiteral("\\A.*?/sandbox-agents/[^/]+/grok/\\.grok/sessions(?=/|\\z)"));
+    return root.match(path).captured(0);
+}
+
+// Whether `path` is a plain file that no link under `root` leads to. What a
+// sandbox wrote is read only where it is: not through a link in it, nor from a
+// pipe, which could keep a reader waiting.
+bool isPlainUnder(const QString& root, const QString& path) {
+    const QFileInfo f(path);
+    return f.isFile() && f.canonicalFilePath() == QFileInfo(root).canonicalFilePath() + path.mid(root.size());
+}
+
+// Whether a file of a Grok session can be read: in a sandbox's folder, only as
+// above, from the workspace's own folder down.
+bool isGrokFile(const QString& path) {
+    const QString root = sandboxGrokRoot(path);
+    return root.isEmpty() ? QFileInfo(path).isFile() : isPlainUnder(root.section(QLatin1Char('/'), 0, -4), path);
+}
+
 // What the summary.json beside a Grok log says of the session; empty fields
 // when it's missing, broken, or doesn't say.
 struct GrokSummary {
@@ -385,7 +408,7 @@ GrokSummary grokSummary(const QString& logPath) {
     // Only the plain file Grok writes: a link leads elsewhere, and a pipe
     // would keep the reader waiting.
     QFile f(path);
-    if (const QFileInfo info(path); !info.isFile() || info.isSymLink() || !f.open(QIODevice::ReadOnly)) return {};
+    if (const QFileInfo info(path); !isGrokFile(path) || info.isSymLink() || !f.open(QIODevice::ReadOnly)) return {};
     const QJsonObject o = QJsonDocument::fromJson(f.read(scanner::kMaxBytesPerLine)).object();
     const QJsonObject info = o.value(QLatin1String("info")).toObject();
     GrokSummary s{info.value(QLatin1String("id")).toString(), info.value(QLatin1String("cwd")).toString(),
@@ -412,7 +435,7 @@ QString grokParentLog(const QString& logPath) {
         const QString dir = root + QLatin1Char('/') + folder + QLatin1Char('/');
         for (const QString& id : QDir(dir).entryList(folders, QDir::Name)) {
             QFile f(dir + id + meta);
-            if (!QFileInfo(f).isFile() || !f.open(QIODevice::ReadOnly)) continue;
+            if (!isGrokFile(f.fileName()) || !f.open(QIODevice::ReadOnly)) continue;
             // One copied along with a session names the first.
             const QString parent = QJsonDocument::fromJson(f.read(scanner::kMaxBytesPerLine)).object()
                                        .value(QLatin1String("parent_session_id")).toString();
@@ -423,7 +446,8 @@ QString grokParentLog(const QString& logPath) {
 }
 
 QString grokSessionId(const QString& logPath, const GrokSummary& summary) {
-    return summary.id.isEmpty() ? logPath.section(QLatin1Char('/'), -2, -2) : summary.id;
+    // A sandbox could write another's there: its folder has the name it's found by.
+    return summary.id.isEmpty() || !sandboxGrokRoot(logPath).isEmpty() ? logPath.section(QLatin1Char('/'), -2, -2) : summary.id;
 }
 
 // The session that a subagent's belongs to: its parent's, or that one's if it is
@@ -453,22 +477,29 @@ QStringList sandboxAgyRoots(const QString& sandboxes) {
     return out;
 }
 
-// The workspace whose sandboxes have agy's folder `root`, from the note
-// Cortland keeps where they can't write.
+// The workspace whose sandboxes have agy's folder `root`, or Grok's sessions in
+// it, from the note Cortland keeps where they can't write.
 QString sandboxWorkspace(const QString& root) {
-    QFile f(root.section(QLatin1Char('/'), 0, -5) + QStringLiteral("/workspace.json"));
+    const int below = root.endsWith(QLatin1String("/grok/.grok/sessions")) ? -4 : -5;
+    QFile f(root.section(QLatin1Char('/'), 0, below) + QStringLiteral("/workspace.json"));
     if (!f.open(QIODevice::ReadOnly)) return {};
     return QJsonDocument::fromJson(f.read(64 * 1024)).object().value(QLatin1String("root")).toString();
 }
 
 bool isSandboxAgyRoot(const QString& root) { return root.section(QLatin1Char('/'), -4, -4) == QLatin1String("agy"); }
 
-// What a sandbox wrote is read only where it is: not through a link in it, nor
-// from anything but a plain file, which could keep a reader waiting.
-bool isPlainFile(const QString& path) {
-    const QFileInfo f(path);
-    return f.isFile() && f.canonicalFilePath() == QFileInfo(path.section(kSandboxAgyRoot, 0, 0)).canonicalFilePath() +
-                                                       path.mid(path.indexOf(kSandboxAgyRoot));
+bool isPlainFile(const QString& path) { return isPlainUnder(path.section(kSandboxAgyRoot, 0, 0), path); }
+
+// <sandboxes>/<workspace>/grok/.grok/sessions
+QStringList sandboxGrokRoots(const QString& sandboxes) {
+    QStringList out;
+    if (sandboxes.isEmpty()) return out;
+    for (const QString& workspace : QDir(sandboxes).entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDir::Name)) {
+        const QString grok = sandboxes + QLatin1Char('/') + workspace + QStringLiteral("/grok/.grok");
+        if (const QFileInfo sessions(grok + QStringLiteral("/sessions")); sessions.isDir() && !sessions.isSymLink())
+            out << sessions.filePath();
+    }
+    return out;
 }
 
 } // namespace
@@ -486,6 +517,15 @@ std::optional<Agent> agentForLog(const QString& path, const Roots& roots) {
     const QString dir = QFileInfo(file.absolutePath()).canonicalFilePath();
     if (dir.isEmpty()) return std::nullopt;
     const QString resolved = file.exists() ? file.canonicalFilePath() : dir + QLatin1Char('/') + file.fileName();
+    // In a sandbox's folder, a link in it is no way to any log.
+    for (const QString& root : sandboxGrokRoots(roots.agySandboxes)) {
+        const QString clean = QDir::cleanPath(path);
+        if (!clean.startsWith(root + QLatin1Char('/')) && !resolved.startsWith(QFileInfo(root).canonicalFilePath() + QLatin1Char('/')))
+            continue;
+        const QString real = QFileInfo(root).canonicalFilePath() + QLatin1Char('/');
+        const QString rest = clean.startsWith(root + QLatin1Char('/')) ? clean.mid(root.size() + 1) : clean.mid(real.size());
+        return resolved == real + rest && resolved.endsWith(kGrokLog) ? std::optional(Agent::Grok) : std::nullopt;
+    }
     const std::pair<QString, Agent> all[] = {{roots.claudeProjects, Agent::Claude},
                                              {roots.codexSessions, Agent::Codex},
                                              {roots.agyRoot, Agent::Agy},
@@ -1116,7 +1156,10 @@ std::optional<Record> parseGrokSession(const QString& path) {
     if (session.isEmpty()) return std::nullopt;
     if (summary.created.isValid()) timestamp = summary.created;
     if (!timestamp.isValid()) timestamp = fileModificationDate(path);
-    Record r = makeRecord(Agent::Grok, summary.cwd, session, id, timestamp, title, summary.title, path, isRoot);
+    // A sandbox's are its workspace's, wherever it says it was.
+    const QString sandbox = sandboxGrokRoot(path);
+    const QString cwd = sandbox.isEmpty() ? summary.cwd : sandboxWorkspace(sandbox);
+    Record r = makeRecord(Agent::Grok, cwd, session, id, timestamp, title, summary.title, path, isRoot);
     if (!isRoot) return r;  // its prompts are the agent's
     findLastPrompt(r);
     if (!r.lastActivity.isValid()) r.lastActivity = summary.lastActive;
@@ -1174,6 +1217,13 @@ QList<DiscoveredLog> discoverLogs(const Roots& roots) {
                 if (const QString p = dir + QLatin1Char('/') + id + kGrokLog; QFileInfo(p).isFile()) logs.append({p, Agent::Grok});
         }
     }
+    for (const QString& root : sandboxGrokRoots(roots.agySandboxes)) {
+        for (const QString& folder : visibleEntries(root, QDir::Dirs | QDir::NoSymLinks)) {
+            const QString dir = root + QLatin1Char('/') + folder;
+            for (const QString& id : visibleEntries(dir, QDir::Dirs | QDir::NoSymLinks))
+                if (const QString p = dir + QLatin1Char('/') + id + kGrokLog; isGrokFile(p)) logs.append({p, Agent::Grok});
+        }
+    }
     return logs;
 }
 
@@ -1188,7 +1238,7 @@ HeldLog findConversation(const QString& conversation, const Roots& roots) {
     QStringList under;
     if (agent == Agent::Claude) under << roots.claudeProjects;
     else if (agent == Agent::Codex) under << roots.codexSessions;
-    else if (agent == Agent::Grok) under << roots.grokSessions;
+    else if (agent == Agent::Grok) under << roots.grokSessions << sandboxGrokRoots(roots.agySandboxes);
     else under << roots.agyRoot << sandboxAgyRoots(roots.agySandboxes);
     for (const scanner::DiscoveredLog& log : scanner::discoverLogs(roots)) {
         if (log.agent != agent) continue;
@@ -1219,7 +1269,10 @@ QString conversationFolder(const HeldLog& log) {
         const qsizetype at = log.logPath.indexOf(kSandboxAgyRoot + QStringLiteral("/brain/"));
         return at < 0 ? QString() : sandboxWorkspace(log.logPath.left(at + kSandboxAgyRoot.size()));
     }
-    if (log.agent == Agent::Grok) return grokSummary(log.logPath).cwd;
+    if (log.agent == Agent::Grok) {
+        const QString root = sandboxGrokRoot(log.logPath);
+        return root.isEmpty() ? grokSummary(log.logPath).cwd : sandboxWorkspace(root);
+    }
     QString cwd;
     int lines = 0;
     forEachLine(log.path(), scanner::kMaxBytesPerLine, [&](const QByteArray& line, qint64, bool) {

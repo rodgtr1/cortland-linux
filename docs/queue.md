@@ -107,16 +107,11 @@ All four ways end up as the same file. Every new item is a **draft**, except
    it's yours. A `sandbox_allow` path that is, or links to, `/` or your home
    is refused.
 
-   **Grok needs the sandbox off.** Cortland's sandbox doesn't carry Grok's
-   login yet. So an item whose sandbox is on can't be marked ready (or
-   retried) while its worker or reviewer, its own or `[queue]`'s, runs
-   `grok`: "Grok can't run in Cortland's sandbox yet: turn off this item's
-   sandbox, or choose another agent". One that is ready already goes back to a
-   draft with that reason instead of starting, and its gone worker isn't
-   resumed. If only the reviewer became Grok once the item was running, no
-   reviewer starts and it's yours, saying why. Cortland never turns a sandbox
-   off by itself. With `sandbox: false`, Grok works, asks, reports and reviews
-   like any other agent.
+   **Grok in the sandbox.** Grok works, asks, reports and reviews sandboxed like
+   any other agent (README, "Sandboxed panes"). Its conversations stay where they
+   were begun: a worker that ran sandboxed is resumed only while its item's
+   sandbox is on, and one that ran without only while it's off. Otherwise Resume
+   and Send back say so, and Retry starts a new one.
 
 ## Which queue
 
@@ -362,8 +357,7 @@ cortland-ctl queue propose --file plan.md     # or - for stdin; one item or stac
   click Add. A command that isn't one of them (say `sh -c … --model opus`) is
   never preselected and is never shortened: its chip, its tooltip and the
   track's line under each station show the whole command, so it can't pass
-  for one of Cortland's, and it runs only if you click it. Grok isn't one of
-  the choices yet, as most items are sandboxed. Review mode and
+  for one of Cortland's, and it runs only if you click it. Review mode and
   sandbox (on unless you turn it off) are chosen there too.
 - **How hands-off**, one choice that sets several fields at once:
   - *Check each step* (`check`): `review: suggest`, `after_mode: accept`.
@@ -2527,8 +2521,7 @@ How it works:
   moves there). It gets `<cortland from="the person" task=… queue="<id>"
   kind="draft">` with the answers so far and the question. Otherwise
   Cortland opens a new agent pane below the worker's: `[queue] worker` (not
-  the item's `worker:`; refused when it's Grok, as a drafter always runs
-  sandboxed), sandboxed, in the item's worktree, as a worker of the
+  the item's `worker:`), sandboxed, in the item's worktree, as a worker of the
   item's task (role `drafter`). Its brief, `.cortland/queue/reports/<id>.draft/brief.md`
   (read-only in its sandbox), holds the stack's intro, the item's spec, the
   earlier phases' specs and reports, the answers so far, and the whole
@@ -2613,7 +2606,8 @@ worker's session is gone: …"), and Retry starts over on a fresh branch, or
   the queue's tab, launched with its worker command's resume (`claude … --resume
   <id>`, `codex … resume <id>`, `agy … --conversation <id>`, `grok … --resume
   <id>`) in the item's
-  worktree and branch, sandboxed as before. The first thing it reads:
+  worktree and branch, sandboxed as before. (Refused for a Grok worker whose
+  item's sandbox was turned on or off since.) The first thing it reads:
   "Cortland restarted and your session ended. Carry on where you left off:
   queue item <id>, "<title>". Report with cortland-ctl report when done."
   After a timeout it reads instead "You were stopped at the queue's time limit

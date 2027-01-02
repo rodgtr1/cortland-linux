@@ -96,8 +96,9 @@ and building from source.
   panes aren't sandboxed unless you set `[sandbox] enabled = true`; queue
   workers are by default. What a sandboxed pane can still reach:
   - **Agents' own folders** (`~/.claude`, `~/.codex`, and the like), with
-    their logins (Codex's without the part that can renew it). Claude Code, Pi,
-    Codex and Antigravity's `agy` see only this project's conversations there
+    their logins (Codex's and Grok's without the part that can renew them).
+    Claude Code, Pi, Codex, Grok and Antigravity's `agy` see only this project's
+    conversations there
     (see below). What can still be read: the old Gemini CLI's own files,
     conversations included (all of `~/.gemini` but Antigravity's folders); a few
     files that name your other projects without their content (Codex's
@@ -212,10 +213,31 @@ and building from source.
   - **Deleting one outside** (`agy conversations clean`) removes only the link,
     which comes back. Delete it in a sandboxed pane of the workspace.
 
+  xAI's Grok keeps every project's conversations, its memory and the login in
+  `~/.grok`. So the sandboxed panes of a workspace share a folder of their own in
+  its place, under `~/.local/state/cortland/sandbox-agents` too:
+  - **Conversations begun in a sandboxed pane** stay in that folder. Session
+    Recall finds them, and any sandboxed pane of the workspace can resume them.
+    An ordinary pane can't: Session Recall and `grok --resume <id>` then say
+    which workspace's sandboxed pane to use. Conversations begun in ordinary
+    panes, and Grok's memory, aren't visible inside.
+  - **Your settings** (`config.toml`, trusted folders, hooks, skills, commands,
+    plugins, MCP servers, and scripts right in `~/.grok`) are there, read-only.
+    One you don't have is there empty, so a sandbox can't make its own. What you
+    change inside, such as trusting a folder or adding a plugin, isn't kept.
+  - **Your login** is copied in without its refresh token, and never out. Grok's
+    lasts six hours. Shortly before it ends, if a sandboxed pane uses Grok,
+    Cortland runs your own `grok models` in the background, outside the sandbox
+    and away from any project, to renew it. After three failures it stops trying
+    until the login changes. Grok inside then says it isn't signed in: use Grok
+    once in an ordinary pane, and it carries on. Signing out outside removes the
+    copies. A login file Cortland can't read, or whose format it doesn't know,
+    isn't copied, and the pane says so.
+
   Name a hidden folder in `extra_ro` or `extra_rw` to open it, for example
   `~/.claude/projects`, `~/.claude/plans`, `~/.claude/history.jsonl` or
-  `~/.codex/sessions`; naming `~/.claude` isn't enough. Naming `~/.codex` in
-  `extra_rw` gives sandboxed panes the real one, with everything in it.
+  `~/.codex/sessions`; naming `~/.claude` isn't enough. Naming `~/.codex` or
+  `~/.grok` in `extra_rw` gives sandboxed panes the real one, with everything in it.
 
   One more limit: the read-only settings files sit in folders the sandbox can
   write to (`.git`, `~/.claude`, `~/.gemini`, and the like), and each is kept
@@ -340,7 +362,7 @@ List as few as you can, and avoid wide wildcards such as `*.googleapis.com`.
 those variables get nothing. A proxy your own network needs isn't supported, and
 proof screenshots of a site the agent serves aren't taken.
 
-Hosts each agent needs, with all four using the proxy:
+Hosts each agent needs. All use the proxy; Grok's row hasn't been tried with it yet:
 
 | Agent | To work | To sign in | Optional |
 |---|---|---|---|
@@ -348,6 +370,7 @@ Hosts each agent needs, with all four using the proxy:
 | Codex, ChatGPT login | `chatgpt.com`, `auth.openai.com` (renews the login) | `auth.openai.com` | `ab.chatgpt.com` (metrics) |
 | Codex, API key | `api.openai.com` | | |
 | Antigravity (`agy`), personal account | `daily-cloudcode-pa.googleapis.com`, `www.googleapis.com`, `oauth2.googleapis.com` (renews the login) | `accounts.google.com`, `antigravity.google` | `aicode.googleapis.com` |
+| Grok | `cli-chat-proxy.grok.com` | `auth.x.ai` (also renews the login, which Cortland does outside the sandbox) | |
 | Pi | its provider's: `api.anthropic.com`, `api.openai.com`, `chatgpt.com` or `generativelanguage.googleapis.com` | Anthropic: `platform.claude.com`, `claude.ai`. OpenAI: `auth.openai.com`. Google: `accounts.google.com`, `oauth2.googleapis.com` | `pi.dev` (version check) |
 
 Sign in from an ordinary pane: most sign-ins end with the browser calling back to

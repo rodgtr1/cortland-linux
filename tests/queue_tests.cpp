@@ -3535,23 +3535,6 @@ private slots:
         QCOMPARE(reviewerModel({QStringLiteral("codex")}), QStringLiteral("codex"));
     }
 
-    // Grok has no login in Cortland's sandbox yet: refused there, as the worker
-    // or the reviewer, and nowhere else.
-    void grok_needsTheSandboxOff() {
-        const QStringList claude{QStringLiteral("claude")}, grok{QStringLiteral("/usr/bin/grok"), QStringLiteral("--model"), QStringLiteral("grok-4.6")};
-        const QString why = sandboxAgentError(true, {grok, claude});
-        QVERIFY(why.contains(QStringLiteral("turn off this item's sandbox")) && why.contains(QStringLiteral("choose another agent")));
-        QCOMPARE(sandboxAgentError(true, {claude, grok}), why);
-        // A drafter's sandbox isn't the item's to turn off.
-        QCOMPARE(sandboxAgentError(true, {grok}, true),
-                 QStringLiteral("Cortland can't run Grok in its sandbox yet, and an agent that drafts an answer always runs in one: "
-                                "choose another agent as [queue]'s worker"));
-        QVERIFY(sandboxAgentError(true, {claude}, true).isEmpty());
-        QVERIFY(sandboxAgentError(false, {grok, grok}).isEmpty());
-        QVERIFY(sandboxAgentError(true, {claude, {QStringLiteral("codex")}, {}}).isEmpty());
-        QVERIFY(sandboxAgentError(true, {{QStringLiteral("claude"), QStringLiteral("grok")}}).isEmpty());  // its prompt
-    }
-
     // Weakened tests (docs/queue.md): the fields, what they say, and what
     // holds an agent's accept.
     void weakened_fieldsTextAndHold() {
@@ -4633,7 +4616,7 @@ private slots:
                  (QStringList{QStringLiteral("claude --model opus"), QStringLiteral("claude --model sonnet")}));
         QCOMPARE(agentChoices(),
                  (QStringList{QStringLiteral("claude --model opus"), QStringLiteral("claude --model sonnet"), QStringLiteral("codex"),
-                              QStringLiteral("agy --model gemini-4-neon-medium -i")}));
+                              QStringLiteral("agy --model gemini-4-neon-medium -i"), QStringLiteral("grok")}));
     }
 
     void loadItemAndStack_andReportPath() {

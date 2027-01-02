@@ -18,7 +18,7 @@ HEADERS += \
     ../src/allowedhosts.h \
     ../src/sandboxnet.h \
     ../src/sandboxproxy.h \
-    ../tools/daemon/egressproxy.h ../tools/daemon/codexlogin.h \
+    ../tools/daemon/egressproxy.h ../tools/daemon/codexlogin.h ../tools/daemon/groklogin.h ../tools/daemon/loginrenewal.h \
     bwraptest.h \
     nestedfixstack.h \
     ../src/singleinstance.h \
@@ -44,7 +44,7 @@ HEADERS += \
     ../src/sizeclaim.h \
     ../tools/telemetrycore.h \
     ../src/sandbox.h \
-    ../src/sandboxsessions.h ../src/codexsandbox.h ../src/agysandbox.h ../src/privatefiles.h \
+    ../src/sandboxsessions.h ../src/codexsandbox.h ../src/agysandbox.h ../src/groksandbox.h ../src/privatefiles.h \
     ../src/textdiff.h \
     ../src/boxdrawing.h \
     ../src/serverbanner.h \
@@ -118,7 +118,7 @@ HEADERS += \
 SOURCES += \
     ../src/allowedhosts.cpp \
     ../src/sandboxproxy.cpp \
-    ../tools/daemon/egressproxy.cpp ../tools/daemon/codexlogin.cpp \
+    ../tools/daemon/egressproxy.cpp ../tools/daemon/codexlogin.cpp ../tools/daemon/groklogin.cpp ../tools/daemon/loginrenewal.cpp \
     ../src/singleinstance.cpp \
     cortland_tests.cpp \
     ../src/agenthooks.cpp \
@@ -142,7 +142,7 @@ SOURCES += \
     ../src/windowstate.cpp \
     ../tools/telemetrycore.cpp \
     ../src/sandbox.cpp \
-    ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/agysandbox.cpp ../src/privatefiles.cpp \
+    ../src/sandboxsessions.cpp ../src/codexsandbox.cpp ../src/agysandbox.cpp ../src/groksandbox.cpp ../src/privatefiles.cpp \
     ../src/textdiff.cpp \
     ../src/boxdrawing.cpp \
     ../src/serverbanner.cpp \

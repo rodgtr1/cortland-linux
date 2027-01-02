@@ -122,6 +122,10 @@ struct Options {
     // bwrap locks while the sandbox runs.
     QString agyDir;
     QString agyLock;
+    // The same for ~/.grok (groksandbox::prepare), and what stands in there for
+    // settings the person doesn't have (groksandbox::standInFolder).
+    QString grokDir;
+    QString grokStandIns;
     // The home directory to rebuild; QDir::homePath() when empty. (Tests
     // point it at a scratch home.)
     QString homeDir;

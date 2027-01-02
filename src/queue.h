@@ -894,12 +894,6 @@ using Installed = std::function<bool(const QString& program)>;
 // reviewer), else defaultReviewer of the worker's command. As argv.
 QStringList reviewerArgv(const Item& item, const QString& configured, const QString& workerCommand,
                          const Installed& installed = {});
-// Why an item's agents can't run sandboxed: one of `commands` (its worker's and
-// reviewer's, as argv) runs Grok, whose login Cortland's sandbox doesn't carry
-// yet. Empty when they can, or when it isn't `sandboxed`. `drafting`: for the
-// agent that drafts an answer, which the item's sandbox setting doesn't change.
-// The whole rule is here: once the sandbox supports Grok, this and its callers go.
-QString sandboxAgentError(bool sandboxed, const QList<QStringList>& commands, bool drafting = false);
 // A reviewer at least as capable as the worker, from another family when one
 // is installed; never a smaller model of the worker's family. A Claude worker
 // (any model, or bare claude) gets Neon via agy ("agy --model
